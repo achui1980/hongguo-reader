@@ -24,12 +24,15 @@ class SignerMainTest {
         SignerMain.requireInitialized(Boolean.TRUE, 1, 2);
     }
 
-    @Test void unknownCallbacksFailEvenWhenAbstractJniWouldSupplyADefault() {
+    @Test void methodDiscoveryIsNotAnInvocationButUnknownInvocationsStillFail() {
         AtomicInteger failures = new AtomicInteger();
         com.github.unidbg.linux.android.dvm.Jni jni = SignerMain.strictJni(
             new com.github.unidbg.linux.android.dvm.AbstractJni() {}, failures::incrementAndGet);
+        assertTrue(jni.acceptMethod(null, "com/bytedance/mobsec/metasec/ml/MS->a()V", true));
+        assertTrue(jni.acceptField(null, "unknown/Type->field:I", false));
+        assertEquals(0, failures.get());
         assertThrows(UnsupportedOperationException.class,
-            () -> jni.acceptMethod(null, "unknown/Type->method()V", false));
+            () -> jni.callStaticVoidMethod(null, null, "unknown/Type->method()V", null));
         assertEquals(1, failures.get());
     }
 

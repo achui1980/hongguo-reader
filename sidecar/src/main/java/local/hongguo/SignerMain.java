@@ -333,6 +333,11 @@ public final class SignerMain {
         return (Jni) java.lang.reflect.Proxy.newProxyInstance(Jni.class.getClassLoader(),
             new Class<?>[]{Jni.class}, (proxy, method, args) -> {
                 try {
+                    // GetMethodID/GetFieldID discovery is metadata, not execution.
+                    // M0 delegates these to AbstractJni; actual invocations below
+                    // still require an observed signature and latch exceptions.
+                    if (method.getName().equals("acceptMethod") || method.getName().equals("acceptField"))
+                        return method.invoke(target, args);
                     String signature = null;
                     if (args != null) for (Object arg : args) {
                         if (arg instanceof DvmMethod) signature = ((DvmMethod) arg).getSignature();

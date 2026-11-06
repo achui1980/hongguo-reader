@@ -208,14 +208,46 @@ fn timeout_kills_descendants_holding_inherited_pipes() {
 /// Explicit opt-in; requires packaged Java jar and HG_SIGNER_* external assets.
 #[test]
 #[ignore = "requires local APK/native/license runtime configuration"]
-fn real_java_native_signer_is_persistent() {
+fn real_java_native_signer_matches_equivalent_m0_input() {
+    // Fixture is created outside VCS by tools/compare_signer_m0.py from a fresh
+    // offline M0 run. Never include fixture contents in assertion diagnostics.
+    let path = std::env::var_os("HG_SIGNER_EQUIVALENT_INPUT")
+        .expect("external equivalent-input fixture required");
+    let bytes = std::fs::read(path).expect("external fixture unreadable");
+    let fixture: serde_json::Value =
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| panic!("external fixture invalid"));
+    let url = fixture["url"].as_str().expect("fixture URL required");
+    let mut headers = HeaderMap::new();
+    for (name, value) in fixture["headers"]
+        .as_object()
+        .expect("fixture headers required")
+    {
+        let name = http::HeaderName::from_bytes(name.as_bytes())
+            .unwrap_or_else(|_| panic!("fixture header name invalid"));
+        let value = http::HeaderValue::from_str(value.as_str().expect("text header required"))
+            .unwrap_or_else(|_| panic!("fixture header value invalid"));
+        headers.insert(name, value);
+    }
+    let expected: std::collections::BTreeSet<String> = fixture["header_names"]
+        .as_array()
+        .expect("M0 header family required")
+        .iter()
+        .map(|name| {
+            name.as_str()
+                .expect("text header name required")
+                .to_ascii_lowercase()
+        })
+        .collect();
+    assert!(!expected.is_empty(), "M0 returned no headers");
     let mut signer = Signer::start(SignerConfig::default()).unwrap();
-    for url in [
-        "https://reading.snssdk.com/reading/test?x=%2f&x=2+3",
-        "https://reading.snssdk.com/reading/test?x=second",
-    ] {
-        let result = signer.sign(url, &input()).unwrap();
-        assert!(!result.is_empty(), "native returned no headers");
+    for _ in 0..2 {
+        let result = signer.sign(url, &headers).unwrap();
+        let actual: std::collections::BTreeSet<String> =
+            result.keys().map(|name| name.as_str().to_owned()).collect();
+        assert!(
+            actual == expected,
+            "native header families differ from equivalent M0 input"
+        );
         assert!(
             result.values().all(|value| !value.is_empty()),
             "empty native header"

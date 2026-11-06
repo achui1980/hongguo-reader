@@ -36,7 +36,9 @@ No device registration is performed.
 rtk proxy java -jar sidecar/target/signer-sidecar-0.1.0.jar
 # Offline verification: no HTTP calls, prints only returned header names/counts.
 rtk proxy python3 tools/smoke_signer.py
-rtk cargo test --test signer_protocol real_java_native_signer_is_persistent -- --ignored
+# Stronger supported-input acceptance: runs M0, two JSONL requests, then two
+# Rust-facing requests with the exact same external URL/headers/config/identity.
+rtk proxy python3 tools/compare_signer_m0.py --m0-dir /absolute/path/to/m0
 ```
 
 ## Interface and startup semantics
@@ -51,6 +53,11 @@ Success is `{"id":"opaque-id","headers":{...}}`; only headers actually returned
 by native code are included. Empty/odd/duplicate/invalid output fails. Header
 sets can vary by URL and runtime state: the offline smoke currently produces
 `X-Neptune`; the protocol does not require fabricated `X-Gorgon`/`X-Argus`.
+The synthetic smoke is only a liveness check. The equivalent-input acceptance
+uses the existing M0-supported request as a control and verifies its observed
+six-header family for both persistent requests, including Rust's HeaderMap path.
+Inputs and baseline signature values remain in private temporary storage and
+are deleted on exit; only names/counts/correlation/safe outcomes are printed.
 Failure is `{"id":"opaque-id","error":{"kind":"init|sign|protocol","message":"sanitized diagnostic"}}`.
 Malformed input without a recoverable ID uses `"id":""` and exits nonzero.
 Any failure is terminal; EOF closes the engine. JSON duplicates and trailing
@@ -82,4 +89,6 @@ null in M0; it is not misrepresented as boolean success. The exact observed JNI
 callback owner is `com/bytedance/mobsec/metasec/ml/MS`, while native dispatch is
 through `ms/bd/c/k3`. Only verified callback signatures/opcodes are allowed;
 callback exceptions are latched even if Unidbg catches an emulation exception.
+Unidbg `acceptMethod`/`acceptField` discovery delegates to AbstractJni as in M0;
+discovery is not callback execution. Actual callback invocations remain guarded.
 Standard String/package callbacks delegate to the M0-used AbstractJni behavior.
