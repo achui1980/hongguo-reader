@@ -16,6 +16,78 @@ pub const MAX_CONTENT_B64_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_PLAINTEXT_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_WRAPPED_KEY_B64_BYTES: usize = 128;
 
+// Bound html5ever's per-tag duplicate-attribute scan BEFORE it sees any input.
+// At most 64 attributes and 4096 bytes per lexical tag keep that scan bounded.
+const MAX_HTML_TAG_BYTES: usize = 4096;
+const MAX_HTML_ATTRIBUTES: usize = 64;
+
+fn check_html_tags(html: &str) -> Result<(), CryptoError> {
+    #[derive(Clone, Copy)]
+    enum State {
+        Name,
+        BeforeAttribute,
+        Attribute,
+        AfterAttribute,
+        BeforeValue,
+        Quoted(u8),
+        Value,
+    }
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        if bytes.get(i) == Some(&b'/') {
+            i += 1;
+        }
+        if !bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
+            continue;
+        }
+        let mut state = State::Name;
+        let mut attributes = 0;
+        while let Some(&b) = bytes.get(i) {
+            if i - start >= MAX_HTML_TAG_BYTES {
+                return Err(CryptoError::Html);
+            }
+            // HTML whitespace is ASCII only; NBSP and other Unicode are name/value bytes.
+            let space = matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ');
+            if b == b'>' && !matches!(state, State::Quoted(_)) {
+                i += 1;
+                break;
+            }
+            state = match state {
+                State::Name if space || b == b'/' => State::BeforeAttribute,
+                State::BeforeAttribute if space || b == b'/' => State::BeforeAttribute,
+                State::AfterAttribute if space => State::AfterAttribute,
+                State::AfterAttribute if b == b'/' => State::BeforeAttribute,
+                State::AfterAttribute if b == b'=' => State::BeforeValue,
+                State::BeforeAttribute | State::AfterAttribute => {
+                    attributes += 1;
+                    if attributes > MAX_HTML_ATTRIBUTES {
+                        return Err(CryptoError::Html);
+                    }
+                    State::Attribute
+                }
+                State::Attribute if space => State::AfterAttribute,
+                State::Attribute if b == b'/' => State::BeforeAttribute,
+                State::Attribute if b == b'=' => State::BeforeValue,
+                State::BeforeValue if space => State::BeforeValue,
+                State::BeforeValue if b == b'\'' || b == b'"' => State::Quoted(b),
+                State::BeforeValue => State::Value,
+                State::Quoted(quote) if b == quote => State::BeforeAttribute,
+                State::Value if space => State::BeforeAttribute,
+                other => other,
+            };
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CryptoError {
     Base64,
@@ -156,21 +228,35 @@ pub fn decrypt_chapter(
 #[derive(Default)]
 struct Readable {
     text: String,
-    // Bounded token stack; no DOM, recursion, resource loading or execution.
-    stack: Vec<(String, bool)>,
+    // (name, suppressed, foreign). Bounded; no DOM or resource execution.
+    stack: Vec<(String, bool, bool)>,
     invalid: bool,
 }
 
 impl Readable {
     fn suppressed(&self) -> bool {
-        self.stack.last().is_some_and(|(_, suppressed)| *suppressed)
+        self.stack
+            .last()
+            .is_some_and(|(_, suppressed, _)| *suppressed)
     }
 
-    fn boundary(&mut self, newline: &str) {
-        let trimmed = self.text.trim_end_matches(char::is_whitespace).len();
+    fn boundary(&mut self, explicit_break: bool) {
+        let trimmed = self
+            .text
+            .trim_end_matches(|c: char| c.is_whitespace() && c != '\n')
+            .len();
         self.text.truncate(trimmed);
         if !self.text.is_empty() {
-            self.text.push_str(newline);
+            if explicit_break {
+                self.text.push('\n');
+            } else {
+                if !self.text.ends_with('\n') {
+                    self.text.push('\n');
+                }
+                if !self.text.ends_with("\n\n") {
+                    self.text.push('\n');
+                }
+            }
         }
     }
 }
@@ -208,26 +294,33 @@ impl TokenSink for ReadableSink {
                 );
                 if tag.kind == TagKind::EndTag {
                     if !state.suppressed() && block {
-                        state.boundary("\n\n");
+                        state.boundary(false);
                     }
-                    if let Some(index) = state.stack.iter().rposition(|(n, _)| n == name) {
+                    if let Some(index) = state.stack.iter().rposition(|(n, _, _)| n == name) {
                         state.stack.truncate(index);
                     }
                 } else {
                     // Common omitted </p> handling without a browser DOM.
                     if name == "p"
                         && !state.suppressed()
-                        && let Some(index) = state.stack.iter().rposition(|(n, _)| n == "p")
+                        && let Some(index) = state.stack.iter().rposition(|(n, _, _)| n == "p")
                     {
                         state.stack.truncate(index);
                     }
                     if !state.suppressed() {
                         if block {
-                            state.boundary("\n\n");
+                            state.boundary(false);
                         }
                         if name == "br" {
-                            state.boundary("\n");
+                            state.boundary(true);
                         }
+                    }
+                    let foreign = matches!(name, "svg" | "math")
+                        || state.stack.last().is_some_and(|(_, _, foreign)| *foreign);
+                    // A foreign slash closes only this token, including script/style;
+                    // it must not enter a raw-text state consuming the rest of the body.
+                    if foreign && tag.self_closing {
+                        return TokenSinkResult::Continue;
                     }
                     if !matches!(
                         name,
@@ -264,7 +357,7 @@ impl TokenSink for ReadableSink {
                                     | "svg"
                                     | "math"
                             );
-                        state.stack.push((name.to_owned(), suppressed));
+                        state.stack.push((name.to_owned(), suppressed, foreign));
                     }
                     // Honor raw-text states so '<p>' within code cannot escape suppression.
                     return match name {
@@ -293,6 +386,7 @@ pub fn html_to_readable(html: &str) -> Result<String, CryptoError> {
     if html.len() > MAX_PLAINTEXT_BYTES {
         return Err(CryptoError::TooLarge);
     }
+    check_html_tags(html)?;
     let input = BufferQueue::default();
     input.push_back(html.into());
     let tokenizer = Tokenizer::new(

@@ -296,6 +296,144 @@ fn readable_text_is_inert_decoded_once_and_handles_malformed_html() {
 }
 
 #[test]
+fn html_preflight_bounds_attributes_before_tokenization() {
+    // Unique names force the upstream duplicate detector to scan the entire list.
+    let attrs = (0..65).map(|i| format!(" a{i}=x")).collect::<String>();
+    assert_eq!(
+        html_to_readable(&format!("<p{attrs}>A</p>")),
+        Err(CryptoError::Html)
+    );
+    // Do not let quoted delimiters reset the preflight tag/attribute budgets.
+    let quoted = (0..65).map(|i| format!(" a{i}='><'")).collect::<String>();
+    assert_eq!(
+        html_to_readable(&format!("<p{quoted}>A</p>")),
+        Err(CryptoError::Html)
+    );
+    let spaced = (0..65)
+        .map(|i| format!(" a{i} \t= '>'"))
+        .collect::<String>();
+    assert_eq!(
+        html_to_readable(&format!("<p{spaced}>A</p>")),
+        Err(CryptoError::Html)
+    );
+    assert_eq!(
+        html_to_readable(&format!("<p a='{}'>A</p>", "x".repeat(4096))),
+        Err(CryptoError::Html)
+    );
+    assert_eq!(
+        html_to_readable(&format!("<p a={}>A</p>", "x".repeat(4096))),
+        Err(CryptoError::Html)
+    );
+    assert_eq!(
+        html_to_readable(&format!("<p a='{}'>A</p>", "x".repeat(4088))).unwrap(),
+        "A"
+    );
+    assert_eq!(
+        html_to_readable(&format!("<p a='{}'>A</p>", "x".repeat(4089))),
+        Err(CryptoError::Html)
+    );
+    let accepted = (0..64).map(|i| format!(" a{i}='><'")).collect::<String>();
+    assert_eq!(
+        html_to_readable(&format!("<p{accepted}>A</p>")).unwrap(),
+        "A"
+    );
+}
+
+#[test]
+fn html_adversarial_inputs_finish_within_a_bounded_child_process() {
+    use std::{
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    const CHILD: &str = "HG_SYNTHETIC_HTML_BUDGET_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        // Near-4MiB tag of unique attributes: the original upstream scan can
+        // perform billions of comparisons. Rejection must happen before feed.
+        let mut html = String::from("<p");
+        for i in 0..250_000 {
+            html.push_str(&format!(" a{i}=x"));
+        }
+        html.push_str(">A</p>");
+        assert!(html.len() < MAX_PLAINTEXT_BYTES);
+        assert!(matches!(html_to_readable(&html), Err(CryptoError::Html)));
+        for tag in ["<p ", "<p/", "<p a=''", "<p a=x ", "</p "] {
+            let html = format!("{tag}{}>A</p>", "x ".repeat(10_000));
+            assert!(matches!(html_to_readable(&html), Err(CryptoError::Html)));
+        }
+        // Repeated block closings after many intentional breaks must not scan
+        // the whole accumulated newline suffix on each closing.
+        let html = format!("A{}{}B", "<br>".repeat(100_000), "</p>".repeat(100_000));
+        let text = html_to_readable(&html).unwrap();
+        assert_eq!(text.len(), 100_002);
+        return;
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "html_adversarial_inputs_finish_within_a_bounded_child_process",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "synthetic adversarial child failed");
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("synthetic adversarial child exceeded deadline");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn html_preserves_explicit_breaks_and_coalesces_only_block_spacing() {
+    for (html, expected) in [
+        ("<p>A<br><br>B</p>", "A\n\nB"),
+        ("<p>A<br> <br/><br />B</p><p>C</p>", "A\n\n\nB\n\nC"),
+        ("<div><p>A</p></div><div><p>B</p></div>", "A\n\nB"),
+        ("<p>A<br><br><br></p><p>B</p>", "A\n\n\nB"),
+    ] {
+        assert_eq!(html_to_readable(html).unwrap(), expected);
+    }
+}
+
+#[test]
+fn html_self_closing_foreign_roots_do_not_suppress_following_text() {
+    for foreign in ["svg", "math", "SVG", "Math"] {
+        assert_eq!(
+            html_to_readable(&format!("<p>A</p><{foreign}/><p>B</p>")).unwrap(),
+            "A\n\nB"
+        );
+    }
+    for html in [
+        "<p>A</p><svg><path/><g/></svg><p>B</p>",
+        "<p>A</p><math><mi/></math><p>B</p>",
+        "<p>A</p><svg><script/><style/></svg><p>B</p>",
+    ] {
+        assert_eq!(html_to_readable(html).unwrap(), "A\n\nB");
+    }
+    // HTML non-void slash is ignored, including active/hidden elements.
+    assert_eq!(
+        html_to_readable("<p>A</p><script/>hidden<p>B</p>").unwrap(),
+        "A"
+    );
+    assert_eq!(
+        html_to_readable("<p>A</p><template/>hidden<p>B</p>").unwrap(),
+        "A"
+    );
+    assert_eq!(html_to_readable("<div/>A<p>B</p>").unwrap(), "A\n\nB");
+}
+
+#[test]
 fn diagnostics_do_not_expose_keys_or_input() {
     assert!(!format!("{:?}", key()).contains("373737"));
     for error in [
