@@ -5,6 +5,9 @@
 # Rust build output
 /target/
 
+# Python probe bytecode
+__pycache__/
+
 # Local MetaSec/APK assets and generated runtime state
 *.apk
 *.so
