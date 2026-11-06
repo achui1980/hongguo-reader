@@ -55,6 +55,7 @@ impl Default for SignerConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignerError {
     Config,
+    StateBusy,
     Spawn,
     Input,
     RequestTooLarge,
@@ -73,6 +74,7 @@ impl fmt::Display for SignerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Config => "invalid signer configuration",
+            Self::StateBusy => "signer state directory is already in use",
             Self::Spawn => "could not start signer process",
             Self::Input => "headers cannot be represented by signer protocol",
             Self::RequestTooLarge => "signer request exceeds byte limit",
@@ -160,6 +162,9 @@ pub struct Signer {
     stderr: Option<JoinHandle<()>>,
     config: SignerConfig,
     next_id: u64,
+    startup_identity: Option<(String, String)>,
+    // Drop releases the lease only after Drop::stop has killed/reaped the child.
+    _state_lease: Option<std::fs::File>,
 }
 
 fn read_line(reader: &mut impl BufRead, limit: usize) -> Result<Vec<u8>> {
@@ -196,12 +201,52 @@ impl Signer {
             return Err(SignerError::Config);
         }
         let mut command = Command::new(&config.program);
+        // Freeze exactly the identity environment delivered to this child,
+        // including inherited values. Later config/env changes cannot rebind it.
+        let device = config
+            .env
+            .get(std::ffi::OsStr::new("HG_DEVICE_ID"))
+            .cloned()
+            .or_else(|| std::env::var_os("HG_DEVICE_ID"))
+            .unwrap_or_default();
+        let install = config
+            .env
+            .get(std::ffi::OsStr::new("HG_INSTALL_ID"))
+            .cloned()
+            .or_else(|| std::env::var_os("HG_INSTALL_ID"))
+            .unwrap_or_default();
+        let startup_identity = device
+            .to_str()
+            .zip(install.to_str())
+            .filter(|(did, iid)| {
+                crate::identity::positive_id(did) && crate::identity::positive_id(iid)
+            })
+            .map(|(did, iid)| (did.to_owned(), iid.to_owned()));
+        let state = config
+            .env
+            .get(std::ffi::OsStr::new("HG_SIGNER_STATE_DIR"))
+            .cloned()
+            .or_else(|| std::env::var_os("HG_SIGNER_STATE_DIR"));
+        let state_lease = state
+            .as_ref()
+            .map(|path| {
+                crate::identity::lock(std::path::Path::new(path)).map_err(|error| match error {
+                    crate::identity::IdentityError::Busy => SignerError::StateBusy,
+                    _ => SignerError::Config,
+                })
+            })
+            .transpose()?;
         command
             .args(&config.args)
             .envs(&config.env)
+            .env("HG_DEVICE_ID", device)
+            .env("HG_INSTALL_ID", install)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(state) = state {
+            command.env("HG_SIGNER_STATE_DIR", state);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -248,7 +293,15 @@ impl Signer {
             stderr: Some(stderr),
             config,
             next_id: 0,
+            startup_identity,
+            _state_lease: state_lease,
         })
+    }
+
+    pub(crate) fn matches_identity(&self, device: &str, install: &str) -> bool {
+        self.startup_identity
+            .as_ref()
+            .is_some_and(|(did, iid)| did == device && iid == install)
     }
 
     pub fn sign(&mut self, url: &str, headers: &HeaderMap) -> Result<HeaderMap> {

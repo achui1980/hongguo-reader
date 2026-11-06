@@ -198,7 +198,14 @@ mod registration {
 
     // Echo exact signing inputs as a test-only header, permitting wire comparison.
     fn client(device: Url, key: Url) -> ApiClient {
-        let signer = Signer::start(SignerConfig {
+        let mut config = signer_config();
+        config.env.insert("HG_DEVICE_ID".into(), "12345".into());
+        config.env.insert("HG_INSTALL_ID".into(), "67890".into());
+        client_with_config(device, key, config)
+    }
+
+    fn signer_config() -> SignerConfig {
+        SignerConfig {
             program: "python3".into(),
             args: vec!["-u".into(), "-c".into(), r#"
 import sys,json
@@ -207,7 +214,11 @@ for line in sys.stdin:
  print(json.dumps({'id':r['id'],'headers':{'x-test-signed':json.dumps(r,separators=(',',':')).encode().hex()}}),flush=True)
 "#.into()],
             ..SignerConfig::default()
-        }).unwrap();
+        }
+    }
+
+    fn client_with_config(device: Url, key: Url, config: SignerConfig) -> ApiClient {
+        let signer = Signer::start(config).unwrap();
         ApiClient::with_registration_origins(
             signer,
             ApiConfig {
@@ -218,6 +229,129 @@ for line in sys.stdin:
             key,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn key_registration_rejects_unbound_or_mismatched_startup_before_signing() {
+        let temp = tempfile::tempdir().unwrap();
+        let keys = KeyStore::new(temp.path(), &identity()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        for (did, iid) in [("", ""), ("999", "67890"), ("12345", "999"), ("12345", "")] {
+            let mut config = signer_config();
+            config.env.insert("HG_DEVICE_ID".into(), did.into());
+            config.env.insert("HG_INSTALL_ID".into(), iid.into());
+            // If signing is reached this sentinel returns a Sign error, not IdentityMismatch.
+            config.args = vec![
+                "-u".into(),
+                "-c".into(),
+                r#"
+import sys,json
+for line in sys.stdin:
+ r=json.loads(line)
+ print(json.dumps({'id':r['id'],'error':{'kind':'sign','message':'sentinel'}}),flush=True)
+"#
+                .into(),
+            ];
+            let mut client = client_with_config(origin.clone(), origin.clone(), config);
+            let error = keys
+                .register(&mut client, &WrappingKey::new([7; 16]))
+                .unwrap_err();
+            assert_eq!(error, IdentityError::Api(ApiError::IdentityMismatch));
+            assert!(
+                !temp
+                    .path()
+                    .join("keys/12345-67890/registration-pending.json")
+                    .exists()
+            );
+            let body = hongguo_reader_demo::model::KeyRegisterRequest {
+                content: "synthetic".into(),
+                keyver: 1,
+            };
+            assert_eq!(
+                client.register_key(&identity(), &body, 1).unwrap_err(),
+                ApiError::IdentityMismatch
+            );
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn bootstrap_client_is_retired_and_reconfigured_client_registers_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = IdentityStore::new(temp.path()).unwrap();
+        let mut config = signer_config();
+        store.configure_signer(&mut config).unwrap();
+        let (origin, handle) = server(Some(success()));
+        let mut bootstrap = client_with_config(origin.clone(), origin, config);
+        let id = store.load_or_register(&mut bootstrap).unwrap();
+        assert_eq!(handle.join().unwrap().1, 0);
+        let keys = KeyStore::new(temp.path(), &id).unwrap();
+        assert_eq!(
+            keys.register(&mut bootstrap, &WrappingKey::new([7; 16]))
+                .unwrap_err(),
+            IdentityError::Api(ApiError::IdentityMismatch)
+        );
+        assert_eq!(
+            bootstrap
+                .get_json::<Value>(
+                    Url::parse("http://127.0.0.1:1/").unwrap(),
+                    http::HeaderMap::new()
+                )
+                .unwrap_err(),
+            ApiError::IdentityMismatch
+        );
+        let mut config = signer_config();
+        store.configure_signer(&mut config).unwrap();
+        let (origin, handle) = server(Some(
+            json!({"code":0,"message":"ok","data":{"key":"QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=","keyver":42}}),
+        ));
+        let mut matching = client_with_config(origin.clone(), origin, config);
+        assert_eq!(
+            keys.register(&mut matching, &WrappingKey::new([7; 16]))
+                .unwrap()
+                .key_version,
+            42
+        );
+        assert_eq!(handle.join().unwrap().1, 0);
+    }
+
+    #[test]
+    fn signer_state_lease_covers_child_lifetime_and_is_released_on_drop() {
+        use hongguo_reader_demo::signer::SignerError;
+        let temp = tempfile::tempdir().unwrap();
+        let store = IdentityStore::new(temp.path()).unwrap();
+        store.save(&identity()).unwrap();
+        let mut first_config = signer_config();
+        store.configure_signer(&mut first_config).unwrap();
+        let mut second_config = signer_config();
+        store.configure_signer(&mut second_config).unwrap();
+        let first = Signer::start(first_config).unwrap();
+        let second = Signer::start(second_config);
+        assert!(matches!(second, Err(SignerError::StateBusy)));
+        // A different identity owns a different persistent emulator filesystem.
+        let mut other = identity();
+        other.device_id = "999".into();
+        store.save(&other).unwrap();
+        let mut other_config = signer_config();
+        store.configure_signer(&mut other_config).unwrap();
+        let other_session = Signer::start(other_config).unwrap();
+        drop(first);
+        store.save(&identity()).unwrap();
+        let mut next = signer_config();
+        store.configure_signer(&mut next).unwrap();
+        let mut next = Signer::start(next).unwrap();
+        assert!(
+            !next
+                .sign("https://example.invalid/", &http::HeaderMap::new())
+                .unwrap()
+                .is_empty()
+        );
+        drop(other_session);
     }
 
     struct Wire {
@@ -240,6 +374,7 @@ for line in sys.stdin:
                     Err(_) => panic!("mock accept failed"),
                 }
             };
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();

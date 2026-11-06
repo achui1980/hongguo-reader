@@ -16,6 +16,293 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(test)]
+thread_local! {
+    // Test-only OS-boundary fault injection; never part of a public store API.
+    static SYNC_HOOK: std::cell::RefCell<Option<SyncHook>> = std::cell::RefCell::new(None);
+}
+#[cfg(test)]
+type SyncHook = Box<dyn FnMut(&Path) -> std::io::Result<()>>;
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+    use std::{cell::RefCell, rc::Rc};
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SYNC_HOOK.with(|h| *h.borrow_mut() = None);
+        }
+    }
+
+    #[test]
+    fn new_hierarchy_syncs_each_parent_and_propagates_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let record = events.clone();
+        SYNC_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |path| {
+                record.borrow_mut().push(path.to_owned());
+                Ok(())
+            }))
+        });
+        let _reset = Reset;
+        IdentityStore::new(base.join("one/two/three")).unwrap();
+        let events = events.borrow();
+        assert!(
+            events
+                .windows(3)
+                .any(|p| p == [base.clone(), base.join("one"), base.join("one/two")])
+        );
+        drop(events);
+        SYNC_HOOK
+            .with(|h| *h.borrow_mut() = Some(Box::new(|_| Err(std::io::ErrorKind::Other.into()))));
+        assert!(matches!(
+            IdentityStore::new(base.join("failure/child")),
+            Err(StoreError::Io)
+        ));
+    }
+
+    fn id() -> DeviceIdentity {
+        DeviceIdentity {
+            device_id: "12345".into(),
+            install_id: "67890".into(),
+            cdid: "synthetic".into(),
+            client_id: "synthetic".into(),
+            open_id: "synthetic".into(),
+            registered_at: 1,
+        }
+    }
+
+    fn client(origin: crate::api::Url, signed: &Path) -> ApiClient {
+        let mut config = SignerConfig {
+            program: "python3".into(),
+            args: vec![
+                "-u".into(),
+                "-c".into(),
+                r#"
+import sys,json,pathlib
+for line in sys.stdin:
+ r=json.loads(line)
+ pathlib.Path(sys.argv[1]).write_text('signing reached')
+ print(json.dumps({'id':r['id'],'headers':{'x-test':'synthetic'}}),flush=True)
+"#
+                .into(),
+                signed.as_os_str().to_owned(),
+            ],
+            ..SignerConfig::default()
+        };
+        config.env.insert("HG_DEVICE_ID".into(), "12345".into());
+        config.env.insert("HG_INSTALL_ID".into(), "67890".into());
+        ApiClient::with_registration_origins(
+            crate::signer::Signer::start(config).unwrap(),
+            crate::api::ApiConfig::default(),
+            origin.clone(),
+            origin,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn hierarchy_or_pending_sync_failure_blocks_signing_and_network() {
+        // Fail at the directory-sync syscall boundary without changing the
+        // filesystem contents; dispatch must stop even though paths exist.
+        for key in [false, true] {
+            for pending_sync in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path().canonicalize().unwrap().join("app/nested");
+                let store = IdentityStore::new(&root).unwrap();
+                let keys = KeyStore::new(&root, &id()).unwrap();
+                let registration_root = if key {
+                    root.join("keys/12345-67890")
+                } else {
+                    root.clone()
+                };
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let signed = temp.path().join("signed");
+                let mut client = client(
+                    crate::api::Url::parse(&format!("http://{}", listener.local_addr().unwrap()))
+                        .unwrap(),
+                    &signed,
+                );
+                let fail_root = registration_root.clone();
+                SYNC_HOOK.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move |path| {
+                        if path == fail_root
+                            && (!pending_sync
+                                || fail_root.join("registration-pending.json").exists())
+                        {
+                            return Err(std::io::ErrorKind::Other.into());
+                        }
+                        Ok(())
+                    }))
+                });
+                let _reset = Reset;
+                let error = if key {
+                    keys.register(&mut client, &WrappingKey::new([7; 16]))
+                        .unwrap_err()
+                } else {
+                    store.load_or_register(&mut client).unwrap_err()
+                };
+                assert_eq!(error, IdentityError::Store(StoreError::Io));
+                assert!(!signed.exists(), "sync failure reached signing");
+                assert_eq!(
+                    listener.accept().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+                assert_eq!(
+                    registration_root.join("registration-pending.json").exists(),
+                    pending_sync
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn result_is_durable_before_intent_removal_and_failed_result_sync_keeps_intent() {
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            time::{Duration, Instant},
+        };
+        for key in [false, true] {
+            for fail_result in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path().canonicalize().unwrap().join("app/nested");
+                let store = IdentityStore::new(&root).unwrap();
+                let keys = KeyStore::new(&root, &id()).unwrap();
+                let registration_root = if key {
+                    root.join("keys/12345-67890")
+                } else {
+                    root.clone()
+                };
+                let result = if key {
+                    registration_root.join("42.json")
+                } else {
+                    root.join("identity.json")
+                };
+                let pending = registration_root.join("registration-pending.json");
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let signed = temp.path().join("signed");
+                let mut client = client(
+                    crate::api::Url::parse(&format!("http://{}", listener.local_addr().unwrap()))
+                        .unwrap(),
+                    &signed,
+                );
+                let events = Rc::new(RefCell::new(Vec::new()));
+                let recorded = events.clone();
+                let observed_root = registration_root.clone();
+                let observed_result = result.clone();
+                let observed_pending = pending.clone();
+                let observed_signed = signed.clone();
+                SYNC_HOOK.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move |path| {
+                        if path == observed_root {
+                            let event = if observed_result.exists() {
+                                assert!(observed_signed.exists());
+                                if observed_pending.exists() {
+                                    "result"
+                                } else {
+                                    "removed"
+                                }
+                            } else if observed_pending.exists() {
+                                assert!(
+                                    !observed_signed.exists(),
+                                    "intent sync must precede signing"
+                                );
+                                "pending"
+                            } else {
+                                assert!(!observed_signed.exists());
+                                "hierarchy"
+                            };
+                            recorded.borrow_mut().push(event);
+                            if event == "result" && fail_result {
+                                return Err(std::io::ErrorKind::Other.into());
+                            }
+                        }
+                        Ok(())
+                    }))
+                });
+                let _reset = Reset;
+                let server_pending = pending.clone();
+                let server_result = result.clone();
+                let server = std::thread::spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                assert!(Instant::now() < deadline, "accept deadline");
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(_) => panic!("accept failed"),
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let mut length = 0;
+                    loop {
+                        line.clear();
+                        assert!(reader.read_line(&mut line).unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            length = value.trim().parse::<usize>().unwrap();
+                        }
+                    }
+                    let mut bytes = vec![0; length];
+                    reader.read_exact(&mut bytes).unwrap();
+                    drop(reader);
+                    assert!(server_pending.exists());
+                    assert!(!server_result.exists());
+                    let response = if key {
+                        r#"{"code":0,"message":"ok","data":{"key":"QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=","keyver":42}}"#
+                    } else {
+                        r#"{"device_id":12345,"install_id":67890,"device_id_str":"12345","install_id_str":"67890"}"#
+                    };
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        response.len(),
+                        response
+                    )
+                    .unwrap();
+                });
+                let outcome = if key {
+                    keys.register(&mut client, &WrappingKey::new([7; 16]))
+                        .map(|_| ())
+                } else {
+                    store.load_or_register(&mut client).map(|_| ())
+                };
+                server.join().unwrap();
+                if fail_result {
+                    assert_eq!(outcome, Err(IdentityError::Store(StoreError::Io)));
+                    assert!(pending.exists());
+                    assert_eq!(*events.borrow(), ["hierarchy", "pending", "result"]);
+                } else {
+                    outcome.unwrap();
+                    assert!(!pending.exists());
+                    assert_eq!(
+                        *events.borrow(),
+                        ["hierarchy", "pending", "result", "removed"]
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentityError {
     Store(StoreError),
@@ -205,6 +492,7 @@ impl IdentityStore {
         if let Some(id) = self.load()? {
             return Ok(id);
         }
+        durable_tree(&self.root)?;
         let pending = self.root.join("registration-pending.json");
         if safe_metadata(&pending)?.is_some() {
             return Err(IdentityError::RegistrationPending);
@@ -254,9 +542,7 @@ impl IdentityStore {
         };
         self.save(&id)?;
         fs::remove_file(pending).map_err(|_| StoreError::Io)?;
-        File::open(&self.root)
-            .and_then(|f| f.sync_all())
-            .map_err(|_| StoreError::Io)?;
+        sync_dir(&self.root)?;
         Ok(id)
     }
 }
@@ -305,7 +591,9 @@ impl KeyStore {
     ) -> Result<RegisteredKey, IdentityError> {
         use aes::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
         use base64::{Engine, engine::general_purpose::STANDARD};
+        client.ensure_identity(&self.identity)?;
         let _lock = lock(&self.root)?;
+        durable_tree(&self.root)?;
         let pending = self.root.join("registration-pending.json");
         if safe_metadata(&pending)?.is_some() {
             return Err(IdentityError::RegistrationPending);
@@ -341,14 +629,12 @@ impl KeyStore {
         let key = client.register_key(&self.identity, &body, ticket)?;
         self.save(&key)?;
         fs::remove_file(pending).map_err(|_| StoreError::Io)?;
-        File::open(&self.root)
-            .and_then(|f| f.sync_all())
-            .map_err(|_| StoreError::Io)?;
+        sync_dir(&self.root)?;
         Ok(key)
     }
 }
 
-fn lock(root: &Path) -> Result<File, IdentityError> {
+pub(crate) fn lock(root: &Path) -> Result<File, IdentityError> {
     check_tree(root)?;
     let path = root.join("store.lock");
     if safe_metadata(&path)?.is_some_and(|m| !m.is_file()) {
@@ -394,7 +680,11 @@ fn private_dir(path: &Path) -> Result<(), StoreError> {
             builder.mode(0o700);
         }
         match builder.create(path) {
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    sync_dir(parent)?;
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return private_dir(path);
             }
@@ -404,6 +694,29 @@ fn private_dir(path: &Path) -> Result<(), StoreError> {
     // Only directories belonging to the store are chmodded by callers below;
     // existing ancestors must not have their permissions changed.
     Ok(())
+}
+
+fn sync_dir(path: &Path) -> Result<(), StoreError> {
+    #[cfg(test)]
+    SYNC_HOOK.with(|hook| {
+        if let Some(hook) = &mut *hook.borrow_mut() {
+            hook(path).map_err(|_| StoreError::Io)?;
+        }
+        Ok::<_, StoreError>(())
+    })?;
+    File::open(path)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| StoreError::Io)
+}
+
+/// Reconfirm ancestor entries before registration too: a previous creation may
+/// have returned a sync failure, leaving an existing but non-durable directory.
+fn durable_tree(path: &Path) -> Result<(), StoreError> {
+    check_tree(path)?;
+    if let Some(parent) = path.parent() {
+        durable_tree(parent)?;
+    }
+    sync_dir(path)
 }
 
 fn secure_dir(path: &Path) -> Result<(), StoreError> {
@@ -493,7 +806,5 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), StoreError> {
     }
     temp.as_file().sync_all().map_err(|_| StoreError::Io)?;
     temp.persist(path).map_err(|_| StoreError::Io)?;
-    File::open(parent)
-        .and_then(|f| f.sync_all())
-        .map_err(|_| StoreError::Io)
+    sync_dir(parent)
 }

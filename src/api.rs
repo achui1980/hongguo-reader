@@ -21,6 +21,7 @@ pub use reqwest::Url;
 pub enum ApiError {
     Config,
     InvalidRequest,
+    IdentityMismatch,
     UnsupportedPagination,
     Signer(SignerError),
     SignatureHeaders,
@@ -44,6 +45,9 @@ impl fmt::Display for ApiError {
         f.write_str(match self {
             Self::Config => "invalid HTTP client configuration",
             Self::InvalidRequest => "invalid API request",
+            Self::IdentityMismatch => {
+                "signer startup identity does not match request; restart required"
+            }
             Self::UnsupportedPagination => "catalog pagination is not verified",
             Self::SignatureHeaders => "signer returned conflicting or unsafe headers",
             Self::Transport => "HTTP transport failed",
@@ -85,6 +89,7 @@ pub struct ApiClient {
     max_response_bytes: usize,
     device_origin: Url,
     reading_origin: Url,
+    bootstrap_used: bool,
 }
 
 impl ApiClient {
@@ -158,6 +163,7 @@ impl ApiClient {
             max_response_bytes: config.max_response_bytes,
             device_origin,
             reading_origin,
+            bootstrap_used: false,
         })
     }
 
@@ -179,7 +185,11 @@ impl ApiClient {
         ]);
         let bytes = serde_json::to_vec(body).map_err(|_| ApiError::InvalidRequest)?;
         let request = self.prepare(Method::POST, url, HeaderMap::new(), Some(bytes))?;
-        let bytes = self.send_bytes(request)?;
+        let result = self.send_bytes(request);
+        // Once bootstrap has been dispatched, even an ambiguous outcome requires
+        // a fresh child. It cannot adopt the returned identity in place.
+        self.bootstrap_used = true;
+        let bytes = result?;
         let response: DeviceRegisterResponse =
             serde_json::from_slice(&bytes).map_err(|_| ApiError::InvalidShape)?;
         if response.device_id == 0
@@ -202,6 +212,7 @@ impl ApiClient {
         ticket_ms: u64,
     ) -> Result<RegisteredKey, ApiError> {
         crate::identity::validate_identity(identity).map_err(|_| ApiError::InvalidRequest)?;
+        self.ensure_identity(identity)?;
         let observed = EndpointBuilder::new(&identity.device_id, &identity.install_id, ticket_ms)?
             .key_register_url()?;
         let mut url = self.reading_origin.clone();
@@ -215,6 +226,17 @@ impl ApiClient {
         };
         crate::identity::validate_key(&key).map_err(|_| ApiError::InvalidShape)?;
         Ok(key)
+    }
+
+    pub(crate) fn ensure_identity(&self, identity: &DeviceIdentity) -> Result<(), ApiError> {
+        if self.bootstrap_used
+            || !self
+                .signer
+                .matches_identity(&identity.device_id, &identity.install_id)
+        {
+            return Err(ApiError::IdentityMismatch);
+        }
+        Ok(())
     }
 
     /// Returns the envelope's `data`, after checking business code independently
@@ -326,6 +348,9 @@ impl ApiClient {
     }
 
     fn send_bytes(&mut self, mut request: Request) -> Result<Vec<u8>, ApiError> {
+        if self.bootstrap_used {
+            return Err(ApiError::IdentityMismatch);
+        }
         let signed = self
             .signer
             .sign(request.url().as_str(), request.headers())
