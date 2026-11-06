@@ -1,0 +1,38 @@
+{
+  "code": 0,
+  "message": "synthetic success",
+  "ban_recover": false,
+  "data": {
+    "item_list": [],
+    "item_data_list": [
+      {
+        "item_id": "90000000000000000009",
+        "version": "1",
+        "title": "Synthetic Chapter A",
+        "volume_name": "",
+        "chapter_type": "0",
+        "first_pass_time": 0,
+        "chapter_word_number": 600,
+        "is_review": false
+      },
+      {
+        "item_id": "90000000000000000002",
+        "version": "1",
+        "title": "Synthetic Chapter B",
+        "volume_name": "",
+        "chapter_type": "0",
+        "first_pass_time": 0,
+        "chapter_word_number": 600,
+        "is_review": false
+      }
+    ],
+    "book_info": {
+      "book_id": "90000000000000000001",
+      "book_name": "Synthetic Book",
+      "author": "Synthetic Author"
+    },
+    "additional_item_data_list": null,
+    "catalog_data": null,
+    "origin_chapter_ad_status": 0
+  }
+}

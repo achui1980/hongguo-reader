@@ -1,0 +1,12 @@
+{
+  "code": 0,
+  "message": "synthetic success",
+  "data": {
+    "book_id": "90000000000000000001",
+    "book_name": "Synthetic Book",
+    "author": "Synthetic Author",
+    "word_number": "1200",
+    "serial_count": "2",
+    "creation_status": "1"
+  }
+}
