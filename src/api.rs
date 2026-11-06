@@ -17,6 +17,64 @@ use crate::{
 
 pub use reqwest::Url;
 
+/// Ciphertext only. Metadata is required and restricted to the verified Java
+/// branch: crypt_status=0 and text_type=1 still carry encrypted HTML in M0.
+#[derive(serde::Deserialize)]
+#[serde(try_from = "ChapterWire")]
+pub struct EncryptedChapter {
+    pub content: String,
+    pub compressed: bool,
+    pub key_version: i64,
+}
+
+impl fmt::Debug for EncryptedChapter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EncryptedChapter [redacted]")
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ChapterWire {
+    content: String,
+    compress_status: u8,
+    key_version: i64,
+    crypt_status: u8,
+    text_type: u8,
+}
+
+impl TryFrom<ChapterWire> for EncryptedChapter {
+    type Error = ParseError;
+
+    fn try_from(wire: ChapterWire) -> Result<Self, Self::Error> {
+        if wire.content.is_empty()
+            || wire.content.len() > crate::crypto::MAX_CONTENT_B64_BYTES
+            || wire.compress_status > 1
+            || wire.key_version <= 0
+            || wire.crypt_status != 0
+            || wire.text_type != 1
+        {
+            return Err(ParseError::InvalidShape);
+        }
+        Ok(Self {
+            content: wire.content,
+            compressed: wire.compress_status == 1,
+            key_version: wire.key_version,
+        })
+    }
+}
+
+/// Offline parsing with the same envelope/error semantics as signed sends.
+pub fn parse_chapter(input: &str) -> Result<EncryptedChapter, ApiError> {
+    if input.len() > crate::crypto::MAX_CONTENT_B64_BYTES + 64 * 1024 {
+        return Err(ApiError::ResponseTooLarge);
+    }
+    parse_data(input).map_err(|error| match error {
+        ParseError::InvalidJson => ApiError::InvalidJson,
+        ParseError::InvalidShape => ApiError::InvalidShape,
+        ParseError::Business { code } => ApiError::Business { code },
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiError {
     Config,

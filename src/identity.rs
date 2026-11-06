@@ -343,6 +343,10 @@ impl WrappingKey {
     pub fn new(bytes: [u8; 16]) -> Self {
         Self(bytes)
     }
+
+    pub(crate) fn bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
 }
 impl fmt::Debug for WrappingKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -410,6 +414,7 @@ pub(crate) fn validate_identity(id: &DeviceIdentity) -> Result<(), StoreError> {
 pub(crate) fn validate_key(key: &RegisteredKey) -> Result<(), StoreError> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     if key.key_version <= 0
+        || key.legacy_key.len() > crate::crypto::MAX_WRAPPED_KEY_B64_BYTES
         || !STANDARD
             .decode(&key.legacy_key)
             .is_ok_and(|bytes| bytes.len() >= 32 && bytes.len() % 16 == 0)
