@@ -4,6 +4,7 @@
 
 # Rust build output
 /target/
+/sidecar/target/
 
 # Python probe bytecode
 __pycache__/
