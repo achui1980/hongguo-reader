@@ -281,6 +281,139 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn generic_get_and_post_enforce_saved_identity_before_signing_or_network() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = IdentityStore::new(temp.path()).unwrap();
+        store.save(&identity()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        for (did, iid) in [("", ""), ("999", "67890"), ("12345", "999"), ("12345", "")] {
+            let mut config = signer_config();
+            config.env.insert("HG_DEVICE_ID".into(), did.into());
+            config.env.insert("HG_INSTALL_ID".into(), iid.into());
+            config.args = vec![
+                "-u".into(),
+                "-c".into(),
+                r#"
+import sys,json
+for line in sys.stdin:
+ r=json.loads(line)
+ print(json.dumps({'id':r['id'],'error':{'kind':'sign','message':'sentinel'}}),flush=True)
+"#
+                .into(),
+            ];
+            let mut client = client_with_config(origin.clone(), origin.clone(), config);
+            let saved = store.load_or_register(&mut client).unwrap();
+            for path in [
+                "/reading/bookapi/detail/v/",
+                "/reading/bookapi/directory/all_items/v/",
+                "/reading/reader/full/v/",
+                "/reading/crypt/registerkey",
+                "/service/2/device_register/",
+            ] {
+                for host in [origin.as_str(), "https://reading.snssdk.com/"] {
+                    let mut url = Url::parse(host).unwrap();
+                    url.set_path(path);
+                    url.query_pairs_mut()
+                        .append_pair("device_id", &saved.device_id)
+                        .append_pair("iid", &saved.install_id);
+                    assert_eq!(
+                        client
+                            .get_json::<Value>(url.clone(), http::HeaderMap::new())
+                            .unwrap_err(),
+                        ApiError::IdentityMismatch
+                    );
+                    assert_eq!(
+                        client
+                            .post_json::<Value, _>(
+                                url,
+                                http::HeaderMap::new(),
+                                &json!({"synthetic":true})
+                            )
+                            .unwrap_err(),
+                        ApiError::IdentityMismatch
+                    );
+                }
+            }
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn generic_send_rejects_missing_partial_duplicate_and_invalid_url_identity() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let mut client = client(origin.clone(), origin.clone());
+        for query in [
+            "",
+            "device_id=12345",
+            "iid=67890",
+            "device_id=12345&iid=0",
+            "device_id=abc&iid=67890",
+            "device_id=12345&iid=67890&device_id=999",
+            "device_id=12345&iid=67890&iid=67890",
+        ] {
+            let mut url = origin.clone();
+            url.set_path("/service/2/device_register/");
+            url.set_query(Some(query));
+            assert_eq!(
+                client
+                    .get_json::<Value>(url.clone(), http::HeaderMap::new())
+                    .unwrap_err(),
+                ApiError::IdentityMismatch
+            );
+            assert_eq!(
+                client
+                    .post_json::<Value, _>(url, http::HeaderMap::new(), &json!({}))
+                    .unwrap_err(),
+                ApiError::IdentityMismatch
+            );
+        }
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn generic_get_and_post_with_matching_startup_identity_succeed() {
+        for path in [
+            "/reading/bookapi/detail/v/",
+            "/reading/bookapi/directory/all_items/v/",
+            "/reading/reader/full/v/",
+            "/reading/crypt/registerkey",
+        ] {
+            for post in [false, true] {
+                let (origin, handle) = server(Some(
+                    json!({"code":0,"message":"ok","data":{"accepted":true}}),
+                ));
+                let mut client = client(origin.clone(), origin.clone());
+                let mut url = origin;
+                url.set_path(path);
+                url.set_query(Some("device_id=12345&iid=67890"));
+                let result = if post {
+                    client.post_json::<Value, _>(
+                        url,
+                        http::HeaderMap::new(),
+                        &json!({"synthetic":true}),
+                    )
+                } else {
+                    client.get_json::<Value>(url, http::HeaderMap::new())
+                };
+                assert_eq!(result.unwrap(), json!({"accepted":true}));
+                let (wire, extras) = handle.join().unwrap();
+                assert!(wire.target.starts_with(path));
+                assert_eq!(extras, 0);
+            }
+        }
+    }
+
+    #[test]
     fn bootstrap_client_is_retired_and_reconfigured_client_registers_key() {
         let temp = tempfile::tempdir().unwrap();
         let store = IdentityStore::new(temp.path()).unwrap();
@@ -382,7 +515,8 @@ for line in sys.stdin:
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
             let parts: Vec<_> = line.split_whitespace().collect();
-            assert_eq!(parts[0], "POST");
+            assert!(matches!(parts[0], "GET" | "POST"));
+            let post = parts[0] == "POST";
             let target = parts[1].to_owned();
             let mut headers = std::collections::BTreeMap::new();
             loop {
@@ -394,7 +528,12 @@ for line in sys.stdin:
                 let (name, value) = line.trim_end().split_once(':').unwrap();
                 headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
             }
-            let mut body = vec![0; headers["content-length"].parse::<usize>().unwrap()];
+            let mut body = vec![
+                0;
+                headers
+                    .get("content-length")
+                    .map_or(0, |length| length.parse::<usize>().unwrap())
+            ];
             reader.read_exact(&mut body).unwrap();
             drop(reader);
             let signed = headers.remove("x-test-signed").unwrap();
@@ -409,10 +548,19 @@ for line in sys.stdin:
             assert!(signed["url"].as_str().unwrap().ends_with(&target));
             assert_eq!(signed["headers"], json!(headers));
             use md5::{Digest, Md5};
-            assert_eq!(headers["x-ss-stub"], format!("{:X}", Md5::digest(&body)));
+            if post {
+                assert_eq!(headers["x-ss-stub"], format!("{:X}", Md5::digest(&body)));
+            } else {
+                assert!(body.is_empty());
+                assert!(!headers.contains_key("x-ss-stub"));
+            }
             let wire = Wire {
                 target,
-                body: serde_json::from_slice(&body).unwrap(),
+                body: if body.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&body).unwrap()
+                },
             };
             if let Some(response) = response {
                 let bytes = serde_json::to_vec(&response).unwrap();

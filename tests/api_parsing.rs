@@ -284,6 +284,11 @@ for line in sys.stdin:
         let signer = Signer::start(SignerConfig {
             program: "python3".into(),
             args: vec!["-u".into(), "-c".into(), FAKE_SIGNER.into(), mode.into()],
+            env: [
+                ("HG_DEVICE_ID".into(), "12345".into()),
+                ("HG_INSTALL_ID".into(), "67890".into()),
+            ]
+            .into(),
             ..SignerConfig::default()
         })
         .unwrap();
@@ -368,7 +373,7 @@ for line in sys.stdin:
     ) -> (Url, mpsc::Receiver<Wire>, thread::JoinHandle<usize>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = Url::parse(&format!(
-            "http://{}/a?x=%2f&x=2+3",
+            "http://{}/a?x=%2f&x=2+3&device_id=12345&iid=67890",
             listener.local_addr().unwrap()
         ))
         .unwrap();
@@ -442,7 +447,7 @@ for line in sys.stdin:
             .collect();
         let signed: Value = serde_json::from_slice(&bytes).unwrap();
         assert!(signed["url"] == url.as_str(), "signed URL changed");
-        assert_eq!(wire.target, "/a?x=%2f&x=2+3");
+        assert_eq!(wire.target, "/a?x=%2f&x=2+3&device_id=12345&iid=67890");
         let mut sent = serde_json::Map::new();
         for (name, value) in &wire.headers {
             if !name.as_str().starts_with("x-test-") && name != "x-gorgon" {
@@ -570,7 +575,7 @@ for line in sys.stdin:
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = Url::parse(&format!(
-                "http://{}/?PRIVATE_MARKER",
+                "http://{}/?PRIVATE_MARKER&device_id=12345&iid=67890",
                 listener.local_addr().unwrap()
             ))
             .unwrap();
@@ -585,7 +590,11 @@ for line in sys.stdin:
     fn caller_payload_encoding_is_rejected_before_signing_or_http() {
         for encoding in ["gzip", "br", "identity", "gzip, br", ""] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            let url = Url::parse(&format!(
+                "http://{}/?device_id=12345&iid=67890",
+                listener.local_addr().unwrap()
+            ))
+            .unwrap();
             // Any sign invocation returns Signer(Sign), distinguishing early
             // validation from a failure after signing was attempted.
             let mut api = client("error", 1024, Duration::from_millis(100));
@@ -606,7 +615,11 @@ for line in sys.stdin:
     fn signer_cannot_introduce_payload_encoding_or_send_http() {
         for encoding in ["gzip", "br", "identity"] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            let url = Url::parse(&format!(
+                "http://{}/?device_id=12345&iid=67890",
+                listener.local_addr().unwrap()
+            ))
+            .unwrap();
             let mut api = client(
                 &format!("encoding:{encoding}"),
                 1024,
@@ -702,7 +715,7 @@ for line in sys.stdin:
             (b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n".to_vec(), ApiError::Timeout),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            let url = Url::parse(&format!("http://{}/?device_id=12345&iid=67890", listener.local_addr().unwrap())).unwrap();
             let stall = expected == ApiError::Timeout;
             let handle = thread::spawn(move || {
                 let mut stream = accept_request(&listener);

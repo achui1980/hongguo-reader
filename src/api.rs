@@ -92,6 +92,13 @@ pub struct ApiClient {
     bootstrap_used: bool,
 }
 
+/// Only register_device can select the bootstrap exception; public generic
+/// methods cannot gain it by choosing a URL path or hostname.
+enum SendIdentity {
+    Registered,
+    Bootstrap,
+}
+
 impl ApiClient {
     pub fn new(signer: Signer, config: ApiConfig) -> Result<Self, ApiError> {
         Self::with_registration_origins(
@@ -185,7 +192,7 @@ impl ApiClient {
         ]);
         let bytes = serde_json::to_vec(body).map_err(|_| ApiError::InvalidRequest)?;
         let request = self.prepare(Method::POST, url, HeaderMap::new(), Some(bytes))?;
-        let result = self.send_bytes(request);
+        let result = self.send_bytes(request, SendIdentity::Bootstrap);
         // Once bootstrap has been dispatched, even an ambiguous outcome requires
         // a fresh child. It cannot adopt the returned identity in place.
         self.bootstrap_used = true;
@@ -338,7 +345,7 @@ impl ApiClient {
     }
 
     fn send<T: DeserializeOwned>(&mut self, request: Request) -> Result<T, ApiError> {
-        let bytes = self.send_bytes(request)?;
+        let bytes = self.send_bytes(request, SendIdentity::Registered)?;
         let text = std::str::from_utf8(&bytes).map_err(|_| ApiError::InvalidJson)?;
         parse_data(text).map_err(|error| match error {
             ParseError::InvalidJson => ApiError::InvalidJson,
@@ -347,9 +354,33 @@ impl ApiClient {
         })
     }
 
-    fn send_bytes(&mut self, mut request: Request) -> Result<Vec<u8>, ApiError> {
+    fn send_bytes(
+        &mut self,
+        mut request: Request,
+        identity: SendIdentity,
+    ) -> Result<Vec<u8>, ApiError> {
         if self.bootstrap_used {
             return Err(ApiError::IdentityMismatch);
+        }
+        if matches!(identity, SendIdentity::Registered) {
+            let mut device = None;
+            let mut install = None;
+            for (name, value) in request.url().query_pairs() {
+                let slot = match name.as_ref() {
+                    "device_id" => &mut device,
+                    "iid" => &mut install,
+                    _ => continue,
+                };
+                if slot.replace(value).is_some() {
+                    return Err(ApiError::IdentityMismatch);
+                }
+            }
+            let (Some(device), Some(install)) = (device, install) else {
+                return Err(ApiError::IdentityMismatch);
+            };
+            if !self.signer.matches_identity(&device, &install) {
+                return Err(ApiError::IdentityMismatch);
+            }
         }
         let signed = self
             .signer
