@@ -1,0 +1,20 @@
+# Isolated implementation worktrees and per-plan SDD scratch
+.worktrees/
+.superpowers/
+
+# Rust build output
+/target/
+
+# Local MetaSec/APK assets and generated runtime state
+*.apk
+*.so
+*.license
+*.lic
+local-assets/
+runtime-data/
+identity.json
+keys.json
+signed-headers.json
+*-response.bin
+*-response.headers
+chapter-*.html
