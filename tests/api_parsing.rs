@@ -275,6 +275,7 @@ for line in sys.stdin:
         headers = {'X-Test-Signed':payload, 'X-Test-Sequence':str(count), 'X-Gorgon':'synthetic-security-result'}
         if mode == 'collision': headers['User-Agent'] = 'PRIVATE_MARKER'
         if mode == 'framing': headers['Content-Length'] = '999'
+        if mode.startswith('encoding:'): headers['Content-Encoding'] = mode.split(':', 1)[1]
         out = {'id':r['id'], 'headers':headers}
     print(json.dumps(out), flush=True)
 "#;
@@ -340,6 +341,27 @@ for line in sys.stdin:
         }
     }
 
+    fn accept_request(listener: &TcpListener) -> TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    return stream;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "mock server received no request before accept deadline"
+                    );
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("mock server accept failed: {}", error.kind()),
+            }
+        }
+    }
+
     fn server(
         response: Vec<u8>,
         delay: Duration,
@@ -352,7 +374,7 @@ for line in sys.stdin:
         .unwrap();
         let (tx, rx) = mpsc::channel();
         let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = accept_request(&listener);
             tx.send(read_request(&mut stream)).unwrap();
             thread::sleep(delay);
             let _ = stream.write_all(&response);
@@ -382,6 +404,31 @@ for line in sys.stdin:
         .into_bytes();
         bytes.extend_from_slice(body);
         bytes
+    }
+
+    #[test]
+    fn mock_server_fails_within_deadline_when_no_request_arrives() {
+        let (_url, rx, handle) = server(response(200, b"{}"), Duration::ZERO);
+        let start = Instant::now();
+        // This watchdog also keeps this regression test bounded if initial
+        // accept accidentally becomes blocking again.
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_secs(3)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ),
+            "mock server did not fail before the watchdog deadline"
+        );
+        assert!(start.elapsed() < Duration::from_secs(3));
+        let panic = handle
+            .join()
+            .expect_err("missing request must fail the mock server");
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(message.contains("mock server received no request before accept deadline"));
     }
 
     fn assert_signed_wire(wire: &Wire, url: &Url) {
@@ -535,6 +582,48 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn caller_payload_encoding_is_rejected_before_signing_or_http() {
+        for encoding in ["gzip", "br", "identity", "gzip, br", ""] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            // Any sign invocation returns Signer(Sign), distinguishing early
+            // validation from a failure after signing was attempted.
+            let mut api = client("error", 1024, Duration::from_millis(100));
+            let mut headers = HeaderMap::new();
+            headers.insert("content-encoding", encoding.parse().unwrap());
+            assert_eq!(
+                api.post_json::<Value, _>(url, headers, &json!({"synthetic":true})),
+                Err(ApiError::InvalidRequest)
+            );
+            listener.set_nonblocking(true).unwrap();
+            assert!(
+                matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+            );
+        }
+    }
+
+    #[test]
+    fn signer_cannot_introduce_payload_encoding_or_send_http() {
+        for encoding in ["gzip", "br", "identity"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            let mut api = client(
+                &format!("encoding:{encoding}"),
+                1024,
+                Duration::from_millis(100),
+            );
+            assert_eq!(
+                api.post_json::<Value, _>(url, HeaderMap::new(), &json!({"synthetic":true})),
+                Err(ApiError::SignatureHeaders)
+            );
+            listener.set_nonblocking(true).unwrap();
+            assert!(
+                matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+            );
+        }
+    }
+
+    #[test]
     fn invalid_urls_and_unsafe_input_headers_are_rejected_locally() {
         let mut api = client("error", 1024, Duration::from_secs(1));
         for raw in [
@@ -616,7 +705,7 @@ for line in sys.stdin:
             let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
             let stall = expected == ApiError::Timeout;
             let handle = thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
+                let mut stream = accept_request(&listener);
                 let _ = read_request(&mut stream);
                 stream.write_all(&raw).unwrap();
                 if stall { thread::sleep(Duration::from_millis(300)); }

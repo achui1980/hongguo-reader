@@ -167,6 +167,9 @@ impl ApiClient {
                 || security_header(name.as_str())
                 || name == header::HOST
                 || name == header::CONTENT_LENGTH
+                // Bodies are sent as plain bytes; no request content coding
+                // (including an explicit identity declaration) is supported.
+                || name == header::CONTENT_ENCODING
                 || name == "x-ss-stub"
                 || (name == header::ACCEPT_ENCODING && value != "identity")
             {
@@ -227,6 +230,7 @@ impl ApiClient {
                     "host"
                         | "content-length"
                         | "content-type"
+                        | "content-encoding"
                         | "accept"
                         | "accept-encoding"
                         | "user-agent"
