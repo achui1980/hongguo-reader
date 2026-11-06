@@ -2,8 +2,21 @@
 
 use std::{error::Error, fmt};
 
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::Value;
+
+/// Already-wrapped content; encryption and identity persistence belong to Task 5.
+#[derive(Serialize)]
+pub struct KeyRegisterRequest {
+    pub content: String,
+    pub keyver: i64,
+}
+
+impl fmt::Debug for KeyRegisterRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("KeyRegisterRequest [redacted]")
+    }
+}
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 pub struct ApiEnvelope<T> {
@@ -13,11 +26,32 @@ pub struct ApiEnvelope<T> {
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "BookWire")]
 pub struct Book {
     pub book_id: String,
-    #[serde(rename = "book_name")]
     pub title: String,
     pub author: String,
+}
+
+#[derive(Deserialize)]
+struct BookWire {
+    book_id: String,
+    book_name: String,
+    author: String,
+}
+
+impl TryFrom<BookWire> for Book {
+    type Error = ParseError;
+
+    fn try_from(wire: BookWire) -> Result<Self, Self::Error> {
+        let book = Self {
+            book_id: wire.book_id,
+            title: wire.book_name,
+            author: wire.author,
+        };
+        validate_book(&book)?;
+        Ok(book)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -76,7 +110,7 @@ impl fmt::Display for ParseError {
 
 impl Error for ParseError {}
 
-fn parse_data<T: DeserializeOwned>(input: &str) -> Result<T, ParseError> {
+pub(crate) fn parse_data<T: DeserializeOwned>(input: &str) -> Result<T, ParseError> {
     let value: Value = serde_json::from_str(input).map_err(|_| ParseError::InvalidJson)?;
     // Decode the envelope independently: business errors need not have success data.
     let envelope: ApiEnvelope<Value> =
@@ -106,7 +140,17 @@ pub fn parse_detail(input: &str) -> Result<BookDetail, ParseError> {
 }
 
 pub fn parse_catalog(input: &str) -> Result<CatalogPage, ParseError> {
-    let data: CatalogData = parse_data(input)?;
+    parse_data(input)
+}
+
+impl<'de> Deserialize<'de> for CatalogPage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let data = CatalogData::deserialize(deserializer)?;
+        catalog_page(data).map_err(serde::de::Error::custom)
+    }
+}
+
+fn catalog_page(data: CatalogData) -> Result<CatalogPage, ParseError> {
     validate_book(&data.book_info)?;
     let chapters = data
         .item_data_list

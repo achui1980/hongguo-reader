@@ -1,0 +1,409 @@
+//! Verified endpoint shapes and bounded, freshly signed synchronous HTTP.
+
+use std::{error::Error, fmt, io::Read, time::Duration};
+
+use http::{HeaderMap, HeaderValue, Method, header};
+use md5::{Digest, Md5};
+use reqwest::blocking::{Client, Request};
+use serde::{Serialize, de::DeserializeOwned};
+
+use crate::{
+    model::{ParseError, parse_data},
+    signer::{Signer, SignerError},
+};
+
+pub use reqwest::Url;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiError {
+    Config,
+    InvalidRequest,
+    UnsupportedPagination,
+    Signer(SignerError),
+    SignatureHeaders,
+    Transport,
+    Timeout,
+    Http { status: u16 },
+    ResponseTooLarge,
+    InvalidJson,
+    InvalidShape,
+    Business { code: i64 },
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Signer(error) => return write!(f, "signing unavailable: {error}"),
+            Self::Http { status } => return write!(f, "HTTP error (status {status})"),
+            Self::Business { code } => return write!(f, "API business error (code {code})"),
+            _ => {}
+        }
+        f.write_str(match self {
+            Self::Config => "invalid HTTP client configuration",
+            Self::InvalidRequest => "invalid API request",
+            Self::UnsupportedPagination => "catalog pagination is not verified",
+            Self::SignatureHeaders => "signer returned conflicting or unsafe headers",
+            Self::Transport => "HTTP transport failed",
+            Self::Timeout => "HTTP request deadline exceeded",
+            Self::ResponseTooLarge => "response exceeds byte limit",
+            Self::InvalidJson => "response is not valid JSON",
+            Self::InvalidShape => "response has an invalid shape",
+            Self::Signer(_) | Self::Http { .. } | Self::Business { .. } => unreachable!(),
+        })
+    }
+}
+impl Error for ApiError {}
+
+/// TLS verification is always enabled. Optional extra PEM roots augment the
+/// rustls trust store (e.g. a locally trusted enterprise CA).
+pub struct ApiConfig {
+    pub connect_timeout: Duration,
+    pub request_timeout: Duration,
+    pub max_response_bytes: usize,
+    pub root_certificate_pem: Option<Vec<u8>>,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(10),
+            request_timeout: Duration::from_secs(30),
+            max_response_bytes: 8 * 1024 * 1024,
+            root_certificate_pem: None,
+        }
+    }
+}
+
+/// Owns the persistent signer and transport. No Debug: neither identity URLs,
+/// security headers nor sensitive bodies may enter diagnostics.
+pub struct ApiClient {
+    signer: Signer,
+    http: Client,
+    max_response_bytes: usize,
+}
+
+impl ApiClient {
+    pub fn new(signer: Signer, config: ApiConfig) -> Result<Self, ApiError> {
+        if config.connect_timeout.is_zero()
+            || config.request_timeout.is_zero()
+            || config.connect_timeout > Duration::from_secs(300)
+            || config.request_timeout > Duration::from_secs(300)
+            || config.max_response_bytes == 0
+            || config.max_response_bytes > 64 * 1024 * 1024
+        {
+            return Err(ApiError::Config);
+        }
+        let mut builder = Client::builder()
+            .connect_timeout(config.connect_timeout)
+            .timeout(config.request_timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            // HTTP/1 avoids hidden HTTP/2 replay behavior and framing differences.
+            .http1_only()
+            .no_proxy();
+        if let Some(pem) = config.root_certificate_pem {
+            let certificates =
+                reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| ApiError::Config)?;
+            if certificates.is_empty() {
+                return Err(ApiError::Config);
+            }
+            for certificate in certificates {
+                builder = builder.add_root_certificate(certificate);
+            }
+        }
+        let http = builder.build().map_err(|_| ApiError::Config)?;
+        Ok(Self {
+            signer,
+            http,
+            max_response_bytes: config.max_response_bytes,
+        })
+    }
+
+    /// Returns the envelope's `data`, after checking business code independently
+    /// of its success shape. No response body or upstream error is retained.
+    pub fn get_json<T: DeserializeOwned>(
+        &mut self,
+        url: Url,
+        headers: HeaderMap,
+    ) -> Result<T, ApiError> {
+        let request = self.prepare(Method::GET, url, headers, None)?;
+        self.send(request)
+    }
+
+    /// Serialize exactly once; M0's uppercase MD5 stub covers those same bytes.
+    /// No automatic retry is performed, including after an ambiguous POST error.
+    pub fn post_json<T: DeserializeOwned, B: Serialize>(
+        &mut self,
+        url: Url,
+        headers: HeaderMap,
+        body: &B,
+    ) -> Result<T, ApiError> {
+        let body = serde_json::to_vec(body).map_err(|_| ApiError::InvalidRequest)?;
+        let request = self.prepare(Method::POST, url, headers, Some(body))?;
+        self.send(request)
+    }
+
+    fn prepare(
+        &self,
+        method: Method,
+        url: Url,
+        mut headers: HeaderMap,
+        body: Option<Vec<u8>>,
+    ) -> Result<Request, ApiError> {
+        let loopback = matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+            || matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback());
+        if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+            || url.host().is_none()
+        {
+            return Err(ApiError::InvalidRequest);
+        }
+        for (name, value) in &headers {
+            if headers.get_all(name).iter().count() != 1
+                || value.to_str().is_err()
+                || reserved_header(name.as_str())
+                || security_header(name.as_str())
+                || name == header::HOST
+                || name == header::CONTENT_LENGTH
+                || name == "x-ss-stub"
+                || (name == header::ACCEPT_ENCODING && value != "identity")
+            {
+                return Err(ApiError::InvalidRequest);
+            }
+        }
+        headers
+            .entry(header::USER_AGENT)
+            .or_insert(HeaderValue::from_static(
+                "com.phoenix.read/74332 (Linux; Android 14)",
+            ));
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+        headers
+            .entry(header::ACCEPT)
+            .or_insert(HeaderValue::from_static("*/*"));
+        let host = &url[url::Position::BeforeHost..url::Position::AfterPort];
+        headers.insert(
+            header::HOST,
+            HeaderValue::from_str(host).map_err(|_| ApiError::InvalidRequest)?,
+        );
+        let mut builder = self.http.request(method, url.clone());
+        if let Some(body) = body {
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            );
+            headers.insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&body.len().to_string())
+                    .map_err(|_| ApiError::InvalidRequest)?,
+            );
+            headers.insert(
+                "x-ss-stub",
+                HeaderValue::from_str(&format!("{:X}", Md5::digest(&body)))
+                    .map_err(|_| ApiError::InvalidRequest)?,
+            );
+            builder = builder.body(body);
+        }
+        builder
+            .headers(headers)
+            .build()
+            .map_err(|_| ApiError::InvalidRequest)
+    }
+
+    fn send<T: DeserializeOwned>(&mut self, mut request: Request) -> Result<T, ApiError> {
+        let signed = self
+            .signer
+            .sign(request.url().as_str(), request.headers())
+            .map_err(ApiError::Signer)?;
+        for name in signed.keys() {
+            if request.headers().contains_key(name)
+                || reserved_header(name.as_str())
+                || matches!(
+                    name.as_str(),
+                    "host"
+                        | "content-length"
+                        | "content-type"
+                        | "accept"
+                        | "accept-encoding"
+                        | "user-agent"
+                        | "x-ss-stub"
+                )
+            {
+                return Err(ApiError::SignatureHeaders);
+            }
+        }
+        request.headers_mut().extend(signed);
+        // The already-built request is executed directly: no URL, body, default
+        // header, serialization or request-builder changes after this point.
+        let response = self.http.execute(request).map_err(transport_error)?;
+        if !response.status().is_success() {
+            return Err(ApiError::Http {
+                status: response.status().as_u16(),
+            });
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > self.max_response_bytes as u64)
+        {
+            return Err(ApiError::ResponseTooLarge);
+        }
+        let mut bytes = Vec::new();
+        response
+            .take(self.max_response_bytes as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::TimedOut
+                    || error
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<reqwest::Error>())
+                        .is_some_and(reqwest::Error::is_timeout)
+                {
+                    ApiError::Timeout
+                } else {
+                    ApiError::Transport
+                }
+            })?;
+        if bytes.len() > self.max_response_bytes {
+            return Err(ApiError::ResponseTooLarge);
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| ApiError::InvalidJson)?;
+        parse_data(text).map_err(|error| match error {
+            ParseError::InvalidJson => ApiError::InvalidJson,
+            ParseError::InvalidShape => ApiError::InvalidShape,
+            ParseError::Business { code } => ApiError::Business { code },
+        })
+    }
+}
+
+fn transport_error(error: reqwest::Error) -> ApiError {
+    if error.is_timeout() {
+        ApiError::Timeout
+    } else {
+        ApiError::Transport
+    }
+}
+
+fn reserved_header(name: &str) -> bool {
+    matches!(
+        name,
+        "connection"
+            | "transfer-encoding"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "expect"
+            | "proxy-authorization"
+            | "proxy-connection"
+    )
+}
+
+fn security_header(name: &str) -> bool {
+    matches!(
+        name,
+        "x-gorgon" | "x-argus" | "x-helios" | "x-khronos" | "x-ladon" | "x-medusa" | "x-neptune"
+    )
+}
+
+/// Snapshot common parameters immediately before each call. Callers supply the
+/// current millisecond ticket and existing identity; no identity is generated.
+/// Deliberately has no Debug implementation because it retains identity values.
+pub struct EndpointBuilder {
+    device_id: String,
+    install_id: String,
+    ticket_ms: u64,
+}
+
+impl EndpointBuilder {
+    pub fn new(device_id: &str, install_id: &str, ticket_ms: u64) -> Result<Self, ApiError> {
+        if device_id.trim().is_empty() || install_id.trim().is_empty() {
+            return Err(ApiError::InvalidRequest);
+        }
+        Ok(Self {
+            device_id: device_id.into(),
+            install_id: install_id.into(),
+            ticket_ms,
+        })
+    }
+
+    fn url(&self, path: &str, parameters: &[(&str, &str)]) -> Result<Url, ApiError> {
+        if parameters.iter().any(|(_, value)| value.trim().is_empty()) {
+            return Err(ApiError::InvalidRequest);
+        }
+        let mut url =
+            Url::parse("https://reading.snssdk.com").map_err(|_| ApiError::InvalidRequest)?;
+        url.set_path(path);
+        url.query_pairs_mut()
+            .extend_pairs([
+                ("device_platform", "android"),
+                ("os", "android"),
+                ("ssmix", "a"),
+                ("_rticket", &self.ticket_ms.to_string()),
+                ("channel", "huawei_8662_64"),
+                ("aid", "8662"),
+                ("app_name", "novelread"),
+                ("version_code", "74332"),
+                ("version_name", "7.4.3.32"),
+                ("device_type", "sdk_gphone64_arm64"),
+                ("os_api", "34"),
+                ("os_version", "14"),
+                ("host_abi", "arm64-v8a"),
+                ("device_id", &self.device_id),
+                ("iid", &self.install_id),
+            ])
+            .extend_pairs(parameters.iter().copied());
+        Ok(url)
+    }
+
+    pub fn book_detail_url(&self, book_id: &str) -> Result<Url, ApiError> {
+        self.url(
+            "/reading/bookapi/detail/v/",
+            &[
+                ("book_id", book_id),
+                ("book_type", "0"),
+                ("need_version", "false"),
+            ],
+        )
+    }
+
+    /// Only the all-items, single-response contract was observed. Fail closed
+    /// rather than introducing guessed cursor/page query names.
+    pub fn catalog_url(&self, book_id: &str, pagination: Option<&str>) -> Result<Url, ApiError> {
+        if pagination.is_some() {
+            return Err(ApiError::UnsupportedPagination);
+        }
+        self.url(
+            "/reading/bookapi/directory/all_items/v/",
+            &[
+                ("book_id", book_id),
+                ("book_type", "0"),
+                ("need_version", "false"),
+            ],
+        )
+    }
+
+    pub fn key_register_url(&self) -> Result<Url, ApiError> {
+        self.url("/reading/crypt/registerkey", &[])
+    }
+
+    pub fn chapter_url(
+        &self,
+        book_id: &str,
+        item_id: &str,
+        key_register_ts: u64,
+    ) -> Result<Url, ApiError> {
+        self.url(
+            "/reading/reader/full/v/",
+            &[
+                ("book_id", book_id),
+                ("item_id", item_id),
+                ("key_register_ts", &key_register_ts.to_string()),
+                ("req_type", "1"),
+                ("unlock_mode", "1"),
+            ],
+        )
+    }
+}
