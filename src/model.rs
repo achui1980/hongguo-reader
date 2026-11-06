@@ -5,6 +5,105 @@ use std::{error::Error, fmt};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
+/// Local schema, not the device_register response. No tokens are retained.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceIdentity {
+    pub device_id: String,
+    pub install_id: String,
+    pub cdid: String,
+    /// M0's `clientudid` installation parameter.
+    pub client_id: String,
+    /// M0's `openudid` installation parameter.
+    pub open_id: String,
+    pub registered_at: i64,
+}
+
+impl fmt::Debug for DeviceIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DeviceIdentity [redacted]")
+    }
+}
+
+/// Retains the server's AES-wrapped legacy key, not its decrypted chapter key.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RegisteredKey {
+    pub legacy_key: String,
+    pub key_version: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_register_ts: Option<u64>,
+}
+
+impl fmt::Debug for RegisteredKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RegisteredKey [redacted]")
+    }
+}
+
+/// Top-level bootstrap response (unlike the reading API's code/data envelope).
+/// Unknown response fields, including tokens, are discarded.
+#[derive(Deserialize)]
+pub struct DeviceRegisterResponse {
+    pub device_id: u64,
+    pub install_id: u64,
+    pub device_id_str: String,
+    pub install_id_str: String,
+}
+
+#[derive(Serialize)]
+pub struct DeviceRegisterRequest {
+    pub header: InstallationHeader,
+    pub magic_tag: &'static str,
+    #[serde(rename = "_gen_time")]
+    pub generated_at_ms: u64,
+}
+
+#[derive(Serialize)]
+pub struct InstallationHeader {
+    pub aid: u32,
+    pub app_name: &'static str,
+    pub package: &'static str,
+    pub app_version: &'static str,
+    pub version_code: u32,
+    pub manifest_version_code: u32,
+    pub update_version_code: u32,
+    pub channel: &'static str,
+    pub os: &'static str,
+    pub os_version: &'static str,
+    pub os_api: u32,
+    pub device_model: &'static str,
+    pub device_brand: &'static str,
+    pub device_manufacturer: &'static str,
+    pub cpu_abi: &'static str,
+    pub density_dpi: u32,
+    pub display_density: &'static str,
+    pub resolution: &'static str,
+    pub language: &'static str,
+    pub timezone: u32,
+    pub access: &'static str,
+    pub cdid: String,
+    pub clientudid: String,
+    pub openudid: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct KeyRegisterResponse {
+    pub key: String,
+    pub keyver: i64,
+}
+
+impl fmt::Debug for DeviceRegisterRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DeviceRegisterRequest [redacted]")
+    }
+}
+impl fmt::Debug for DeviceRegisterResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DeviceRegisterResponse [redacted]")
+    }
+}
+
 /// Already-wrapped content; encryption and identity persistence belong to Task 5.
 #[derive(Serialize)]
 pub struct KeyRegisterRequest {

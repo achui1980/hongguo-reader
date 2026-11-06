@@ -8,7 +8,10 @@ use reqwest::blocking::{Client, Request};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
-    model::{ParseError, parse_data},
+    model::{
+        DeviceIdentity, DeviceRegisterRequest, DeviceRegisterResponse, KeyRegisterRequest,
+        KeyRegisterResponse, ParseError, RegisteredKey, parse_data,
+    },
     signer::{Signer, SignerError},
 };
 
@@ -80,10 +83,47 @@ pub struct ApiClient {
     signer: Signer,
     http: Client,
     max_response_bytes: usize,
+    device_origin: Url,
+    reading_origin: Url,
 }
 
 impl ApiClient {
     pub fn new(signer: Signer, config: ApiConfig) -> Result<Self, ApiError> {
+        Self::with_registration_origins(
+            signer,
+            config,
+            Url::parse("https://log.snssdk.com").map_err(|_| ApiError::Config)?,
+            Url::parse("https://reading.snssdk.com").map_err(|_| ApiError::Config)?,
+        )
+    }
+
+    /// Alternate registration origins for controlled service deployments/tests.
+    /// Non-default origins are restricted to literal loopback HTTP(S).
+    pub fn with_registration_origins(
+        signer: Signer,
+        config: ApiConfig,
+        device_origin: Url,
+        reading_origin: Url,
+    ) -> Result<Self, ApiError> {
+        for (origin, expected) in [
+            (&device_origin, "log.snssdk.com"),
+            (&reading_origin, "reading.snssdk.com"),
+        ] {
+            let local = matches!(origin.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+                || matches!(origin.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback());
+            if !((origin.scheme() == "https"
+                && origin.host_str() == Some(expected)
+                && origin.port().is_none())
+                || (local && matches!(origin.scheme(), "http" | "https")))
+                || origin.path() != "/"
+                || origin.query().is_some()
+                || origin.fragment().is_some()
+                || !origin.username().is_empty()
+                || origin.password().is_some()
+            {
+                return Err(ApiError::Config);
+            }
+        }
         if config.connect_timeout.is_zero()
             || config.request_timeout.is_zero()
             || config.connect_timeout > Duration::from_secs(300)
@@ -116,7 +156,65 @@ impl ApiClient {
             signer,
             http,
             max_response_bytes: config.max_response_bytes,
+            device_origin,
+            reading_origin,
         })
+    }
+
+    /// Signed once, sent once. Bootstrap is not a reading API envelope.
+    pub fn register_device(
+        &mut self,
+        body: &DeviceRegisterRequest,
+        request_id: &str,
+    ) -> Result<DeviceRegisterResponse, ApiError> {
+        let mut url = self.device_origin.clone();
+        url.set_path("/service/2/device_register/");
+        url.query_pairs_mut().extend_pairs([
+            ("aid", "8662"),
+            ("app_name", "novelread"),
+            ("device_platform", "android"),
+            ("version_code", "74332"),
+            ("channel", "huawei_8662_64"),
+            ("req_id", request_id),
+        ]);
+        let bytes = serde_json::to_vec(body).map_err(|_| ApiError::InvalidRequest)?;
+        let request = self.prepare(Method::POST, url, HeaderMap::new(), Some(bytes))?;
+        let bytes = self.send_bytes(request)?;
+        let response: DeviceRegisterResponse =
+            serde_json::from_slice(&bytes).map_err(|_| ApiError::InvalidShape)?;
+        if response.device_id == 0
+            || response.install_id == 0
+            || !crate::identity::positive_id(&response.device_id_str)
+            || !crate::identity::positive_id(&response.install_id_str)
+            || response.device_id_str.parse::<u64>().ok() != Some(response.device_id)
+            || response.install_id_str.parse::<u64>().ok() != Some(response.install_id)
+        {
+            return Err(ApiError::InvalidShape);
+        }
+        Ok(response)
+    }
+
+    /// Persists neither request nor response; KeyStore owns that lifecycle.
+    pub fn register_key(
+        &mut self,
+        identity: &DeviceIdentity,
+        body: &KeyRegisterRequest,
+        ticket_ms: u64,
+    ) -> Result<RegisteredKey, ApiError> {
+        crate::identity::validate_identity(identity).map_err(|_| ApiError::InvalidRequest)?;
+        let observed = EndpointBuilder::new(&identity.device_id, &identity.install_id, ticket_ms)?
+            .key_register_url()?;
+        let mut url = self.reading_origin.clone();
+        url.set_path(observed.path());
+        url.set_query(observed.query());
+        let response: KeyRegisterResponse = self.post_json(url, HeaderMap::new(), body)?;
+        let key = RegisteredKey {
+            legacy_key: response.key,
+            key_version: response.keyver,
+            key_register_ts: None,
+        };
+        crate::identity::validate_key(&key).map_err(|_| ApiError::InvalidShape)?;
+        Ok(key)
     }
 
     /// Returns the envelope's `data`, after checking business code independently
@@ -217,7 +315,17 @@ impl ApiClient {
             .map_err(|_| ApiError::InvalidRequest)
     }
 
-    fn send<T: DeserializeOwned>(&mut self, mut request: Request) -> Result<T, ApiError> {
+    fn send<T: DeserializeOwned>(&mut self, request: Request) -> Result<T, ApiError> {
+        let bytes = self.send_bytes(request)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| ApiError::InvalidJson)?;
+        parse_data(text).map_err(|error| match error {
+            ParseError::InvalidJson => ApiError::InvalidJson,
+            ParseError::InvalidShape => ApiError::InvalidShape,
+            ParseError::Business { code } => ApiError::Business { code },
+        })
+    }
+
+    fn send_bytes(&mut self, mut request: Request) -> Result<Vec<u8>, ApiError> {
         let signed = self
             .signer
             .sign(request.url().as_str(), request.headers())
@@ -274,12 +382,7 @@ impl ApiClient {
         if bytes.len() > self.max_response_bytes {
             return Err(ApiError::ResponseTooLarge);
         }
-        let text = std::str::from_utf8(&bytes).map_err(|_| ApiError::InvalidJson)?;
-        parse_data(text).map_err(|error| match error {
-            ParseError::InvalidJson => ApiError::InvalidJson,
-            ParseError::InvalidShape => ApiError::InvalidShape,
-            ParseError::Business { code } => ApiError::Business { code },
-        })
+        Ok(bytes)
     }
 }
 
