@@ -85,6 +85,13 @@ Other structural detail observations:
   the complete sanitized path/type union for each response, including these
   fields, rather than putting them into an application model.
 
+Review-round hardening: the current probe emits only path-scoped allowlisted
+core/observed schema keys. Unknown or dynamic keys and their subtrees are omitted
+and flagged with `unknown_fields_omitted`, without echoing their names. The
+earlier external live snapshots predate this restriction. An empty pagination
+list from the hardened probe cannot establish absence of unknown pagination
+fields; the pagination observations above refer to the original live capture.
+
 ### Catalog
 
 Both successful catalogs have root `code: integer`, `message: string`,
@@ -184,3 +191,17 @@ than argv. Do not run independent M0 helpers concurrently: they do not honor
 this tool's advisory lock. The subprocess adapter tests exercise request
 construction, GET/TLS constraints, private-file restoration, and sanitized
 success/business/shape/JSON/HTTP/transport paths without live service access.
+
+The subprocess reader now caps signer stdout/stderr at 1 MiB / 256 KiB and curl
+stdout/stderr at 8 MiB + 4 bytes / 64 KiB. It drains both streams and stdin
+concurrently, terminates the owned process group on overflow/deadline, escalates
+to SIGKILL when needed, reaps the child, closes pipes, and reports only sanitized
+errors. Restoration attempts every exchange file even after an individual
+failure, always closes the directory-lock descriptor, and surfaces a sanitized
+`cleanup` error if any operation failed.
+
+`ok` now also requires endpoint-specific evidence: a nonempty book ID, title and
+author in detail `data` or catalog `data.book_info`; catalog additionally requires
+a nonempty `item_data_list` with valid IDs and nonblank titles on every row.
+Null/empty `code=0` data is therefore not verified success. The generic envelope
+validator still returns any `data` value for integer `code=0`.

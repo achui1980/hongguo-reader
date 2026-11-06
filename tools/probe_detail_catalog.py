@@ -11,6 +11,8 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
+import signal
 import subprocess
 import time
 from urllib.parse import urlencode, urlsplit
@@ -20,7 +22,101 @@ PATHS = {
     "detail": "/reading/bookapi/detail/v/",
     "catalog": "/reading/bookapi/directory/all_items/v/",
 }
-PRIVATE_KEY = re.compile(r"token|cookie|secret|signature|authorization|device|install|encrypt|content|password|session|key", re.I)
+# Path-scoped schema names: response-controlled dictionary keys never become
+# output paths unless explicitly recognized here. Unknown subtrees are omitted.
+BOOK_KEYS = frozenset("""book_id book_name author author_id book_type abstract
+thumb_url thumb_uri word_number serial_count creation_status update_status
+first_chapter_item_id second_chapter_item_id last_chapter_item_id
+first_chapter_title last_chapter_title last_chapter_update_time related_bookids
+related_audio_bookids related_audio_book_id score category category_v2 tags
+hide_listen_ball ai_character_cards directory_tags title_page_tags
+read_count_show_strategy author_info original_author_ids audio_enable_random_play
+ai_video_aspect_ratio para_match_infos real_chapter_order sub_abstract use_square_pic isbn""".split())
+SCHEMA_KEYS = {
+    "$": frozenset(("code", "message", "data", "ban_recover")),
+    "$.data": BOOK_KEYS | frozenset(("item_list", "item_data_list", "book_info",
+                                     "additional_item_data_list", "catalog_data", "origin_chapter_ad_status")),
+    "$.data.book_info": BOOK_KEYS,
+    "$.data.item_data_list[]": frozenset("item_id version title volume_name chapter_type first_pass_time chapter_word_number is_review".split()),
+    "$.data.catalog_data[]": frozenset(("catalog_id", "catalog_title", "item_id")),
+    "$.data.author_info": frozenset("can_follow is_author is_cp gender profile_gender relation_type author_role description encode_user_id user_avatar user_id user_name has_medal is_cancelled is_official_cert is_vip ugc_read_book_count user_type fans_schema follow_schema".split()),
+}
+
+
+def run_bounded(command, *, timeout, stdout_limit, stderr_limit, input=b"", **kwargs):
+    """Drain both pipes with hard byte limits; kill/reap on overflow or timeout.
+
+    Nonblocking stdin shares the selector so a child cannot deadlock capture by
+    writing before reading. No captured diagnostic bytes enter exception text.
+    """
+    buffers = {"stdout": bytearray(), "stderr": bytearray()}
+    limits = {"stdout": stdout_limit, "stderr": stderr_limit}
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, start_new_session=True, **kwargs)
+    selector = selectors.DefaultSelector()
+    deadline = time.monotonic() + timeout
+    pending = memoryview(input)
+    try:
+        for name in buffers:
+            stream = getattr(process, name)
+            os.set_blocking(stream.fileno(), False)
+            selector.register(stream, selectors.EVENT_READ, name)
+        if pending:
+            os.set_blocking(process.stdin.fileno(), False)
+            selector.register(process.stdin, selectors.EVENT_WRITE, "stdin")
+        else:
+            process.stdin.close()
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProbeError("timeout", "bounded subprocess deadline exceeded")
+            for key, _ in selector.select(remaining):
+                if key.data == "stdin":
+                    try:
+                        pending = pending[os.write(key.fd, pending[:65536]):]
+                    except BrokenPipeError:
+                        pending = memoryview(b"")
+                    if not pending:
+                        selector.unregister(key.fileobj)
+                        key.fileobj.close()
+                    continue
+                name = key.data
+                # Read only one byte beyond the remaining allowance, not a
+                # possibly unbounded communicate()/read() allocation.
+                chunk = os.read(key.fd, min(65536, limits[name] - len(buffers[name]) + 1))
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    key.fileobj.close()
+                elif len(buffers[name]) + len(chunk) > limits[name]:
+                    raise ProbeError("overflow", "subprocess output byte limit exceeded")
+                else:
+                    buffers[name].extend(chunk)
+        try:
+            code = process.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            raise ProbeError("timeout", "bounded subprocess deadline exceeded") from None
+        return subprocess.CompletedProcess(command, code, bytes(buffers["stdout"]), bytes(buffers["stderr"]))
+    finally:
+        try:
+            # Also release descendants that inherited pipes. The owned process
+            # group cannot outlive a failed capture, even if SIGTERM is ignored.
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+        finally:
+            selector.close()
+            for stream in (process.stdin, process.stdout, process.stderr):
+                stream.close()
 
 
 def build_url(endpoint, book_id, identity, timestamp_ms):
@@ -67,8 +163,9 @@ def signed_get(root, identity, url, cacert):
                 stream.write(value)
         env = dict(os.environ, HG_DEVICE_ID=str(identity["device_id"]),
                    HG_INSTALL_ID=str(identity["install_id"]))
-        signed = subprocess.run(["java", "-cp", ".:deps/*", "DesktopProbe"],
-                                cwd=root, env=env, capture_output=True, timeout=120,
+        signed = run_bounded(["java", "-cp", ".:deps/*", "DesktopProbe"],
+                                cwd=root, env=env, timeout=120,
+                                stdout_limit=1048576, stderr_limit=262144,
                                 umask=0o077)
         if signed.returncode:
             raise ProbeError("signer", "signer failed; diagnostics suppressed")
@@ -90,9 +187,9 @@ def signed_get(root, identity, url, cacert):
             config.append("cacert = " + quote(str(cacert)))
         for key, value in headers.items():
             config.append("header = " + quote(key + ": " + value))
-        response = subprocess.run(["curl", "--disable", "--config", "-"],
+        response = run_bounded(["curl", "--disable", "--config", "-"],
                                   input=("\n".join(config) + "\n").encode(),
-                                  capture_output=True, timeout=50)
+                                  stdout_limit=8388608 + 4, stderr_limit=65536, timeout=50)
         if response.returncode:
             raise ProbeError("transport", f"curl failed with exit code {response.returncode}")
         body, status = response.stdout.rsplit(b"\n", 1)
@@ -102,17 +199,28 @@ def signed_get(root, identity, url, cacert):
     except (OSError, ValueError, KeyError, TypeError):
         raise ProbeError("local", "local signer or transport setup failed; diagnostics suppressed") from None
     finally:
-        for name, original in saved.items():
-            path = root / name
-            path.unlink(missing_ok=True)
-            if original is not None:
-                with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
-                    stream.write(original[0])
-                path.chmod(original[1])
-        os.close(fd)
+        cleanup_errors = 0
+        try:
+            for name, original in saved.items():
+                try:
+                    path = root / name
+                    path.unlink(missing_ok=True)
+                    if original is not None:
+                        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+                            stream.write(original[0])
+                        path.chmod(original[1])
+                except OSError:
+                    cleanup_errors += 1
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                cleanup_errors += 1
+        if cleanup_errors:
+            raise ProbeError("cleanup", f"signer cleanup failed for {cleanup_errors} operations; diagnostics suppressed") from None
 
 
-def summarize_response(http_status, body):
+def summarize_response(http_status, body, *, endpoint):
     """Retain structure and allowlisted public metadata, never raw messages."""
     result = {"http_status": http_status, "response_bytes": len(body)}
     try:
@@ -167,13 +275,11 @@ def summarize_response(http_status, body):
                             if int(candidate) > 0 and candidate not in related:
                                 related.append(candidate)
             for key, item in node.items():
-                if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,79}", key):
+                if key not in SCHEMA_KEYS.get(path, ()):
+                    result["unknown_fields_omitted"] = True
                     continue
                 child = path + "." + key
-                if re.search(r"cursor|has_more|next_page|page_token", key, re.I):
-                    pagination.append({"path": child, "nonempty": bool(item)})
-                if not PRIVATE_KEY.search(key):
-                    walk(item, child, depth + 1)
+                walk(item, child, depth + 1)
 
     walk(value, "$")
     result.update(structure=structure, pagination=pagination, books=books,
@@ -181,7 +287,21 @@ def summarize_response(http_status, body):
     if isinstance(value, dict) and type(value.get("code")) is int:
         result["business_code"] = value["code"]
     try:
-        validate_envelope(value)
+        data = validate_envelope(value)
+        if not isinstance(data, dict) or endpoint not in PATHS:
+            raise ProbeError("shape", "endpoint data must be an object")
+        book = data if endpoint == "detail" else data.get("book_info")
+        if (not isinstance(book, dict) or not public_id(book.get("book_id"))
+                or not all(isinstance(book.get(key), str) and book[key].strip()
+                           for key in ("book_name", "author"))):
+            raise ProbeError("shape", "endpoint requires nonempty book metadata")
+        if endpoint == "catalog":
+            rows = data.get("item_data_list")
+            if (not isinstance(rows, list) or not rows
+                    or not all(isinstance(row, dict) and public_id(row.get("item_id"))
+                               and isinstance(row.get("title"), str) and row["title"].strip()
+                               for row in rows)):
+                raise ProbeError("shape", "catalog requires nonempty chapter rows")
         result["status"] = "ok"
     except ProbeError as error:
         result["status"] = error.kind
@@ -234,7 +354,7 @@ def main() -> int:
                 try:
                     url = build_url(endpoint, book_id, identity, int(time.time() * 1000))
                     status, body = signed_get(root, identity, url, args.cacert)
-                    record.update(summarize_response(status, body))
+                    record.update(summarize_response(status, body, endpoint=endpoint))
                 except ProbeError as error:
                     record.update(status=error.kind, error=str(error))
                 results.append(record)
