@@ -1,5 +1,17 @@
 # Detail and catalog API contract — live verification
 
+## Task 8 follow-up (2026-11-07)
+
+The actual Rust worker and visible native ReaderApp auto-harness returned validated
+detail/catalog success for both approved IDs. Current counts are 1,435 and 684;
+the known catalog has grown since Task 1. Both use the verified single-response
+catalog path; no unverified pagination was followed. First/next/previous/last
+chapters decrypted/rendered with existing persisted exact-version keys. The
+second book carries encrypted HTML `text_type=2`, admitted after an in-memory
+decryption/projection check and failing-then-passing synthetic regressions.
+Full evidence boundaries and safe request counts:
+[Task 8 acceptance](task-8-acceptance.md).
+
 ## Result (2026-11-06 UTC)
 
 **Task 1 gate satisfied:** independently signed desktop GETs returned HTTP 200,
@@ -8,10 +20,10 @@ All calls reused the saved M0 desktop identity. No registration or POST was run.
 Only structural metadata and the explicitly permitted public verification fields
 were retained; raw response bodies remained in memory.
 
-| Book ID | Title | Author | Detail | Catalog | Rows | First / last item ID |
-|---|---|---|---|---|---|---|
-| `7520196476979399705` | 让你出狱，不是让你医武双绝 | 梁七少 | 200 / 0 | 200 / 0 | 1,429 | `7520577261032983614` / `7704712112269970494` |
-| `7430102922739862553` | 碎苍天 | 喜欢二次元的宅熊 | 200 / 0 | 200 / 0 | 684 | `7435921796035002942` / `7679487885816381977` |
+| Approved book ID | Detail | Catalog | Rows |
+|---|---|---|---|
+| `7520196476979399705` | 200 / 0 | 200 / 0 | 1,429 |
+| `7430102922739862553` | 200 / 0 | 200 / 0 | 684 |
 
 The second ID came from the existing local `0/reading_db_0` SQLite table
 `t_video_history_record.book_id` (read-only query), then was confirmed by live

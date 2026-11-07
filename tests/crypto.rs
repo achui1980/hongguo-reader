@@ -34,7 +34,7 @@ fn chapter_metadata_requires_explicit_supported_compression_and_key_version() {
         serde_json::json!({"key_version":"42"}),
         serde_json::json!({"content":""}),
         serde_json::json!({"crypt_status":1}),
-        serde_json::json!({"text_type":2}),
+        serde_json::json!({"text_type":3}),
     ] {
         let mut data = serde_json::json!({"content":"synthetic","compress_status":0,"key_version":42,"crypt_status":0,"text_type":1});
         data.as_object_mut()
@@ -67,6 +67,25 @@ fn chapter_metadata_requires_explicit_supported_compression_and_key_version() {
 
 const KEY: [u8; 16] = [0x37; 16];
 const WRAPPER: [u8; 16] = [0x91; 16];
+
+#[test]
+fn observed_text_type_two_still_requires_cbc_and_inert_html_projection() {
+    use hongguo_reader_demo::api::parse_chapter;
+    let body = serde_json::json!({"code":0,"message":"ok","data":{
+        "content":encrypt(b"<p>Second book &amp; paragraph.</p><p>End.</p>", &KEY),
+        "compress_status":0,"key_version":42,"crypt_status":0,"text_type":2}})
+    .to_string();
+    let chapter = parse_chapter(&body).expect("observed encrypted HTML text type must be admitted");
+    let decoded = decrypt_chapter(&chapter.content, &key(), chapter.compressed).unwrap();
+    assert_eq!(
+        html_to_readable(&decoded).unwrap(),
+        "Second book & paragraph.\n\nEnd."
+    );
+    let mut malformed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    malformed["data"]["content"] = "plaintext must never bypass decryption".into();
+    let chapter = parse_chapter(&malformed.to_string()).unwrap();
+    assert!(decrypt_chapter(&chapter.content, &key(), chapter.compressed).is_err());
+}
 
 fn encrypt(plain: &[u8], key: &[u8; 16]) -> String {
     let iv = [0x23; 16];

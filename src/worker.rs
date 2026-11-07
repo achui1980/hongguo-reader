@@ -773,6 +773,34 @@ for line in sys.stdin:
         serde_json::json!({"code":0,"message":"ok","data":{"content":ciphertext("<p>Readable 文字</p>".as_bytes(), [9;16]),"key_version":version,"compress_status":0,"crypt_status":0,"text_type":1}}).to_string()
     }
     #[test]
+    fn second_text_type_uses_cached_exact_key_without_registration() {
+        let temp = tempfile::tempdir().unwrap();
+        IdentityStore::new(temp.path())
+            .unwrap()
+            .save(&identity())
+            .unwrap();
+        KeyStore::new(temp.path(), &identity())
+            .unwrap()
+            .save(&RegisteredKey {
+                legacy_key: ciphertext(&[9; 16], [7; 16]),
+                key_version: 42,
+                key_register_ts: None,
+            })
+            .unwrap();
+        let mut response: serde_json::Value = serde_json::from_str(&chapter(42)).unwrap();
+        response["data"]["text_type"] = 2.into();
+        let (origin, server) = server(vec![("/reading/reader/full/v/", response.to_string())]);
+        let mut backend = LiveBackend {
+            config: Ok(runtime(temp.path(), origin)),
+            session: None,
+            registration_attempted: false,
+        };
+        let result = backend.load_chapter("100", "10", &|_| {});
+        drop(backend);
+        server.join().unwrap();
+        assert_eq!(result.unwrap(), "Readable 文字");
+    }
+    #[test]
     fn bootstrap_is_reaped_then_saved_identity_and_state_lease_are_reused() {
         let temp = tempfile::tempdir().unwrap();
         let (origin, server) = server(vec![("/service/2/device_register/", r#"{"device_id":12345,"install_id":67890,"device_id_str":"12345","install_id_str":"67890"}"#.into())]);

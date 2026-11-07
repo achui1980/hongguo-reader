@@ -22,3 +22,14 @@ signed-headers.json
 *-response.bin
 *-response.headers
 chapter-*.html
+
+# External acceptance/configuration outputs (never real-data evidence in Git)
+private-data/
+signer-state/
+registration-pending.json
+wrapping*.bin
+*-license.txt
+*.har
+*.pcap
+*.pcapng
+*.screenshot.png

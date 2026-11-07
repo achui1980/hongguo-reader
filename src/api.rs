@@ -18,7 +18,8 @@ use crate::{
 pub use reqwest::Url;
 
 /// Ciphertext only. Metadata is required and restricted to the verified Java
-/// branch: crypt_status=0 and text_type=1 still carry encrypted HTML in M0.
+/// branch: crypt_status=0 and text_type=1/2 carry encrypted HTML in the two
+/// live-verified books. Neither text type permits plaintext bypass.
 #[derive(serde::Deserialize)]
 #[serde(try_from = "ChapterWire")]
 pub struct EncryptedChapter {
@@ -87,7 +88,7 @@ impl TryFrom<ChapterWire> for EncryptedChapter {
             || wire.compress_status > 1
             || wire.key_version <= 0
             || wire.crypt_status != 0
-            || wire.text_type != 1
+            || !matches!(wire.text_type, 1 | 2)
         {
             return Err(ParseError::InvalidShape);
         }
