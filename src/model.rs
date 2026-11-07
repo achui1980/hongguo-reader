@@ -124,7 +124,7 @@ pub struct ApiEnvelope<T> {
     pub data: T,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(try_from = "BookWire")]
 pub struct Book {
     pub book_id: String,
@@ -153,7 +153,7 @@ impl TryFrom<BookWire> for Book {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChapterItem {
     pub item_id: String,
     pub title: String,

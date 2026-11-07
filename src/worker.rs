@@ -1,0 +1,958 @@
+//! One serialized owner of HTTP, signer leases, private identity and decoding.
+use crate::{
+    api::{ApiClient, ApiConfig, ApiError, EncryptedChapter, EndpointBuilder, Url},
+    crypto::{self, CryptoError},
+    identity::{IdentityError, IdentityStore, KeyStore, StoreError, WrappingKey},
+    model::{Book, BookDetail, CatalogPage, ChapterItem, DeviceIdentity},
+    signer::{Signer, SignerConfig},
+};
+use std::{
+    fmt,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, SyncSender, TrySendError},
+    },
+    thread,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Previous,
+    Next,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerCommand {
+    LoadBook { book_id: String },
+    LoadChapter { book_id: String, item_id: String },
+    LoadAdjacentChapter { direction: Direction },
+    Retry,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Startup,
+    Identity,
+    Detail,
+    Catalog,
+    Chapter,
+    Key,
+    Decrypt,
+}
+impl Stage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Startup => "Starting signer",
+            Self::Identity => "Loading device identity",
+            Self::Detail => "Loading book",
+            Self::Catalog => "Loading chapters",
+            Self::Chapter => "Loading chapter",
+            Self::Key => "Loading chapter key",
+            Self::Decrypt => "Decoding chapter",
+        }
+    }
+}
+/// Typed fixed diagnostics only; no untrusted message can cross this channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerError {
+    Api(ApiError),
+    Identity(IdentityError),
+    Store(StoreError),
+    Crypto(CryptoError),
+    Config,
+    InvalidSelection,
+    KeyVersion,
+    RegistrationRequired,
+    Unavailable,
+    Busy,
+}
+impl fmt::Display for WorkerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Api(e) => write!(f, "{e}"),
+            Self::Identity(e) => write!(f, "{e}"),
+            Self::Store(e) => write!(f, "{e}"),
+            Self::Crypto(e) => write!(f, "{e}"),
+            Self::Config => f.write_str("External reader runtime configuration is unavailable"),
+            Self::InvalidSelection => f.write_str("Invalid book or chapter selection"),
+            Self::KeyVersion => {
+                f.write_str("Chapter key version is unavailable; registration was not repeated")
+            }
+            Self::RegistrationRequired => {
+                f.write_str("Chapter key registration requires external wrapping configuration")
+            }
+            Self::Unavailable => f.write_str("Background reader is unavailable"),
+            Self::Busy => f.write_str("Background reader queue is full; try again"),
+        }
+    }
+}
+pub enum WorkerEvent {
+    BookLoaded {
+        book: Book,
+        chapters: Vec<ChapterItem>,
+    },
+    ChapterLoaded {
+        chapter: ChapterItem,
+        plaintext: String,
+    },
+    Progress {
+        stage: Stage,
+    },
+    Failed {
+        stage: Stage,
+        message: WorkerError,
+    },
+}
+// Intentionally no Debug on events/results: plaintext is not diagnostic data.
+pub struct WorkerRequest {
+    pub generation: u64,
+    pub command: WorkerCommand,
+    pub retry_target: Option<WorkerCommand>,
+}
+pub struct WorkerResult {
+    pub generation: u64,
+    pub event: WorkerEvent,
+}
+
+pub struct WorkerHandle {
+    commands: Option<SyncSender<WorkerRequest>>,
+    events: Receiver<WorkerResult>,
+    latest: Arc<AtomicU64>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+impl WorkerHandle {
+    /// Bounded channel seam for embedders and state tests.
+    pub fn from_channels(
+        commands: SyncSender<WorkerRequest>,
+        events: Receiver<WorkerResult>,
+    ) -> Self {
+        Self {
+            commands: Some(commands),
+            events,
+            latest: Arc::new(AtomicU64::new(0)),
+            thread: None,
+        }
+    }
+    /// Runtime config and all resource acquisition happen inside the thread.
+    pub fn start(ctx: eframe::egui::Context) -> Self {
+        Self::spawn(LiveBackend::from_environment, move || ctx.request_repaint())
+    }
+    fn spawn<B: Backend + Send + 'static>(
+        factory: impl FnOnce() -> B + Send + 'static,
+        repaint: impl Fn() + Send + 'static,
+    ) -> Self {
+        let (commands, rx) = mpsc::sync_channel::<WorkerRequest>(8);
+        let (tx, events) = mpsc::sync_channel(8);
+        let latest = Arc::new(AtomicU64::new(0));
+        let active = latest.clone();
+        let thread = thread::Builder::new()
+            .name("reader-worker".into())
+            .spawn(move || {
+                let mut backend = factory();
+                let mut book: Option<Book> = None;
+                let mut chapters: Vec<ChapterItem> = Vec::new();
+                let mut selected = None;
+                while let Ok(request) = rx.recv() {
+                    if active.load(Ordering::Acquire) != request.generation {
+                        continue;
+                    }
+                    let command = if matches!(
+                        request.command,
+                        WorkerCommand::Retry | WorkerCommand::LoadAdjacentChapter { .. }
+                    ) && request.retry_target.is_some()
+                    {
+                        request.retry_target
+                    } else {
+                        Some(request.command)
+                    };
+                    let Some(command) = command else {
+                        continue;
+                    };
+                    let command = match command {
+                        WorkerCommand::LoadAdjacentChapter { direction } => {
+                            let index = adjacent(selected, chapters.len(), direction);
+                            match index.zip(book.as_ref()) {
+                                Some((i, b)) => WorkerCommand::LoadChapter {
+                                    book_id: b.book_id.clone(),
+                                    item_id: chapters[i].item_id.clone(),
+                                },
+                                None => continue,
+                            }
+                        }
+                        other => other,
+                    };
+                    let emit = |event| {
+                        if active.load(Ordering::Acquire) == request.generation
+                            && tx
+                                .send(WorkerResult {
+                                    generation: request.generation,
+                                    event,
+                                })
+                                .is_ok()
+                        {
+                            repaint();
+                        }
+                    };
+                    let result = match command {
+                        WorkerCommand::LoadBook { book_id } => {
+                            book = None;
+                            chapters.clear();
+                            selected = None;
+                            backend.load_book(&book_id, &emit).map(|(b, c)| {
+                                book = Some(b.clone());
+                                chapters = c.clone();
+                                WorkerEvent::BookLoaded {
+                                    book: b,
+                                    chapters: c,
+                                }
+                            })
+                        }
+                        WorkerCommand::LoadChapter { book_id, item_id } => {
+                            let index = chapters.iter().position(|c| c.item_id == item_id);
+                            if book.as_ref().is_none_or(|b| b.book_id != book_id) || index.is_none()
+                            {
+                                Err((Stage::Chapter, WorkerError::InvalidSelection))
+                            } else {
+                                selected = index;
+                                backend
+                                    .load_chapter(&book_id, &item_id, &emit)
+                                    .map(|plaintext| WorkerEvent::ChapterLoaded {
+                                        chapter: chapters[index.unwrap()].clone(),
+                                        plaintext,
+                                    })
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    emit(
+                        result.unwrap_or_else(|(stage, message)| WorkerEvent::Failed {
+                            stage,
+                            message,
+                        }),
+                    );
+                }
+            })
+            .ok();
+        Self {
+            commands: Some(commands),
+            events,
+            latest,
+            thread,
+        }
+    }
+    pub fn enqueue(&self, request: WorkerRequest) -> Result<(), WorkerError> {
+        self.latest.store(request.generation, Ordering::Release);
+        self.commands
+            .as_ref()
+            .ok_or(WorkerError::Unavailable)?
+            .try_send(request)
+            .map_err(|e| match e {
+                TrySendError::Full(_) => WorkerError::Busy,
+                TrySendError::Disconnected(_) => WorkerError::Unavailable,
+            })
+    }
+    pub fn try_recv(&self) -> Result<WorkerResult, mpsc::TryRecvError> {
+        self.events.try_recv()
+    }
+    pub fn invalidate(&self, generation: u64) {
+        self.latest.store(generation, Ordering::Release);
+    }
+}
+impl Drop for WorkerHandle {
+    fn drop(&mut self) {
+        self.latest.store(u64::MAX, Ordering::Release);
+        self.commands.take();
+        // Drain while joining so a bounded event sender cannot deadlock teardown.
+        if let Some(thread) = self.thread.take() {
+            while !thread.is_finished() {
+                while self.events.try_recv().is_ok() {}
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let _ = thread.join();
+        }
+    }
+}
+pub fn adjacent(selected: Option<usize>, count: usize, direction: Direction) -> Option<usize> {
+    let i = selected.filter(|i| *i < count)?;
+    match direction {
+        Direction::Previous => i.checked_sub(1),
+        Direction::Next => i.checked_add(1).filter(|i| *i < count),
+    }
+}
+
+type Outcome<T> = Result<T, (Stage, WorkerError)>;
+trait Backend {
+    fn load_book(
+        &mut self,
+        id: &str,
+        progress: &dyn Fn(WorkerEvent),
+    ) -> Outcome<(Book, Vec<ChapterItem>)>;
+    fn load_chapter(
+        &mut self,
+        book: &str,
+        item: &str,
+        progress: &dyn Fn(WorkerEvent),
+    ) -> Outcome<String>;
+}
+
+struct LiveBackend {
+    config: Result<RuntimeConfig, WorkerError>,
+    session: Option<Session>,
+    registration_attempted: bool,
+}
+struct RuntimeConfig {
+    root: PathBuf,
+    signer: SignerConfig,
+    wrapping: Option<WrappingKey>,
+    ca: Option<Vec<u8>>,
+    origin: Option<Url>,
+}
+struct Session {
+    client: ApiClient,
+    identity: DeviceIdentity,
+    keys: KeyStore,
+}
+impl LiveBackend {
+    fn from_environment() -> Self {
+        Self {
+            config: RuntimeConfig::from_environment(),
+            session: None,
+            registration_attempted: false,
+        }
+    }
+    fn session(&mut self, progress: &dyn Fn(WorkerEvent)) -> Outcome<&mut Session> {
+        let config = self.config.as_ref().map_err(|e| (Stage::Startup, *e))?;
+        if self.session.is_none() {
+            progress(WorkerEvent::Progress {
+                stage: Stage::Identity,
+            });
+            self.session = Some(config.connect().map_err(|e| (Stage::Identity, e))?);
+        }
+        Ok(self.session.as_mut().unwrap())
+    }
+    fn api_failure(&mut self, stage: Stage, error: ApiError) -> (Stage, WorkerError) {
+        if matches!(error, ApiError::Signer(_) | ApiError::IdentityMismatch) {
+            self.session = None;
+        }
+        (stage, WorkerError::Api(error))
+    }
+    fn reading_url(&self, observed: Url) -> Url {
+        if let Ok(config) = &self.config
+            && let Some(origin) = &config.origin
+        {
+            let mut url = origin.clone();
+            url.set_path(observed.path());
+            url.set_query(observed.query());
+            url
+        } else {
+            observed
+        }
+    }
+}
+impl RuntimeConfig {
+    fn from_environment() -> Result<Self, WorkerError> {
+        let root = match std::env::var_os("HG_READER_DATA_DIR") {
+            Some(path) => PathBuf::from(path),
+            None => PathBuf::from(std::env::var_os("HOME").ok_or(WorkerError::Config)?)
+                .join("Library/Application Support/hongguo-reader-demo"),
+        };
+        if !root.is_absolute() {
+            return Err(WorkerError::Config);
+        }
+        let mut signer = SignerConfig::default();
+        if let Some(jar) = std::env::var_os("HG_SIGNER_JAR") {
+            signer.args = vec!["-jar".into(), jar];
+        }
+        let wrapping = std::env::var_os("HG_WRAPPING_KEY_FILE")
+            .map(|path| {
+                let bytes = read_external(PathBuf::from(path), 16)?;
+                let bytes: [u8; 16] = bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| WorkerError::Config)?;
+                Ok(WrappingKey::new(bytes))
+            })
+            .transpose()?;
+        let ca = std::env::var_os("HG_CA_CERT")
+            .map(|path| read_external(PathBuf::from(path), 1024 * 1024))
+            .transpose()?;
+        Ok(Self {
+            root,
+            signer,
+            wrapping,
+            ca,
+            origin: None,
+        })
+    }
+    fn client(
+        &self,
+        store: &IdentityStore,
+    ) -> Result<(ApiClient, Option<DeviceIdentity>), WorkerError> {
+        let mut config = SignerConfig {
+            program: self.signer.program.clone(),
+            args: self.signer.args.clone(),
+            env: self.signer.env.clone(),
+            request_timeout: self.signer.request_timeout,
+            max_request_bytes: self.signer.max_request_bytes,
+            max_response_bytes: self.signer.max_response_bytes,
+            max_stderr_bytes: self.signer.max_stderr_bytes,
+        };
+        let identity = store
+            .configure_signer(&mut config)
+            .map_err(WorkerError::Store)?;
+        let signer = Signer::start(config).map_err(|e| WorkerError::Api(ApiError::Signer(e)))?;
+        let api = ApiConfig {
+            root_certificate_pem: self.ca.clone(),
+            ..ApiConfig::default()
+        };
+        let client = if let Some(origin) = &self.origin {
+            ApiClient::with_registration_origins(signer, api, origin.clone(), origin.clone())
+        } else {
+            ApiClient::new(signer, api)
+        }
+        .map_err(WorkerError::Api)?;
+        Ok((client, identity))
+    }
+    fn connect(&self) -> Result<Session, WorkerError> {
+        let store = IdentityStore::new(&self.root).map_err(WorkerError::Store)?;
+        let (mut client, identity) = self.client(&store)?;
+        let identity = match identity {
+            Some(id) => id,
+            None => {
+                let id = store
+                    .load_or_register(&mut client)
+                    .map_err(WorkerError::Identity)?;
+                // Mandatory reap/lease release before initializing native with saved DID/IID.
+                drop(client);
+                client = self.client(&store)?.0;
+                id
+            }
+        };
+        let keys = KeyStore::new(&self.root, &identity).map_err(WorkerError::Store)?;
+        Ok(Session {
+            client,
+            identity,
+            keys,
+        })
+    }
+}
+fn read_external(path: PathBuf, limit: usize) -> Result<Vec<u8>, WorkerError> {
+    use std::io::Read;
+    if !path.is_absolute() {
+        return Err(WorkerError::Config);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|_| WorkerError::Config)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| WorkerError::Config)?;
+    if bytes.len() > limit {
+        return Err(WorkerError::Config);
+    }
+    Ok(bytes)
+}
+fn endpoint(session: &Session) -> Result<EndpointBuilder, WorkerError> {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| WorkerError::Identity(IdentityError::Clock))?
+        .as_millis();
+    EndpointBuilder::new(
+        &session.identity.device_id,
+        &session.identity.install_id,
+        u64::try_from(ms).map_err(|_| WorkerError::Config)?,
+    )
+    .map_err(WorkerError::Api)
+}
+impl Backend for LiveBackend {
+    fn load_book(
+        &mut self,
+        id: &str,
+        progress: &dyn Fn(WorkerEvent),
+    ) -> Outcome<(Book, Vec<ChapterItem>)> {
+        if !crate::identity::positive_id(id) {
+            return Err((Stage::Detail, WorkerError::InvalidSelection));
+        }
+        progress(WorkerEvent::Progress {
+            stage: Stage::Detail,
+        });
+        let session = self.session(progress)?;
+        let url = endpoint(session)
+            .and_then(|e| e.book_detail_url(id).map_err(WorkerError::Api))
+            .map_err(|e| (Stage::Detail, e))?;
+        let url = self.reading_url(url);
+        let detail: BookDetail = match self
+            .session
+            .as_mut()
+            .unwrap()
+            .client
+            .get_json(url, http::HeaderMap::new())
+        {
+            Ok(d) => d,
+            Err(e) => return Err(self.api_failure(Stage::Detail, e)),
+        };
+        if detail.book.book_id != id {
+            return Err((Stage::Detail, WorkerError::Api(ApiError::InvalidShape)));
+        }
+        progress(WorkerEvent::Progress {
+            stage: Stage::Catalog,
+        });
+        let session = self.session(progress)?;
+        let url = endpoint(session)
+            .and_then(|e| e.catalog_url(id, None).map_err(WorkerError::Api))
+            .map_err(|e| (Stage::Catalog, e))?;
+        let url = self.reading_url(url);
+        let catalog: CatalogPage = match self
+            .session
+            .as_mut()
+            .unwrap()
+            .client
+            .get_json(url, http::HeaderMap::new())
+        {
+            Ok(c) => c,
+            Err(e) => return Err(self.api_failure(Stage::Catalog, e)),
+        };
+        if catalog.book.book_id != id {
+            return Err((Stage::Catalog, WorkerError::Api(ApiError::InvalidShape)));
+        }
+        Ok((detail.book, catalog.chapters))
+    }
+    fn load_chapter(
+        &mut self,
+        book: &str,
+        item: &str,
+        progress: &dyn Fn(WorkerEvent),
+    ) -> Outcome<String> {
+        progress(WorkerEvent::Progress {
+            stage: Stage::Chapter,
+        });
+        let session = self.session(progress)?;
+        // M0 has no registration timestamp; the verified request uses literal 0.
+        let url = endpoint(session)
+            .and_then(|e| e.chapter_url(book, item, 0).map_err(WorkerError::Api))
+            .map_err(|e| (Stage::Chapter, e))?;
+        let url = self.reading_url(url);
+        let encrypted: EncryptedChapter = match self
+            .session
+            .as_mut()
+            .unwrap()
+            .client
+            .get_json(url, http::HeaderMap::new())
+        {
+            Ok(c) => c,
+            Err(e) => return Err(self.api_failure(Stage::Chapter, e)),
+        };
+        progress(WorkerEvent::Progress { stage: Stage::Key });
+        let session = self.session.as_mut().unwrap();
+        let cached = session
+            .keys
+            .load(encrypted.key_version)
+            .map_err(|e| (Stage::Key, WorkerError::Store(e)))?;
+        let key = match cached {
+            Some(key) => key,
+            None => {
+                if self.registration_attempted {
+                    return Err((Stage::Key, WorkerError::KeyVersion));
+                }
+                let wrapping = self
+                    .config
+                    .as_ref()
+                    .ok()
+                    .and_then(|c| c.wrapping.as_ref())
+                    .ok_or((Stage::Key, WorkerError::RegistrationRequired))?;
+                self.registration_attempted = true;
+                let registered = session
+                    .keys
+                    .register(&mut session.client, wrapping)
+                    .map_err(|e| (Stage::Key, WorkerError::Identity(e)));
+                match registered {
+                    Ok(key) => key,
+                    Err((stage, WorkerError::Identity(IdentityError::Api(error)))) => {
+                        return Err(self.api_failure(stage, error));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        if key.key_version != encrypted.key_version {
+            return Err((Stage::Key, WorkerError::KeyVersion));
+        }
+        let wrapping = self
+            .config
+            .as_ref()
+            .ok()
+            .and_then(|c| c.wrapping.as_ref())
+            .ok_or((Stage::Key, WorkerError::RegistrationRequired))?;
+        progress(WorkerEvent::Progress {
+            stage: Stage::Decrypt,
+        });
+        decode(&encrypted, &key, wrapping).map_err(|e| (Stage::Decrypt, e))
+    }
+}
+fn decode(
+    encrypted: &EncryptedChapter,
+    key: &crate::model::RegisteredKey,
+    wrapping: &WrappingKey,
+) -> Result<String, WorkerError> {
+    if key.key_version != encrypted.key_version {
+        return Err(WorkerError::KeyVersion);
+    }
+    let key = crypto::unwrap_legacy_key(key, wrapping).map_err(WorkerError::Crypto)?;
+    let html = crypto::decrypt_chapter(&encrypted.content, &key, encrypted.compressed)
+        .map_err(WorkerError::Crypto)?;
+    crypto::html_to_readable(&html).map_err(WorkerError::Crypto)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::RegisteredKey;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        time::{Duration, Instant},
+    };
+
+    fn runtime(root: &std::path::Path, origin: Url) -> RuntimeConfig {
+        let signer = SignerConfig {
+            program: "python3".into(),
+            args: vec![
+                "-u".into(),
+                "-c".into(),
+                r#"
+import sys,json,os
+for line in sys.stdin:
+ r=json.loads(line)
+ from urllib.parse import urlsplit,parse_qs
+ q=parse_qs(urlsplit(r['url']).query)
+ if 'device_id' in q:
+  assert q['device_id']==[os.environ['HG_DEVICE_ID']]
+  assert q['iid']==[os.environ['HG_INSTALL_ID']]
+ print(json.dumps({'id':r['id'],'headers':{'x-test':'synthetic'}}),flush=True)
+"#
+                .into(),
+            ],
+            ..SignerConfig::default()
+        };
+        RuntimeConfig {
+            root: root.to_owned(),
+            signer,
+            wrapping: Some(WrappingKey::new([7; 16])),
+            ca: None,
+            origin: Some(origin),
+        }
+    }
+    fn server(responses: Vec<(&'static str, String)>) -> (Url, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let thread = thread::spawn(move || {
+            for (path, body) in responses {
+                let end = Instant::now() + Duration::from_secs(4);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < end, "local request deadline");
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        _ => panic!("local accept failed"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(
+                    line.split_whitespace().nth(1).unwrap().starts_with(path),
+                    "incorrect endpoint"
+                );
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut request = vec![0; length];
+                reader.read_exact(&mut request).unwrap();
+                drop(reader);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+            thread::sleep(Duration::from_millis(100));
+            assert!(listener.accept().is_err(), "unexpected additional request");
+        });
+        (origin, thread)
+    }
+    fn identity() -> DeviceIdentity {
+        DeviceIdentity {
+            device_id: "12345".into(),
+            install_id: "67890".into(),
+            cdid: "synthetic".into(),
+            client_id: "synthetic".into(),
+            open_id: "synthetic".into(),
+            registered_at: 1,
+        }
+    }
+    fn ciphertext(raw: &[u8], key: [u8; 16]) -> String {
+        use aes::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut bytes = vec![3; 16];
+        bytes.extend(
+            cbc::Encryptor::<aes::Aes128>::new_from_slices(&key, &[3; 16])
+                .unwrap()
+                .encrypt_padded_vec_mut::<Pkcs7>(raw),
+        );
+        STANDARD.encode(bytes)
+    }
+    fn chapter(version: i64) -> String {
+        serde_json::json!({"code":0,"message":"ok","data":{"content":ciphertext("<p>Readable 文字</p>".as_bytes(), [9;16]),"key_version":version,"compress_status":0,"crypt_status":0,"text_type":1}}).to_string()
+    }
+    #[test]
+    fn bootstrap_is_reaped_then_saved_identity_and_state_lease_are_reused() {
+        let temp = tempfile::tempdir().unwrap();
+        let (origin, server) = server(vec![("/service/2/device_register/", r#"{"device_id":12345,"install_id":67890,"device_id_str":"12345","install_id_str":"67890"}"#.into())]);
+        let config = runtime(temp.path(), origin);
+        let session = config.connect().unwrap();
+        assert!(session.identity.device_id == "12345" && session.identity.install_id == "67890");
+        let saved = session.identity.clone();
+        assert!(matches!(
+            config.connect(),
+            Err(WorkerError::Api(ApiError::Signer(
+                crate::signer::SignerError::StateBusy
+            )))
+        ));
+        drop(session);
+        let again = config.connect().unwrap();
+        assert_eq!(again.identity, saved);
+        drop(again);
+        server.join().unwrap();
+    }
+    #[test]
+    fn chapter_uses_exact_cached_version_then_decrypts_and_missing_version_posts_once() {
+        let temp = tempfile::tempdir().unwrap();
+        IdentityStore::new(temp.path())
+            .unwrap()
+            .save(&identity())
+            .unwrap();
+        let registered = RegisteredKey {
+            legacy_key: ciphertext(&[9; 16], [7; 16]),
+            key_version: 42,
+            key_register_ts: None,
+        };
+        KeyStore::new(temp.path(), &identity())
+            .unwrap()
+            .save(&registered)
+            .unwrap();
+        let (origin, server) = server(vec![
+            ("/reading/reader/full/v/", chapter(42)),
+            ("/reading/reader/full/v/", chapter(43)),
+            ("/reading/crypt/registerkey", serde_json::json!({"code":0,"message":"ok","data":{"key":registered.legacy_key,"keyver":44}}).to_string()),
+            ("/reading/reader/full/v/", chapter(43)),
+        ]);
+        let mut backend = LiveBackend {
+            config: Ok(runtime(temp.path(), origin)),
+            session: None,
+            registration_attempted: false,
+        };
+        assert_eq!(
+            backend.load_chapter("100", "10", &|_| {}).unwrap(),
+            "Readable 文字"
+        );
+        assert_eq!(
+            backend.load_chapter("100", "10", &|_| {}).unwrap_err(),
+            (Stage::Key, WorkerError::KeyVersion)
+        );
+        assert_eq!(
+            backend.load_chapter("100", "10", &|_| {}).unwrap_err(),
+            (Stage::Key, WorkerError::KeyVersion)
+        );
+        drop(backend);
+        server.join().unwrap();
+    }
+    #[test]
+    fn version_mismatch_precedes_crypto_and_diagnostics_are_fixed() {
+        let encrypted = EncryptedChapter {
+            content: "raw-secret-invalid".into(),
+            compressed: false,
+            key_version: 42,
+        };
+        let key = RegisteredKey {
+            legacy_key: "raw-secret-invalid".into(),
+            key_version: 41,
+            key_register_ts: None,
+        };
+        assert_eq!(
+            decode(&encrypted, &key, &WrappingKey::new([7; 16])),
+            Err(WorkerError::KeyVersion)
+        );
+        assert!(
+            !WorkerError::Api(ApiError::InvalidJson)
+                .to_string()
+                .contains("raw-secret")
+        );
+    }
+    struct SlowBackend {
+        entered: SyncSender<()>,
+        resume: Receiver<()>,
+    }
+    impl Backend for SlowBackend {
+        fn load_book(
+            &mut self,
+            id: &str,
+            _: &dyn Fn(WorkerEvent),
+        ) -> Outcome<(Book, Vec<ChapterItem>)> {
+            if id == "100" {
+                self.entered.send(()).unwrap();
+                self.resume.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            Ok((
+                Book {
+                    book_id: id.into(),
+                    title: "Synthetic".into(),
+                    author: "Author".into(),
+                },
+                vec![],
+            ))
+        }
+        fn load_chapter(&mut self, _: &str, _: &str, _: &dyn Fn(WorkerEvent)) -> Outcome<String> {
+            unreachable!()
+        }
+    }
+    #[test]
+    fn queued_retry_keeps_explicit_target_and_suppresses_inflight_stale_results() {
+        let (entered, wait) = mpsc::sync_channel(1);
+        let (resume, release) = mpsc::sync_channel(1);
+        let worker = WorkerHandle::spawn(
+            move || SlowBackend {
+                entered,
+                resume: release,
+            },
+            || {},
+        );
+        worker
+            .enqueue(WorkerRequest {
+                generation: 1,
+                command: WorkerCommand::LoadBook {
+                    book_id: "100".into(),
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        wait.recv_timeout(Duration::from_secs(3)).unwrap();
+        let target = WorkerCommand::LoadBook {
+            book_id: "200".into(),
+        };
+        worker
+            .enqueue(WorkerRequest {
+                generation: 2,
+                command: target.clone(),
+                retry_target: None,
+            })
+            .unwrap();
+        worker
+            .enqueue(WorkerRequest {
+                generation: 3,
+                command: WorkerCommand::Retry,
+                retry_target: Some(target),
+            })
+            .unwrap();
+        resume.send(()).unwrap();
+        let event = worker.events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(event.generation, 3);
+        assert!(
+            matches!(event.event, WorkerEvent::BookLoaded { book, .. } if book.book_id == "200")
+        );
+        assert!(worker.events.try_recv().is_err());
+    }
+    #[test]
+    fn book_detail_catalog_are_serialized_and_wrong_catalog_book_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        IdentityStore::new(temp.path())
+            .unwrap()
+            .save(&identity())
+            .unwrap();
+        let detail = r#"{"code":0,"message":"ok","data":{"book_id":"100","book_name":"Title","author":"Author"}}"#.to_owned();
+        let catalog = |id| {
+            serde_json::json!({"code":0,"message":"ok","data":{"book_info":{"book_id":id,"book_name":"Title","author":"Author"},"item_data_list":[{"item_id":"10","title":"First"},{"item_id":"11","title":"Second"}]}}).to_string()
+        };
+        let (origin, server) = server(vec![
+            ("/reading/bookapi/detail/v/", detail.clone()),
+            ("/reading/bookapi/directory/all_items/v/", catalog("100")),
+            ("/reading/bookapi/detail/v/", detail),
+            ("/reading/bookapi/directory/all_items/v/", catalog("200")),
+        ]);
+        let mut backend = LiveBackend {
+            config: Ok(runtime(temp.path(), origin)),
+            session: None,
+            registration_attempted: false,
+        };
+        let (book, items) = backend.load_book("100", &|_| {}).unwrap();
+        assert_eq!(book.book_id, "100");
+        assert_eq!(
+            items.iter().map(|c| c.item_id.as_str()).collect::<Vec<_>>(),
+            ["10", "11"]
+        );
+        assert_eq!(
+            backend.load_book("100", &|_| {}).unwrap_err(),
+            (Stage::Catalog, WorkerError::Api(ApiError::InvalidShape))
+        );
+        drop(backend);
+        server.join().unwrap();
+    }
+    #[test]
+    fn uncertain_key_registration_retry_never_sends_a_second_post() {
+        let temp = tempfile::tempdir().unwrap();
+        IdentityStore::new(temp.path())
+            .unwrap()
+            .save(&identity())
+            .unwrap();
+        let (origin, server) = server(vec![
+            ("/reading/reader/full/v/", chapter(42)),
+            (
+                "/reading/crypt/registerkey",
+                r#"{"code":23,"message":"secret untrusted error","data":{}}"#.into(),
+            ),
+            ("/reading/reader/full/v/", chapter(42)),
+        ]);
+        let mut backend = LiveBackend {
+            config: Ok(runtime(temp.path(), origin)),
+            session: None,
+            registration_attempted: false,
+        };
+        assert_eq!(
+            backend.load_chapter("100", "10", &|_| {}).unwrap_err(),
+            (
+                Stage::Key,
+                WorkerError::Api(ApiError::Business { code: 23 })
+            )
+        );
+        assert_eq!(
+            backend.load_chapter("100", "10", &|_| {}).unwrap_err(),
+            (Stage::Key, WorkerError::KeyVersion)
+        );
+        assert!(
+            temp.path()
+                .join("keys/12345-67890/registration-pending.json")
+                .exists()
+        );
+        drop(backend);
+        server.join().unwrap();
+    }
+}
