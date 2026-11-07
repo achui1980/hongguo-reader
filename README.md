@@ -130,7 +130,7 @@ rtk mvn -f sidecar/pom.xml -B package
 rtk proxy python3 -m unittest discover -s tools -p 'test_*.py'
 ```
 
-Final verification: 92 Rust tests passed, two explicitly ignored private/native
+Final offline fix-wave verification: 97 Rust tests passed, two explicitly ignored private/native
 tests; seven Java tests and 18 Python tests passed. Maven on this machine needs
 the external cache settings shown above. The ignored tests are not included as
 passed acceptance. [Signer protocol](sidecar/README.md),
@@ -147,7 +147,16 @@ capture real chapter screenshots for repository evidence. Acceptance retains
 only safe metadata and no prose, credentials or security-header values.
 
 Known limits: encrypted HTML text types 1 and 2 are verified; other formats fail
-closed. Unverified pagination fails explicitly. CBC is unauthenticated; padding
+closed. Catalog admission rejects duplicate exact string `item_id` values and
+explicit continuation fields by presence (including null/false/empty values):
+`has_more`, `has_next`, `cursor`, `next_cursor`, `next_page`, `page_token`,
+`next_page_token`, `continuation_token` at the response root or directly in catalog
+`data`. Root-level detection applies to all shared reading-API success envelopes.
+Absent metadata remains accepted, as in both proven live catalogs. This finite
+rule does not recognize arbitrary aliases or nested pagination objects and cannot
+prove server-side completeness; no count comparison, token semantics or follow-up
+pagination requests are invented. See the [contract boundary](docs/evidence/detail-catalog-contract.md#pagination-and-errors).
+CBC is unauthenticated; padding
 success does not prove authenticity. Native resize/scroll checks show continued
 rendering, not a frame-time SLA (first glyph/layout draws reached about 160 ms).
 Shutdown may wait for the configured 30-second request/signing deadline. Windows,

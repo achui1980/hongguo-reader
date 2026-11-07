@@ -1,6 +1,10 @@
 //! Minimal Task-1-observed wire models and sanitized, offline response parsing.
 
-use std::{error::Error, fmt};
+use std::{
+    collections::{HashMap, HashSet},
+    error::Error,
+    fmt,
+};
 
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -170,7 +174,7 @@ pub struct BookDetail {
     pub creation_status: Option<String>,
 }
 
-/// Application-facing catalog projection. No pagination fields were observed.
+/// Application-facing single-response catalog. Explicit continuation is unsupported.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CatalogPage {
     pub book: Book,
@@ -181,6 +185,8 @@ pub struct CatalogPage {
 struct CatalogData {
     book_info: Book,
     item_data_list: Vec<CatalogItem>,
+    #[serde(flatten)]
+    extra: HashMap<String, serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -211,6 +217,9 @@ impl Error for ParseError {}
 
 pub(crate) fn parse_data<T: DeserializeOwned>(input: &str) -> Result<T, ParseError> {
     let value: Value = serde_json::from_str(input).map_err(|_| ParseError::InvalidJson)?;
+    let continuation = value
+        .as_object()
+        .is_some_and(|object| object.keys().any(|key| is_continuation_field(key)));
     // Decode the envelope independently: business errors need not have success data.
     let envelope: ApiEnvelope<Value> =
         serde_json::from_value(value).map_err(|_| ParseError::InvalidShape)?;
@@ -219,7 +228,29 @@ pub(crate) fn parse_data<T: DeserializeOwned>(input: &str) -> Result<T, ParseErr
             code: envelope.code,
         });
     }
+    // Success envelopes cannot silently discard an explicit unsupported
+    // continuation marker. Business errors still take precedence.
+    if continuation {
+        return Err(ParseError::InvalidShape);
+    }
     serde_json::from_value(envelope.data).map_err(|_| ParseError::InvalidShape)
+}
+
+// Presence-only admission rule, not a guessed pagination protocol. Even null,
+// false or empty values have unverified semantics. Do not scan arbitrary nested
+// book/item metadata or match substrings of unknown field names.
+fn is_continuation_field(key: &str) -> bool {
+    matches!(
+        key,
+        "has_more"
+            | "has_next"
+            | "cursor"
+            | "next_cursor"
+            | "next_page"
+            | "page_token"
+            | "next_page_token"
+            | "continuation_token"
+    )
 }
 
 fn validate_book(book: &Book) -> Result<(), ParseError> {
@@ -251,12 +282,19 @@ impl<'de> Deserialize<'de> for CatalogPage {
 
 fn catalog_page(data: CatalogData) -> Result<CatalogPage, ParseError> {
     validate_book(&data.book_info)?;
+    if data.extra.keys().any(|key| is_continuation_field(key)) {
+        return Err(ParseError::InvalidShape);
+    }
+    let mut ids = HashSet::new();
     let chapters = data
         .item_data_list
         .into_iter()
         .enumerate()
         .map(|(index, item)| {
-            if item.item_id.trim().is_empty() || item.title.trim().is_empty() {
+            if item.item_id.trim().is_empty()
+                || item.title.trim().is_empty()
+                || !ids.insert(item.item_id.clone())
+            {
                 return Err(ParseError::InvalidShape);
             }
             Ok(ChapterItem {

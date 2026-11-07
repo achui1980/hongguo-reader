@@ -62,6 +62,20 @@ experiments**. No uncertain registration was replayed.
 - Java: clean package succeeded using existing external offline cache settings;
   7 tests passed. Plain Central build initially failed TLS, plain offline mode
   rejected cached artifacts' repository origin. No dependency downgrade used.
+  **Build success is not warning-free:** the recorded run warned that Java
+  source/target release 8 is obsolete, and Shade warned about overlapping
+  `META-INF/MANIFEST.MF`, `META-INF/LICENSE[.txt]`, `META-INF/NOTICE[.txt]`, and
+  multi-release `META-INF/versions/9/module-info.class`; it also warned that shading
+  breaks module strong encapsulation. An offline clean package in the final fix
+  wave reproduced these warnings and passed all seven Java tests.
+  Inspection of `sidecar/pom.xml` confirms only dependency signature files
+  (`META-INF/*.SF`, `*.RSA`, `*.DSA`) are excluded, and
+  `ManifestResourceTransformer` sets `local.hongguo.SignerMain` as Main-Class.
+  There is no license/notice/services merge transformer or module-descriptor
+  handling. Other overlapping resources retain Shade's single-copy behavior;
+  clean packaging avoids re-shading an old fat jar but does not resolve dependency
+  resource overlaps. This acceptance does not establish complete notice/license
+  aggregation or JPMS correctness. No warning suppression or POM change was made.
 - Python: 18 tests passed.
 - Two meaningful synthetic regressions reproduced parser/worker InvalidShape
   before the change, then passed while still enforcing CBC and HTML processing.

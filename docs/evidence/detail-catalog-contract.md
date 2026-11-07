@@ -151,6 +151,27 @@ successful response. Both catalogs returned all observed chapter rows in one
 request without a page query. This establishes single-response behavior for
 these two books, not universal server-side completeness or future pagination.
 
+Final offline fix wave (2026-11-07): catalog admission rejects duplicate exact
+string `item_id` values rather than selecting the first matching row. IDs are not
+parsed numerically or normalized (`"01"` and `"1"` remain distinct). The shared
+reading-API envelope parser rejects these exact root-level keys on success;
+catalog deserialization also rejects them directly in `data`:
+`has_more`, `has_next`, `cursor`, `next_cursor`, `next_page`, `page_token`,
+`next_page_token`, `continuation_token`. Detection is **presence-only**, even for
+null, false, zero or empty values, because no continuation-value semantics were
+verified. Nonzero business codes still take precedence over success validation.
+All such failures use payload-free `InvalidShape`; the worker emits a terminal
+catalog failure and the UI clears loading without publishing a selectable catalog.
+
+Absent metadata is accepted, including the ancillary fields of the two observed
+catalogs. The rule is deliberately finite and shallow: unknown aliases, nested
+pagination objects and fields inside `book_info`/chapter rows are not interpreted;
+unknown ancillary fields remain ignored. A successful parse is not proof that a
+server silently truncated the catalog. No pagination protocol, total-count
+comparison or follow-up request is implemented. Synthetic partial-catalog tests
+cover both root/data markers and the real loopback worker-to-UI failure path; no
+new live requests were made for this wave.
+
 The related-audio candidate's catalog request returned HTTP 200 and integer
 `code=101104`. Exact observed error shape:
 

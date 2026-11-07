@@ -958,6 +958,75 @@ for line in sys.stdin:
         assert!(worker.events.try_recv().is_err());
     }
     #[test]
+    fn duplicate_catalog_reaches_terminal_ui_failure() {
+        catalog_admission_ui_failure(serde_json::json!({
+            "item_data_list":[
+                {"item_id":"SYNTHETIC_PRIVATE", "title":"First"},
+                {"item_id":"SYNTHETIC_PRIVATE", "title":"Later"}
+            ]
+        }));
+    }
+    #[test]
+    fn partial_catalog_reaches_terminal_ui_failure() {
+        catalog_admission_ui_failure(serde_json::json!({
+            "next_cursor":"SYNTHETIC_PRIVATE"
+        }));
+    }
+    // Real parser -> ApiClient -> LiveBackend -> worker -> ReaderApp. Only the
+    // remote service/native signer are replaced by bounded synthetic fixtures.
+    fn catalog_admission_ui_failure(extra: serde_json::Value) {
+        let temp = tempfile::tempdir().unwrap();
+        IdentityStore::new(temp.path())
+            .unwrap()
+            .save(&identity())
+            .unwrap();
+        let mut data = serde_json::json!({
+            "book_info":{"book_id":"100", "book_name":"Title", "author":"Author"},
+            "item_data_list":[{"item_id":"10", "title":"First"}]
+        });
+        data.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (origin, server) = server(vec![
+            ("/reading/bookapi/detail/v/", r#"{"code":0,"message":"ok","data":{"book_id":"100","book_name":"Title","author":"Author"}}"#.into()),
+            ("/reading/bookapi/directory/all_items/v/", serde_json::json!({"code":0,"message":"SYNTHETIC_PRIVATE","data":data}).to_string()),
+        ]);
+        let config = runtime(temp.path(), origin);
+        let worker = WorkerHandle::spawn(
+            move || LiveBackend {
+                config: Ok(config),
+                session: None,
+                registration_attempted: false,
+            },
+            || {},
+        );
+        let mut app = crate::app::ReaderApp::new(worker);
+        app.book_id_input = "100".into();
+        app.load_book();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while app.loading.is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "catalog must reach terminal UI state"
+            );
+            app.poll();
+            thread::sleep(Duration::from_millis(2));
+        }
+        // Keep server cleanup ahead of assertions even on the pre-fix RED path.
+        let error = app.error.clone();
+        let no_content = app.book.is_none() && app.chapters.is_empty() && app.plaintext.is_empty();
+        let loading = app.loading;
+        drop(app);
+        server.join().unwrap();
+        assert_eq!(loading, None);
+        assert_eq!(
+            error.as_deref(),
+            Some("Loading chapters: response has an invalid shape")
+        );
+        assert!(no_content, "rejected catalog must not become selectable");
+    }
+
+    #[test]
     fn book_detail_catalog_are_serialized_and_wrong_catalog_book_is_rejected() {
         let temp = tempfile::tempdir().unwrap();
         IdentityStore::new(temp.path())

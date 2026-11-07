@@ -119,6 +119,74 @@ fn detail_allows_missing_or_null_optional_fields_and_ignores_ancillary_fields() 
 }
 
 #[test]
+fn catalog_rejects_duplicate_string_ids_without_echoing_rows() {
+    let mut value: Value = serde_json::from_str(CATALOG).unwrap();
+    value["data"]["item_data_list"] = json!([
+        {"item_id":"SYNTHETIC_PRIVATE", "title":"First"},
+        {"item_id":"other", "title":"Middle"},
+        {"item_id":"SYNTHETIC_PRIVATE", "title":"Later"}
+    ]);
+    let error = parse_catalog(&value.to_string()).unwrap_err();
+    assert_eq!(error, ParseError::InvalidShape);
+    assert!(!format!("{error} {error:?}").contains("SYNTHETIC_PRIVATE"));
+}
+
+#[test]
+fn catalog_rejects_explicit_continuation_at_root_or_data_without_token_semantics() {
+    for field in [
+        "has_more",
+        "has_next",
+        "cursor",
+        "next_cursor",
+        "next_page",
+        "page_token",
+        "next_page_token",
+        "continuation_token",
+    ] {
+        for metadata in [
+            json!(true),
+            json!(false),
+            json!(0),
+            json!(""),
+            Value::Null,
+            json!("SYNTHETIC_PRIVATE"),
+            json!({"token":"SYNTHETIC_PRIVATE"}),
+        ] {
+            for at_root in [true, false] {
+                let mut value: Value = serde_json::from_str(CATALOG).unwrap();
+                let object = if at_root {
+                    &mut value
+                } else {
+                    &mut value["data"]
+                };
+                object[field] = metadata.clone();
+                let error = parse_catalog(&value.to_string()).unwrap_err();
+                assert_eq!(error, ParseError::InvalidShape);
+                assert!(!format!("{error} {error:?}").contains("SYNTHETIC_PRIVATE"));
+            }
+        }
+    }
+}
+
+#[test]
+fn catalog_without_continuation_keeps_ancillary_metadata_and_exact_distinct_ids() {
+    let mut value: Value = serde_json::from_str(CATALOG).unwrap();
+    value["ban_recover"] = json!(false);
+    value["data"]["additional_item_data_list"] = Value::Null;
+    value["data"]["catalog_data"] = json!([]);
+    value["data"]["origin_chapter_ad_status"] = json!(0);
+    value["data"]["book_info"]["serial_count"] = json!("2");
+    // Only exact keys at envelope/catalog-data level are admission signals.
+    value["data"]["book_info"]["cursor"] = json!("ancillary");
+    value["data"]["cursor_description"] = json!("ancillary");
+    value["data"]["item_data_list"][0]["item_id"] = json!("01");
+    value["data"]["item_data_list"][1]["item_id"] = json!("1");
+    let catalog = parse_catalog(&value.to_string()).unwrap();
+    assert_eq!(catalog.chapters[0].item_id, "01");
+    assert_eq!(catalog.chapters[1].item_id, "1");
+}
+
+#[test]
 fn catalog_accepts_secondary_catalog_rows_without_using_them_as_chapters() {
     let mut value: Value = serde_json::from_str(CATALOG).unwrap();
     value["data"]["catalog_data"] = json!([
@@ -137,7 +205,7 @@ fn business_code_is_checked_before_success_data_shape_and_diagnostics_are_saniti
         |input| parse_catalog(input).map(|_| ()),
     ];
     for parse in parsers {
-        let error = parse(r#"{"code":101104,"message":"SYNTHETIC_PRIVATE","data":{"item_list":[],"book_info":{}}}"#).unwrap_err();
+        let error = parse(r#"{"code":101104,"message":"SYNTHETIC_PRIVATE","next_cursor":"SYNTHETIC_PRIVATE","data":{"item_list":[],"book_info":{}}}"#).unwrap_err();
         assert_eq!(error, ParseError::Business { code: 101104 });
         assert!(!format!("{error} {error:?}").contains("SYNTHETIC_PRIVATE"));
     }
