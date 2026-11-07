@@ -17,7 +17,10 @@ pub const MAX_PLAINTEXT_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_WRAPPED_KEY_B64_BYTES: usize = 128;
 
 // Bound html5ever's per-tag duplicate-attribute scan BEFORE it sees any input.
-// At most 64 attributes and 4096 bytes per lexical tag keep that scan bounded.
+// Independently inspect EVERY '<', including those within earlier quotes/comments.
+// At most 64 attributes and 4096 bytes per candidate keep upstream scans bounded.
+// Overlapping candidates share a linear work budget; this is conservative admission,
+// not an attempt to infer the tokenizer's comment/raw-text context.
 const MAX_HTML_TAG_BYTES: usize = 4096;
 const MAX_HTML_ATTRIBUTES: usize = 64;
 
@@ -33,14 +36,12 @@ fn check_html_tags(html: &str) -> Result<(), CryptoError> {
         Value,
     }
     let bytes = html.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
+    let mut work_left = bytes.len().saturating_mul(8);
+    for (start, &byte) in bytes.iter().enumerate() {
+        if byte != b'<' {
             continue;
         }
-        let start = i;
-        i += 1;
+        let mut i = start + 1;
         if bytes.get(i) == Some(&b'/') {
             i += 1;
         }
@@ -50,13 +51,16 @@ fn check_html_tags(html: &str) -> Result<(), CryptoError> {
         let mut state = State::Name;
         let mut attributes = 0;
         while let Some(&b) = bytes.get(i) {
+            if work_left == 0 {
+                return Err(CryptoError::Html);
+            }
+            work_left -= 1;
             if i - start >= MAX_HTML_TAG_BYTES {
                 return Err(CryptoError::Html);
             }
             // HTML whitespace is ASCII only; NBSP and other Unicode are name/value bytes.
             let space = matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ');
             if b == b'>' && !matches!(state, State::Quoted(_)) {
-                i += 1;
                 break;
             }
             state = match state {

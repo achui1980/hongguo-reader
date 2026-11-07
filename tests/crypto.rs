@@ -296,6 +296,29 @@ fn readable_text_is_inert_decoded_once_and_handles_malformed_html() {
 }
 
 #[test]
+fn html_comment_quote_crossover_cannot_hide_tokenizer_attributes() {
+    for prefix in ["<!-- <x a=\" --><p b='\">'", "<!-- <x a=' --><p b=\"'>\""] {
+        let attributes = (0..65).map(|i| format!(" a{i}=x")).collect::<String>();
+        assert_eq!(
+            html_to_readable(&format!("{prefix}{attributes}>A</p>")),
+            Err(CryptoError::Html)
+        );
+    }
+    // A normal quoted delimiter/comment remains admissible when all independent
+    // candidates fit the budget; entity/text behavior is still handled by HTML5.
+    assert_eq!(
+        html_to_readable("<!-- <x a=\" --><p b='\">'>A</p>").unwrap(),
+        "A"
+    );
+    // Each candidate is small, but their overlapping scans would be quadratic
+    // without a shared work budget (roughly 1,000,000 byte visits for 2KiB).
+    assert_eq!(
+        html_to_readable(&format!("<!-- {} --> <p>A</p>", "<x".repeat(1000))),
+        Err(CryptoError::Html)
+    );
+}
+
+#[test]
 fn html_preflight_bounds_attributes_before_tokenization() {
     // Unique names force the upstream duplicate detector to scan the entire list.
     let attrs = (0..65).map(|i| format!(" a{i}=x")).collect::<String>();
@@ -356,6 +379,16 @@ fn html_adversarial_inputs_finish_within_a_bounded_child_process() {
         html.push_str(">A</p>");
         assert!(html.len() < MAX_PLAINTEXT_BYTES);
         assert!(matches!(html_to_readable(&html), Err(CryptoError::Html)));
+        let attributes = (0..250_000).map(|i| format!(" a{i}=x")).collect::<String>();
+        for prefix in ["<!-- <x a=\" --><p b='\">'", "<!-- <x a=' --><p b=\"'>\""] {
+            let html = format!("{prefix}{attributes}>A</p>");
+            assert!(html.len() < MAX_PLAINTEXT_BYTES);
+            assert!(matches!(html_to_readable(&html), Err(CryptoError::Html)));
+        }
+        assert!(matches!(
+            html_to_readable(&format!("<!-- {} --> <p>A</p>", "<x".repeat(1000))),
+            Err(CryptoError::Html)
+        ));
         for tag in ["<p ", "<p/", "<p a=''", "<p a=x ", "</p "] {
             let html = format!("{tag}{}>A</p>", "x ".repeat(10_000));
             assert!(matches!(html_to_readable(&html), Err(CryptoError::Html)));
