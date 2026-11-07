@@ -157,6 +157,28 @@ impl WorkerHandle {
                     if active.load(Ordering::Acquire) != request.generation {
                         continue;
                     }
+                    if request.command == WorkerCommand::Retry
+                        && !matches!(
+                            &request.retry_target,
+                            Some(
+                                WorkerCommand::LoadBook { .. } | WorkerCommand::LoadChapter { .. }
+                            )
+                        )
+                    {
+                        if tx
+                            .send(WorkerResult {
+                                generation: request.generation,
+                                event: WorkerEvent::Failed {
+                                    stage: Stage::Startup,
+                                    message: WorkerError::InvalidSelection,
+                                },
+                            })
+                            .is_ok()
+                        {
+                            repaint();
+                        }
+                        continue;
+                    }
                     let command = if matches!(
                         request.command,
                         WorkerCommand::Retry | WorkerCommand::LoadAdjacentChapter { .. }
@@ -223,7 +245,7 @@ impl WorkerHandle {
                                     })
                             }
                         }
-                        _ => unreachable!(),
+                        _ => Err((Stage::Startup, WorkerError::InvalidSelection)),
                     };
                     emit(
                         result.unwrap_or_else(|(stage, message)| WorkerEvent::Failed {
@@ -314,6 +336,53 @@ struct Session {
     keys: KeyStore,
 }
 impl LiveBackend {
+    fn register_once(
+        &mut self,
+        progress: &dyn Fn(WorkerEvent),
+    ) -> Outcome<crate::model::RegisteredKey> {
+        if self.registration_attempted {
+            return Err((Stage::Key, WorkerError::KeyVersion));
+        }
+        progress(WorkerEvent::Progress { stage: Stage::Key });
+        let wrapping = self
+            .config
+            .as_ref()
+            .ok()
+            .and_then(|c| c.wrapping.as_ref())
+            .ok_or((Stage::Key, WorkerError::RegistrationRequired))?;
+        self.registration_attempted = true;
+        let session = self.session.as_mut().unwrap();
+        match session.keys.register(&mut session.client, wrapping) {
+            Ok(key) => Ok(key),
+            Err(IdentityError::Api(error)) => Err(self.api_failure(Stage::Key, error)),
+            Err(error) => Err((Stage::Key, WorkerError::Identity(error))),
+        }
+    }
+    fn fetch_chapter(
+        &mut self,
+        book: &str,
+        item: &str,
+        progress: &dyn Fn(WorkerEvent),
+    ) -> Outcome<crate::api::ChapterResponse> {
+        progress(WorkerEvent::Progress {
+            stage: Stage::Chapter,
+        });
+        let session = self.session(progress)?;
+        let url = endpoint(session)
+            .and_then(|e| e.chapter_url(book, item, 0).map_err(WorkerError::Api))
+            .map_err(|e| (Stage::Chapter, e))?;
+        let url = self.reading_url(url);
+        match self
+            .session
+            .as_mut()
+            .unwrap()
+            .client
+            .get_json(url, http::HeaderMap::new())
+        {
+            Ok(chapter) => Ok(chapter),
+            Err(error) => Err(self.api_failure(Stage::Chapter, error)),
+        }
+    }
     fn from_environment() -> Self {
         Self {
             config: RuntimeConfig::from_environment(),
@@ -524,24 +593,25 @@ impl Backend for LiveBackend {
         item: &str,
         progress: &dyn Fn(WorkerEvent),
     ) -> Outcome<String> {
-        progress(WorkerEvent::Progress {
-            stage: Stage::Chapter,
-        });
-        let session = self.session(progress)?;
-        // M0 has no registration timestamp; the verified request uses literal 0.
-        let url = endpoint(session)
-            .and_then(|e| e.chapter_url(book, item, 0).map_err(WorkerError::Api))
-            .map_err(|e| (Stage::Chapter, e))?;
-        let url = self.reading_url(url);
-        let encrypted: EncryptedChapter = match self
-            .session
-            .as_mut()
-            .unwrap()
-            .client
-            .get_json(url, http::HeaderMap::new())
-        {
-            Ok(c) => c,
-            Err(e) => return Err(self.api_failure(Stage::Chapter, e)),
+        use crate::api::ChapterResponse;
+        let encrypted = match self.fetch_chapter(book, item, progress)? {
+            ChapterResponse::Encrypted(chapter) => chapter,
+            ChapterResponse::RegistrationRequired => {
+                let registered = self.register_once(progress)?;
+                // Refresh a read only after a definitive persisted registration.
+                // The challenge never supplies or substitutes a key version.
+                match self.fetch_chapter(book, item, progress)? {
+                    ChapterResponse::Encrypted(chapter) => {
+                        if chapter.key_version != registered.key_version {
+                            return Err((Stage::Key, WorkerError::KeyVersion));
+                        }
+                        chapter
+                    }
+                    ChapterResponse::RegistrationRequired => {
+                        return Err((Stage::Key, WorkerError::KeyVersion));
+                    }
+                }
+            }
         };
         progress(WorkerEvent::Progress { stage: Stage::Key });
         let session = self.session.as_mut().unwrap();
@@ -551,29 +621,7 @@ impl Backend for LiveBackend {
             .map_err(|e| (Stage::Key, WorkerError::Store(e)))?;
         let key = match cached {
             Some(key) => key,
-            None => {
-                if self.registration_attempted {
-                    return Err((Stage::Key, WorkerError::KeyVersion));
-                }
-                let wrapping = self
-                    .config
-                    .as_ref()
-                    .ok()
-                    .and_then(|c| c.wrapping.as_ref())
-                    .ok_or((Stage::Key, WorkerError::RegistrationRequired))?;
-                self.registration_attempted = true;
-                let registered = session
-                    .keys
-                    .register(&mut session.client, wrapping)
-                    .map_err(|e| (Stage::Key, WorkerError::Identity(e)));
-                match registered {
-                    Ok(key) => key,
-                    Err((stage, WorkerError::Identity(IdentityError::Api(error)))) => {
-                        return Err(self.api_failure(stage, error));
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
+            None => self.register_once(progress)?,
         };
         if key.key_version != encrypted.key_version {
             return Err((Stage::Key, WorkerError::KeyVersion));
@@ -954,5 +1002,131 @@ for line in sys.stdin:
         );
         drop(backend);
         server.join().unwrap();
+    }
+    #[test]
+    fn malformed_retry_returns_typed_failure_and_worker_remains_usable() {
+        let (entered, _) = mpsc::sync_channel(1);
+        let (_, resume) = mpsc::sync_channel(1);
+        let worker = WorkerHandle::spawn(move || SlowBackend { entered, resume }, || {});
+        for (generation, target) in [
+            (1, None),
+            (2, Some(WorkerCommand::Retry)),
+            (
+                3,
+                Some(WorkerCommand::LoadAdjacentChapter {
+                    direction: Direction::Next,
+                }),
+            ),
+        ] {
+            worker
+                .enqueue(WorkerRequest {
+                    generation,
+                    command: WorkerCommand::Retry,
+                    retry_target: target,
+                })
+                .unwrap();
+            let event = worker
+                .events
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker must return a typed error");
+            assert_eq!(event.generation, generation);
+            assert!(matches!(
+                event.event,
+                WorkerEvent::Failed {
+                    message: WorkerError::InvalidSelection,
+                    ..
+                }
+            ));
+        }
+        worker
+            .enqueue(WorkerRequest {
+                generation: 4,
+                command: WorkerCommand::LoadBook {
+                    book_id: "200".into(),
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        let event = worker.events.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            matches!(event.event, WorkerEvent::BookLoaded { book, .. } if book.book_id == "200")
+        );
+    }
+    #[test]
+    fn registration_required_chapter_registers_once_then_requires_exact_version() {
+        let temp = tempfile::tempdir().unwrap();
+        IdentityStore::new(temp.path())
+            .unwrap()
+            .save(&identity())
+            .unwrap();
+        let key = ciphertext(&[9; 16], [7; 16]);
+        let challenge = r#"{"code":0,"message":"ok","data":{"crypt_status":2,"compress_status":0,"text_type":1,"content":"blocked"}}"#.to_owned();
+        let (origin, server) = server(vec![
+            ("/reading/reader/full/v/", challenge.clone()),
+            (
+                "/reading/crypt/registerkey",
+                serde_json::json!({"code":0,"message":"ok","data":{"key":key,"keyver":42}})
+                    .to_string(),
+            ),
+            ("/reading/reader/full/v/", chapter(42)),
+            ("/reading/reader/full/v/", challenge),
+        ]);
+        let mut backend = LiveBackend {
+            config: Ok(runtime(temp.path(), origin)),
+            session: None,
+            registration_attempted: false,
+        };
+        assert_eq!(
+            backend.load_chapter("100", "10", &|_| {}).unwrap(),
+            "Readable 文字"
+        );
+        assert_eq!(
+            backend.load_chapter("100", "10", &|_| {}).unwrap_err(),
+            (Stage::Key, WorkerError::KeyVersion)
+        );
+        drop(backend);
+        server.join().unwrap();
+    }
+    #[test]
+    fn registration_challenge_shape_is_strict_and_never_treated_as_ciphertext() {
+        for data in [
+            serde_json::json!({"crypt_status":2,"compress_status":1,"text_type":1,"content":"blocked"}),
+            serde_json::json!({"crypt_status":2,"compress_status":0,"text_type":1,"content":"blocked","key_version":42}),
+            serde_json::json!({"crypt_status":3,"compress_status":0,"text_type":1,"content":"blocked"}),
+        ] {
+            let result: Result<crate::api::ChapterResponse, _> = serde_json::from_value(data);
+            assert!(result.is_err());
+        }
+    }
+    #[test]
+    fn challenge_registration_version_must_match_refresh_even_if_old_key_is_cached() {
+        let temp = tempfile::tempdir().unwrap();
+        IdentityStore::new(temp.path())
+            .unwrap()
+            .save(&identity())
+            .unwrap();
+        let key = ciphertext(&[9; 16], [7; 16]);
+        KeyStore::new(temp.path(), &identity())
+            .unwrap()
+            .save(&crate::model::RegisteredKey {
+                legacy_key: key.clone(),
+                key_version: 43,
+                key_register_ts: None,
+            })
+            .unwrap();
+        let (origin,server)=server(vec![
+            ("/reading/reader/full/v/",r#"{"code":0,"message":"ok","data":{"crypt_status":2,"compress_status":0,"text_type":1,"content":"blocked"}}"#.into()),
+            ("/reading/crypt/registerkey",serde_json::json!({"code":0,"message":"ok","data":{"key":key,"keyver":42}}).to_string()),
+            ("/reading/reader/full/v/",chapter(43)),
+        ]);
+        let mut backend = LiveBackend {
+            config: Ok(runtime(temp.path(), origin)),
+            session: None,
+            registration_attempted: false,
+        };
+        let result = backend.load_chapter("100", "10", &|_| {});
+        drop(backend);
+        server.join().unwrap();
+        assert_eq!(result, Err((Stage::Key, WorkerError::KeyVersion)));
     }
 }

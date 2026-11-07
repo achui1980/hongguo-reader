@@ -164,7 +164,7 @@ pub struct Signer {
     next_id: u64,
     startup_identity: Option<(String, String)>,
     // Drop releases the lease only after Drop::stop has killed/reaped the child.
-    _state_lease: Option<std::fs::File>,
+    _state_lease: Option<crate::identity::StoreLease>,
 }
 
 fn read_line(reader: &mut impl BufRead, limit: usize) -> Result<Vec<u8>> {

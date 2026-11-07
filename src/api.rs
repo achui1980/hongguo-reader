@@ -27,6 +27,42 @@ pub struct EncryptedChapter {
     pub key_version: i64,
 }
 
+/// A current live no-key registration challenge is not encrypted chapter data.
+/// It may trigger one guarded registration, followed by a new exact-version GET.
+pub enum ChapterResponse {
+    Encrypted(EncryptedChapter),
+    RegistrationRequired,
+}
+impl<'de> serde::Deserialize<'de> for ChapterResponse {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if value
+            .get("crypt_status")
+            .and_then(serde_json::Value::as_u64)
+            == Some(2)
+        {
+            if value
+                .get("compress_status")
+                .and_then(serde_json::Value::as_u64)
+                != Some(0)
+                || value.get("text_type").and_then(serde_json::Value::as_u64) != Some(1)
+                || value.get("key_version").is_some()
+                || value
+                    .get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|s| s.is_empty() || s.len() > 1024)
+            {
+                return Err(serde::de::Error::custom("invalid chapter challenge"));
+            }
+            Ok(Self::RegistrationRequired)
+        } else {
+            serde_json::from_value(value)
+                .map(Self::Encrypted)
+                .map_err(|_| serde::de::Error::custom("invalid encrypted chapter"))
+        }
+    }
+}
+
 impl fmt::Debug for EncryptedChapter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("EncryptedChapter [redacted]")

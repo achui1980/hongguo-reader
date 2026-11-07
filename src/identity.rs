@@ -30,6 +30,45 @@ mod durability_tests {
     use std::{cell::RefCell, rc::Rc};
 
     struct Reset;
+
+    #[cfg(unix)]
+    #[test]
+    fn completed_lock_releases_even_while_a_fork_inherits_its_description() {
+        // Deterministically hold a child between fork and exec. Rust's signer
+        // pre_exec path can overlap an unrelated registration in another thread.
+        // Only async-signal-safe syscalls are used in the child.
+        use std::os::fd::AsRawFd;
+        let temp = tempfile::tempdir().unwrap();
+        let store = IdentityStore::new(temp.path()).unwrap();
+        let lease = lock(&store.root).unwrap();
+        let mut pipe = [0; 2];
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                libc::close(pipe[1]);
+                let mut byte = 0u8;
+                libc::read(pipe[0], (&mut byte as *mut u8).cast(), 1);
+                libc::_exit(0);
+            }
+        }
+        unsafe {
+            libc::close(pipe[0]);
+        }
+        let descriptor = lease.as_raw_fd();
+        assert!(unsafe { libc::fcntl(descriptor, libc::F_GETFD) } & libc::FD_CLOEXEC != 0);
+        drop(lease);
+        let acquired = lock(&store.root).is_ok();
+        unsafe {
+            libc::close(pipe[1]);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        assert!(
+            acquired,
+            "fork inherited a completed registration lock despite CLOEXEC"
+        );
+    }
     impl Drop for Reset {
         fn drop(&mut self) {
             SYNC_HOOK.with(|h| *h.borrow_mut() = None);
@@ -639,7 +678,22 @@ impl KeyStore {
     }
 }
 
-pub(crate) fn lock(root: &Path) -> Result<File, IdentityError> {
+/// Explicit unlock is essential: forked children temporarily inherit the open
+/// file description even with CLOEXEC. Closing our descriptor alone can leave
+/// a completed transaction locked until an unrelated child's exec.
+pub(crate) struct StoreLease(File);
+impl Drop for StoreLease {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+#[cfg(all(test, unix))]
+impl std::os::fd::AsRawFd for StoreLease {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        std::os::fd::AsRawFd::as_raw_fd(&self.0)
+    }
+}
+pub(crate) fn lock(root: &Path) -> Result<StoreLease, IdentityError> {
     check_tree(root)?;
     let path = root.join("store.lock");
     if safe_metadata(&path)?.is_some_and(|m| !m.is_file()) {
@@ -657,7 +711,7 @@ pub(crate) fn lock(root: &Path) -> Result<File, IdentityError> {
     let file = options.open(path).map_err(|_| StoreError::Io)?;
     check_file(&file)?;
     fs2::FileExt::try_lock_exclusive(&file).map_err(|_| IdentityError::Busy)?;
-    Ok(file)
+    Ok(StoreLease(file))
 }
 
 fn safe_metadata(path: &Path) -> Result<Option<fs::Metadata>, StoreError> {

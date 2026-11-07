@@ -38,13 +38,20 @@ local state, and resolve the appropriate `registration-pending.json` only after
 establishing the remote outcome. There is no automatic pending-marker deletion
 or destructive identity-reset button in this task.
 
-Only the Task 6 encrypted chapter format is accepted (`crypt_status=0`,
-`text_type=1`, `compress_status=0/1`, positive integer `key_version`). A minimal
-live Task 7 check on 2026-11-07 loaded the known book/catalog but its chapter
-returned `crypt_status=2` without `key_version`; it was rejected with a fixed
-shape error. Saved M0 ciphertext still decrypts and renders 123 paragraphs in
-the real window. Investigation of the changed live format and complete two-book
-acceptance remain Task 8.
+Encrypted chapters require the Task 6 format (`crypt_status=0`, `text_type=1`,
+`compress_status=0/1`, positive integer `key_version`). A live no-key response
+with `crypt_status=2`, `compress_status=0`, `text_type=1`, a bounded nonempty
+content marker and no `key_version` is handled as a registration challenge,
+never ciphertext. It permits one guarded key registration followed by a fresh
+chapter GET. The refreshed version must match the newly registered version
+before exact-version cache lookup and decryption; missing/mismatched versions
+fail closed. No uncertain POST is replayed.
+
+On 2026-11-07 the saved M0 identity returned that challenge with both the original
+M0 signer/request and Rust requests. One successful key registration for the
+existing identity restored `crypt_status=0` and a real key version. The Rust
+worker and native window then fetched, decrypted and displayed all 123 known
+chapter paragraphs. Comprehensive second-book acceptance remains Task 8.
 
 Catalog and reader rows are virtualized. Reader text is inert, manually broken
 at Unicode scalar boundaries to conservatively fit full-width Chinese glyphs;
