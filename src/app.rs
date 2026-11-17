@@ -1,11 +1,450 @@
 //! Immediate-mode view and generation-gated state; no HTTP or crypto here.
 use crate::{
+    bookstore::{BrowseQuery, BrowseState, ListingBook},
     model::{Book, ChapterItem},
     worker::*,
 };
 use eframe::egui::{self, Color32, RichText};
 
+#[path = "app_view.rs"]
+mod view;
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    #[test]
+    fn trend_selection_starts_search_and_stale_trends_do_not_replace_it() {
+        let (tx, requests) = std::sync::mpsc::sync_channel(8);
+        let (events, rx) = std::sync::mpsc::sync_channel(8);
+        let mut app = ReaderApp::new(WorkerHandle::from_channels(tx, rx));
+        app.load_trends();
+        let old = requests.recv().unwrap();
+        assert_eq!(old.command, WorkerCommand::LoadTrends);
+        app.search_trend("柳江南".into());
+        let request = requests.recv().unwrap();
+        assert_eq!(
+            request.command,
+            WorkerCommand::Search {
+                query: "柳江南".into()
+            }
+        );
+        assert!(app.screen == Screen::Search);
+        events
+            .send(WorkerResult {
+                generation: old.generation,
+                event: WorkerEvent::TrendsLoaded { cells: Vec::new() },
+            })
+            .unwrap();
+        app.poll();
+        assert!(app.trends.is_none());
+        assert_eq!(app.loading, Some(Stage::Search));
+    }
+
+    #[test]
+    fn search_bottom_wheel_appends_once_without_initial_auto_request() {
+        let (tx, requests) = std::sync::mpsc::sync_channel(8);
+        let (_events, rx) = std::sync::mpsc::sync_channel(8);
+        let mut app = ReaderApp::new(WorkerHandle::from_channels(tx, rx));
+        app.started = true;
+        app.screen = Screen::Search;
+        app.searched_query = "合成".into();
+        app.search_offset = 1;
+        app.search_session = "synthetic-session".into();
+        app.search_more = true;
+        app.search_results = vec![
+            serde_json::from_value(serde_json::json!({
+                "book_id":"100","book_name":"合成","author":"作者","genre_type":"0"
+            }))
+            .unwrap(),
+        ];
+        let ctx = egui::Context::default();
+        for wheel in [false, true, true] {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1120.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            if wheel {
+                input
+                    .events
+                    .push(egui::Event::PointerMoved(egui::pos2(700.0, 500.0)));
+                input.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -100.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Default::default(),
+                });
+            }
+            let mut output = ctx.run_ui(input, |ui| app.draw(ui));
+            output.textures_delta.clear();
+            if !wheel {
+                assert!(requests.try_recv().is_err());
+            }
+        }
+        assert!(matches!(
+            requests.try_recv().unwrap().command,
+            WorkerCommand::SearchMore { offset: 1, .. }
+        ));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn reader_bottom_wheel_queues_one_chapter_but_initial_draw_does_not() {
+        let (tx, requests) = std::sync::mpsc::sync_channel(8);
+        let (_events, rx) = std::sync::mpsc::sync_channel(8);
+        let mut app = ReaderApp::new(WorkerHandle::from_channels(tx, rx));
+        app.started = true;
+        app.screen = Screen::Reader;
+        app.show_catalog = false;
+        app.book = Some(Book {
+            book_id: "100".into(),
+            title: "测试".into(),
+            author: "测试".into(),
+        });
+        app.chapters = (0..2)
+            .map(|i| ChapterItem {
+                item_id: (i + 1).to_string(),
+                title: format!("第{}章", i + 1),
+                chapter_index: i,
+            })
+            .collect();
+        app.selected_index = Some(0);
+        app.plaintext = "合成短章节".into();
+        let ctx = egui::Context::default();
+        for (wheel, momentum) in [(false, false), (true, true), (true, false), (true, false)] {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1120.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            if wheel {
+                input
+                    .events
+                    .push(egui::Event::PointerMoved(egui::pos2(700.0, 800.0)));
+                input.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -100.0),
+                    phase: egui::TouchPhase::Move,
+                    source: if momentum {
+                        egui::MouseWheelSource::Momentum
+                    } else {
+                        egui::MouseWheelSource::Unknown
+                    },
+                    modifiers: Default::default(),
+                });
+            }
+            let mut output = ctx.run_ui(input, |ui| app.draw(ui));
+            output.textures_delta.clear();
+            if !wheel || momentum {
+                assert!(requests.try_recv().is_err());
+            }
+        }
+        assert!(matches!(
+            requests.try_recv().unwrap().command,
+            WorkerCommand::LoadAdjacentChapter {
+                direction: Direction::Next
+            }
+        ));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn search_pages_deduplicate_and_stop_when_no_new_books_arrive() {
+        let (tx, requests) = std::sync::mpsc::sync_channel(8);
+        let (events, rx) = std::sync::mpsc::sync_channel(8);
+        let mut app = ReaderApp::new(WorkerHandle::from_channels(tx, rx));
+        app.search_input = "合成".into();
+        app.search();
+        let first = requests.try_recv().unwrap();
+        let page = || {
+            serde_json::from_value(serde_json::json!({
+            "search_result":[{"book_id":"100","book_name":"合成","author":"作者","genre_type":"0"}],
+            "has_more":1,"search_id":"synthetic-session"
+        })).unwrap()
+        };
+        events
+            .send(WorkerResult {
+                generation: first.generation,
+                event: WorkerEvent::SearchLoaded {
+                    query: "合成".into(),
+                    page: page(),
+                },
+            })
+            .unwrap();
+        app.poll();
+        assert_eq!(app.search_results.len(), 1);
+        app.more_search_results();
+        let next = requests.try_recv().unwrap();
+        assert!(matches!(
+            next.command,
+            WorkerCommand::SearchMore { offset: 1, .. }
+        ));
+        // A pending page cannot be queued twice.
+        app.more_search_results();
+        assert!(requests.try_recv().is_err());
+        events
+            .send(WorkerResult {
+                generation: next.generation,
+                event: WorkerEvent::SearchLoaded {
+                    query: "合成".into(),
+                    page: page(),
+                },
+            })
+            .unwrap();
+        app.poll();
+        assert_eq!(app.search_results.len(), 1);
+        assert!(!app.search_more);
+        app.more_search_results();
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn reopened_reader_prefers_text_anchor_over_old_pixel_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.json");
+        let mut library = crate::library::Library::open(path.clone()).unwrap();
+        let book = Book {
+            book_id: "100".into(),
+            title: "合成书籍".into(),
+            author: "作者".into(),
+        };
+        library.remember(book.clone(), None);
+        library.set_position(
+            "100",
+            crate::library::ReadingPosition {
+                item_id: "1".into(),
+                chapter_title: "第一章".into(),
+                scroll: 50.0,
+                text_anchor: Some((3000, 0.25)),
+            },
+        );
+        library.save().unwrap();
+        let (tx, _) = std::sync::mpsc::sync_channel(8);
+        let (_, rx) = std::sync::mpsc::sync_channel(8);
+        let mut app = ReaderApp::new(WorkerHandle::from_channels(tx, rx))
+            .with_library(crate::library::Library::open(path).unwrap());
+        app.book = Some(book);
+        app.chapters = vec![ChapterItem {
+            item_id: "1".into(),
+            title: "第一章".into(),
+            chapter_index: 0,
+        }];
+        app.continue_reading();
+        app.loading = None;
+        app.plaintext = "合成文字用于续读定位测试。\n".repeat(2000);
+        app.font_size = 27.0;
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1120.0, 780.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        );
+        output.textures_delta.clear();
+        assert!(app.reading_scroll > 500.0);
+        assert!(
+            app.reading_layout
+                .anchor(app.reading_scroll)
+                .0
+                .abs_diff(3000)
+                < 100
+        );
+    }
+
+    #[test]
+    fn reader_reflows_at_same_text_after_typography_change() {
+        let (tx, _) = std::sync::mpsc::sync_channel(8);
+        let (_, rx) = std::sync::mpsc::sync_channel(8);
+        let mut app = ReaderApp::new(WorkerHandle::from_channels(tx, rx));
+        app.started = true;
+        app.screen = Screen::Reader;
+        app.show_catalog = false;
+        app.plaintext = "用于验证排版变化时保持阅读位置的合成文字。\n".repeat(2000);
+        let ctx = egui::Context::default();
+        let draw = |app: &mut ReaderApp| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1120.0, 780.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.draw(ui),
+            );
+            assert!(output.shapes.len() < 1000);
+            output.textures_delta.clear();
+        };
+        app.restore_scroll = Some(4000.0);
+        draw(&mut app);
+        let before = app.reading_layout.anchor(app.reading_scroll).0;
+        app.font_size = 27.0;
+        app.library.settings.line_height = 2.2;
+        app.library.settings.text_width = 480.0;
+        app.library.settings.paragraph_gap = 24.0;
+        draw(&mut app);
+        let after = app.reading_layout.anchor(app.reading_scroll).0;
+        assert!(
+            before.abs_diff(after) < 80,
+            "text anchor drifted: {before} -> {after}"
+        );
+        assert!(app.reading_scroll > 4000.0);
+    }
+
+    #[test]
+    fn update_check_preserves_reading_and_does_not_open_a_chapter() {
+        let (tx, commands) = std::sync::mpsc::sync_channel(8);
+        let (events, rx) = std::sync::mpsc::sync_channel(8);
+        let mut app = ReaderApp::new(WorkerHandle::from_channels(tx, rx));
+        let book = Book {
+            book_id: "100".into(),
+            title: "书".into(),
+            author: "作者".into(),
+        };
+        app.library.remember(book.clone(), None);
+        app.library.update_catalog("100", vec!["1".into()]);
+        app.library.set_position(
+            "100",
+            crate::library::ReadingPosition {
+                item_id: "1".into(),
+                chapter_title: "第一章".into(),
+                scroll: 80.0,
+                text_anchor: None,
+            },
+        );
+        app.book = Some(book.clone());
+        app.plaintext = "Synthetic reading state".into();
+        app.screen = Screen::Shelf;
+        app.check_book_updates("100".into());
+        let request = commands.try_recv().unwrap();
+        events
+            .send(WorkerResult {
+                generation: request.generation,
+                event: WorkerEvent::BookLoaded {
+                    book,
+                    chapters: vec![
+                        ChapterItem {
+                            item_id: "1".into(),
+                            title: "第一章".into(),
+                            chapter_index: 0,
+                        },
+                        ChapterItem {
+                            item_id: "2".into(),
+                            title: "第二章".into(),
+                            chapter_index: 1,
+                        },
+                    ],
+                },
+            })
+            .unwrap();
+        app.poll();
+        assert!(app.screen == Screen::Shelf);
+        assert_eq!(app.plaintext, "Synthetic reading state");
+        assert_eq!(app.library.books[0].position.as_ref().unwrap().scroll, 80.0);
+        assert_eq!(app.library.books[0].unread_updates, vec!["2"]);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn detail_returns_to_search_without_losing_results() {
+        let (tx, _) = std::sync::mpsc::sync_channel(8);
+        let (_, rx) = std::sync::mpsc::sync_channel(8);
+        let mut app = ReaderApp::new(WorkerHandle::from_channels(tx, rx));
+        app.screen = Screen::Search;
+        app.search_input = "作者".into();
+        app.book_id_input = "100".into();
+        app.load_book();
+        app.return_to_source();
+        assert!(app.screen == Screen::Search);
+        assert_eq!(app.search_input, "作者");
+    }
+
+    #[test]
+    fn catalog_search_and_position_do_not_start_reading() {
+        let (tx, commands) = std::sync::mpsc::sync_channel(8);
+        let (_, rx) = std::sync::mpsc::sync_channel(8);
+        let mut app = ReaderApp::new(WorkerHandle::from_channels(tx, rx));
+        app.chapters = (0..400)
+            .map(|i| ChapterItem {
+                item_id: (i + 1).to_string(),
+                title: format!("第{}章 山雨", i + 1),
+                chapter_index: i,
+            })
+            .collect();
+        app.catalog_query = "第328章".into();
+        assert_eq!(app.catalog_matches(), vec![327]);
+        app.locate_chapter_number("328");
+        assert!(app.catalog_query.is_empty());
+        assert_eq!(app.catalog_focus, Some(327));
+        app.locate_chapter_number("0");
+        assert!(app.catalog_message.is_some());
+        app.locate_chapter_number("401");
+        assert!(app.catalog_message.is_some());
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn detail_continues_saved_chapter_and_restores_scroll() {
+        let (tx, commands) = std::sync::mpsc::sync_channel(8);
+        let (_, rx) = std::sync::mpsc::sync_channel(8);
+        let mut app = ReaderApp::new(WorkerHandle::from_channels(tx, rx));
+        let book = Book {
+            book_id: "100".into(),
+            title: "书".into(),
+            author: "作者".into(),
+        };
+        app.library.remember(book.clone(), None);
+        app.library.set_position(
+            "100",
+            crate::library::ReadingPosition {
+                item_id: "11".into(),
+                chapter_title: "第二章".into(),
+                scroll: 240.0,
+                text_anchor: None,
+            },
+        );
+        app.book = Some(book);
+        app.chapters = vec![ChapterItem {
+            item_id: "11".into(),
+            title: "第二章".into(),
+            chapter_index: 0,
+        }];
+        app.continue_reading();
+        assert_eq!(app.restore_scroll, Some(240.0));
+        assert!(
+            matches!(commands.try_recv().unwrap().command, WorkerCommand::LoadChapter { item_id, .. } if item_id == "11")
+        );
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Trends,
+    Shelf,
+    Search,
+    Store,
+    Detail,
+    Reader,
+}
+
 pub struct ReaderApp {
+    pub browse: BrowseState,
+    screen: Screen,
+    listing: Option<ListingBook>,
+    started: bool,
+    font_size: f32,
+    night: bool,
+    show_catalog: bool,
+    covers: crate::covers::Covers,
     pub book_id_input: String,
     pub book: Option<Book>,
     pub chapters: Vec<ChapterItem>,
@@ -17,12 +456,56 @@ pub struct ReaderApp {
     generation: u64,
     pending: Option<WorkerCommand>,
     retry_target: Option<WorkerCommand>,
-    lines: Vec<std::ops::Range<usize>>,
-    line_columns: usize,
+    reading_layout: crate::reading_layout::ReadingLayout,
+    layout_key: Option<(u64, usize, u32, u32)>,
+    reading_scroll: f32,
+    library: crate::library::Library,
+    resume: Option<crate::library::ReadingPosition>,
+    restore_scroll: Option<f32>,
+    restore_anchor: Option<(usize, f32)>,
+    dirty: bool,
+    last_save: std::time::Instant,
+    search_input: String,
+    search_results: Vec<ListingBook>,
+    search_more: bool,
+    search_offset: usize,
+    search_session: String,
+    searched_query: String,
+    list_bottom: crate::scroll_loading::BottomLatch,
+    reader_bottom: crate::scroll_loading::BottomLatch,
+    focus_mode: bool,
+    find_text: String,
+    find_index: usize,
+    backup_path: String,
+    import_pending: bool,
+    local_message: Option<String>,
+    show_about: bool,
+    trends: Option<Vec<crate::search::TrendCell>>,
+    catalog_query: String,
+    catalog_number: String,
+    catalog_focus: Option<usize>,
+    catalog_highlight: Option<usize>,
+    catalog_message: Option<String>,
+    source_screen: Screen,
+    shelf_query: String,
+    shelf_favorites: bool,
+    remove_candidate: Option<String>,
+    update_target: Option<String>,
+    update_message: Option<String>,
 }
+#[path = "app_tools.rs"]
+mod tools;
 impl ReaderApp {
     pub fn new(worker: WorkerHandle) -> Self {
         Self {
+            browse: BrowseState::default(),
+            screen: Screen::Store,
+            listing: None,
+            started: false,
+            font_size: 21.0,
+            night: false,
+            show_catalog: true,
+            covers: crate::covers::Covers::default(),
             book_id_input: String::new(),
             book: None,
             chapters: Vec::new(),
@@ -34,9 +517,264 @@ impl ReaderApp {
             generation: 0,
             pending: None,
             retry_target: None,
-            lines: Vec::new(),
-            line_columns: 0,
+            reading_layout: Default::default(),
+            layout_key: None,
+            reading_scroll: 0.0,
+            library: Default::default(),
+            resume: None,
+            restore_scroll: None,
+            restore_anchor: None,
+            dirty: false,
+            last_save: std::time::Instant::now(),
+            search_input: String::new(),
+            search_results: Vec::new(),
+            search_more: false,
+            search_offset: 0,
+            search_session: String::new(),
+            searched_query: String::new(),
+            list_bottom: Default::default(),
+            reader_bottom: Default::default(),
+            focus_mode: false,
+            find_text: String::new(),
+            find_index: 0,
+            backup_path: crate::library::data_root()
+                .map(|p| p.join("qidu-backup.json").to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            import_pending: false,
+            local_message: None,
+            show_about: false,
+            trends: None,
+            catalog_query: String::new(),
+            catalog_number: String::new(),
+            catalog_focus: None,
+            catalog_highlight: None,
+            catalog_message: None,
+            source_screen: Screen::Store,
+            shelf_query: String::new(),
+            shelf_favorites: false,
+            remove_candidate: None,
+            update_target: None,
+            update_message: None,
         }
+    }
+    fn catalog_matches(&self) -> Vec<usize> {
+        let query = self.catalog_query.trim().to_lowercase();
+        self.chapters
+            .iter()
+            .enumerate()
+            .filter(|(_, chapter)| {
+                query.is_empty() || chapter.title.to_lowercase().contains(&query)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+    fn locate_chapter_number(&mut self, number: &str) {
+        match number
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0 && *n <= self.chapters.len())
+        {
+            Some(number) => self.focus_catalog(number - 1),
+            None => {
+                self.catalog_message = Some(format!("请输入 1–{} 之间的章号", self.chapters.len()))
+            }
+        }
+    }
+    fn focus_catalog(&mut self, index: usize) {
+        self.catalog_query.clear();
+        self.catalog_focus = Some(index);
+        self.catalog_highlight = Some(index);
+        self.catalog_message = None;
+    }
+    fn saved_position(&self) -> Option<&crate::library::ReadingPosition> {
+        let id = &self.book.as_ref()?.book_id;
+        self.library
+            .books
+            .iter()
+            .find(|saved| &saved.book.book_id == id)?
+            .position
+            .as_ref()
+    }
+    fn reading_target(&self) -> Option<(usize, f32)> {
+        if let Some(position) = self.saved_position() {
+            self.chapters
+                .iter()
+                .position(|chapter| chapter.item_id == position.item_id)
+                .map(|index| (index, position.scroll))
+        } else {
+            (!self.chapters.is_empty()).then_some((0, 0.0))
+        }
+    }
+    fn continue_reading(&mut self) {
+        let anchor = self
+            .saved_position()
+            .and_then(|position| position.text_anchor);
+        if let Some((index, scroll)) = self.reading_target() {
+            self.select_chapter(index);
+            self.restore_scroll = Some(scroll);
+            self.restore_anchor = anchor;
+        } else {
+            self.error = Some("上次阅读的章节已不在目录中，请从目录重新选择。".into());
+        }
+    }
+    pub fn with_library(mut self, library: crate::library::Library) -> Self {
+        self.font_size = library.settings.font_size;
+        self.night = library.settings.night;
+        self.show_catalog = library.settings.show_catalog;
+        self.library = library;
+        self.screen = Screen::Shelf;
+        self.started = true;
+        self
+    }
+    pub fn resume_book(&mut self, id: &str) {
+        let Some(saved) = self
+            .library
+            .books
+            .iter()
+            .find(|b| b.book.book_id == id)
+            .cloned()
+        else {
+            return;
+        };
+        self.book_id_input = id.into();
+        self.load_book();
+        self.listing = saved.listing;
+        self.resume = saved.position;
+    }
+    fn save_local(&mut self, force: bool) {
+        if self.dirty && (force || self.last_save.elapsed().as_secs() >= 2) {
+            match self.library.save() {
+                Ok(()) => {
+                    self.dirty = false;
+                    self.last_save = std::time::Instant::now();
+                }
+                Err(_) => self.error = Some("本地阅读记录保存失败，请检查数据目录权限。".into()),
+            }
+        }
+    }
+    fn remember_scroll(&mut self, scroll: f32) {
+        let text_anchor = Some(self.reading_layout.anchor(scroll));
+        if let Some((book, chapter)) = self
+            .book
+            .as_ref()
+            .zip(self.selected_index.and_then(|i| self.chapters.get(i)))
+        {
+            let changed = self
+                .library
+                .books
+                .iter()
+                .find(|b| b.book.book_id == book.book_id)
+                .and_then(|b| b.position.as_ref())
+                .is_none_or(|p| {
+                    p.item_id != chapter.item_id
+                        || (p.scroll - scroll).abs() > 1.0
+                        || p.text_anchor != text_anchor
+                });
+            if changed {
+                self.library.set_position(
+                    &book.book_id,
+                    crate::library::ReadingPosition {
+                        item_id: chapter.item_id.clone(),
+                        chapter_title: chapter.title.clone(),
+                        scroll,
+                        text_anchor,
+                    },
+                );
+                self.dirty = true;
+            }
+        }
+    }
+    pub fn search(&mut self) {
+        let query = self.search_input.trim().to_owned();
+        if query.is_empty() || query.chars().count() > 100 {
+            self.error = Some("请输入 1–100 字的书名或作者。".into());
+            return;
+        }
+        self.search_results.clear();
+        self.search_more = false;
+        self.search_offset = 0;
+        self.search_session.clear();
+        self.searched_query = query.clone();
+        self.list_bottom = Default::default();
+        self.library.record_search(&query);
+        self.dirty = true;
+        let command = WorkerCommand::Search { query };
+        self.send(command.clone(), command, Stage::Search);
+    }
+
+    fn load_trends(&mut self) {
+        self.send(
+            WorkerCommand::LoadTrends,
+            WorkerCommand::LoadTrends,
+            Stage::Trends,
+        );
+    }
+
+    fn search_trend(&mut self, keyword: String) {
+        self.return_to_store();
+        self.screen = Screen::Search;
+        self.search_input = keyword;
+        self.search();
+    }
+    fn more_search_results(&mut self) {
+        if self.loading.is_some() || !self.search_more {
+            return;
+        }
+        let command = WorkerCommand::SearchMore {
+            query: self.searched_query.clone(),
+            offset: self.search_offset,
+            search_id: self.search_session.clone(),
+        };
+        self.send(command.clone(), command, Stage::Search);
+    }
+    pub fn browse_more(&mut self) {
+        if self.loading.is_some() {
+            return;
+        }
+        if let Some(query) = self.browse.next_query() {
+            let command = WorkerCommand::Browse { query };
+            self.send(command.clone(), command, Stage::Browse);
+        }
+    }
+    pub fn change_browse(&mut self, query: BrowseQuery) {
+        self.browse
+            .reset(query.category_id, query.completed, query.hot);
+        self.loading = None;
+        self.browse_more();
+    }
+    pub fn open_listing(&mut self, index: usize) {
+        let Some(listing) = self.browse.books.get(index).cloned() else {
+            return;
+        };
+        self.book_id_input = listing.book.book_id.clone();
+        self.load_book();
+        self.listing = Some(listing);
+    }
+    pub fn return_to_store(&mut self) {
+        self.save_local(true);
+        self.generation = self.generation.saturating_add(1);
+        self.worker.invalidate(self.generation);
+        self.loading = None;
+        self.error = None;
+        self.pending = None;
+        self.retry_target = None;
+        self.screen = Screen::Store;
+        self.update_target = None;
+    }
+    fn return_to_source(&mut self) {
+        let source = self.source_screen;
+        self.return_to_store();
+        self.screen = source;
+    }
+    fn check_book_updates(&mut self, id: String) {
+        if self.loading.is_some() {
+            return;
+        }
+        self.update_message = None;
+        self.update_target = Some(id.clone());
+        let command = WorkerCommand::LoadBook { book_id: id };
+        self.send(command.clone(), command, Stage::Catalog);
     }
     fn send(&mut self, command: WorkerCommand, target: WorkerCommand, stage: Stage) {
         let Some(generation) = self.generation.checked_add(1) else {
@@ -72,16 +810,26 @@ impl ReaderApp {
             return;
         }
         let command = WorkerCommand::LoadBook { book_id: id.into() };
+        if matches!(self.screen, Screen::Shelf | Screen::Search | Screen::Store) {
+            self.source_screen = self.screen;
+        }
+        self.update_target = None;
+        self.screen = Screen::Detail;
+        self.resume = None;
+        self.listing = None;
         self.book = None;
         self.chapters.clear();
+        self.catalog_query.clear();
+        self.catalog_number.clear();
+        self.catalog_focus = None;
+        self.catalog_highlight = None;
+        self.catalog_message = None;
         self.selected_index = None;
         self.clear_text();
         self.send(command.clone(), command, Stage::Detail);
     }
     fn clear_text(&mut self) {
         self.plaintext.clear();
-        self.lines.clear();
-        self.line_columns = 0;
     }
     pub fn select_chapter(&mut self, index: usize) {
         let Some(book) = &self.book else {
@@ -95,6 +843,9 @@ impl ReaderApp {
             item_id: chapter.item_id.clone(),
         };
         self.selected_index = Some(index);
+        self.screen = Screen::Reader;
+        self.restore_scroll = Some(0.0);
+        self.restore_anchor = None;
         self.clear_text();
         self.send(command.clone(), command, Stage::Chapter);
     }
@@ -113,6 +864,8 @@ impl ReaderApp {
             item_id: self.chapters[index].item_id.clone(),
         };
         self.selected_index = Some(index);
+        self.restore_scroll = Some(0.0);
+        self.restore_anchor = None;
         self.clear_text();
         self.send(
             WorkerCommand::LoadAdjacentChapter { direction },
@@ -125,10 +878,12 @@ impl ReaderApp {
             return;
         }
         if let Some(target) = self.retry_target.clone() {
-            let stage = if matches!(target, WorkerCommand::LoadBook { .. }) {
-                Stage::Detail
-            } else {
-                Stage::Chapter
+            let stage = match target {
+                WorkerCommand::LoadTrends => Stage::Trends,
+                WorkerCommand::Browse { .. } => Stage::Browse,
+                WorkerCommand::Search { .. } | WorkerCommand::SearchMore { .. } => Stage::Search,
+                WorkerCommand::LoadBook { .. } => Stage::Detail,
+                _ => Stage::Chapter,
             };
             self.send(WorkerCommand::Retry, target, stage);
         }
@@ -150,10 +905,66 @@ impl ReaderApp {
                 continue;
             }
             match result.event {
+                WorkerEvent::TrendsLoaded { cells } => {
+                    if matches!(self.pending, Some(WorkerCommand::LoadTrends)) {
+                        self.trends = Some(cells);
+                        self.loading = None;
+                        self.error = None;
+                    }
+                }
+                WorkerEvent::SearchLoaded { query, page } => {
+                    if matches!(&self.pending, Some(WorkerCommand::Search { query: expected } | WorkerCommand::SearchMore { query: expected, .. }) if expected == &query)
+                    {
+                        let previous = self.search_results.len();
+                        let more = page.has_more();
+                        self.search_offset = self.search_offset.saturating_add(page.raw_count);
+                        self.search_session = page.search_id;
+                        for book in page.books {
+                            if !self
+                                .search_results
+                                .iter()
+                                .any(|b| b.book.book_id == book.book.book_id)
+                            {
+                                self.search_results.push(book);
+                            }
+                        }
+                        self.search_more = more
+                            && self.search_results.len() > previous
+                            && self.search_offset < 1000;
+                        self.loading = None;
+                        self.error = None;
+                    }
+                }
+                WorkerEvent::BrowseLoaded { query, page } => {
+                    if !matches!(&self.pending, Some(WorkerCommand::Browse { query: expected }) if expected == &query)
+                    {
+                        continue;
+                    }
+                    match self.browse.apply(&query, page) {
+                        Ok(()) => {
+                            self.loading = None;
+                            self.error = None;
+                        }
+                        Err(e) => self.fail(WorkerError::Api(e)),
+                    }
+                }
                 WorkerEvent::Progress { stage } => self.loading = Some(stage),
                 WorkerEvent::BookLoaded { book, chapters } => {
                     if !matches!(&self.pending, Some(WorkerCommand::LoadBook { book_id }) if *book_id == book.book_id)
                     {
+                        continue;
+                    }
+                    if self.update_target.as_ref() == Some(&book.book_id) {
+                        self.library.update_catalog(
+                            &book.book_id,
+                            chapters.iter().map(|c| c.item_id.clone()).collect(),
+                        );
+                        self.dirty = true;
+                        self.update_target = None;
+                        self.loading = None;
+                        self.error = None;
+                        self.update_message =
+                            Some("目录检查完成；首次检查建立基线，之后显示新增未读章节。".into());
                         continue;
                     }
                     self.book = Some(book);
@@ -162,6 +973,26 @@ impl ReaderApp {
                     self.clear_text();
                     self.loading = None;
                     self.error = None;
+                    self.library
+                        .remember(self.book.as_ref().unwrap().clone(), self.listing.clone());
+                    self.library.update_catalog(
+                        &self.book.as_ref().unwrap().book_id,
+                        self.chapters.iter().map(|c| c.item_id.clone()).collect(),
+                    );
+                    self.dirty = true;
+                    if let Some(position) = self.resume.take() {
+                        if let Some(index) = self
+                            .chapters
+                            .iter()
+                            .position(|c| c.item_id == position.item_id)
+                        {
+                            self.select_chapter(index);
+                            self.restore_scroll = Some(position.scroll);
+                            self.restore_anchor = position.text_anchor;
+                        } else {
+                            self.error = Some("上次阅读的章节已不在目录中，请重新选择。".into());
+                        }
+                    }
                 }
                 WorkerEvent::ChapterLoaded { chapter, plaintext } => {
                     if !matches!(&self.pending, Some(WorkerCommand::LoadChapter { book_id, item_id }) if self.book.as_ref().is_some_and(|b| &b.book_id == book_id) && *item_id == chapter.item_id)
@@ -172,11 +1003,20 @@ impl ReaderApp {
                     {
                         continue;
                     }
-                    self.lines.clear();
-                    self.line_columns = 0;
                     self.plaintext = plaintext;
                     self.loading = None;
                     self.error = None;
+                    if self.library.settings.preload {
+                        if let Some(next) =
+                            self.selected_index.and_then(|i| self.chapters.get(i + 1))
+                        {
+                            self.worker.preload(
+                                self.generation,
+                                self.book.as_ref().unwrap().book_id.clone(),
+                                next.item_id.clone(),
+                            );
+                        }
+                    }
                 }
                 WorkerEvent::Failed { stage, message } => {
                     self.loading = None;
@@ -186,167 +1026,13 @@ impl ReaderApp {
         }
     }
     pub fn draw(&mut self, ui: &mut egui::Ui) {
-        self.poll();
-        egui::Panel::top("reader-header").show(ui, |ui| {
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.heading(RichText::new("红果 · 阅读").color(Color32::from_rgb(163, 56, 42)));
-                ui.separator();
-                ui.label("Book ID");
-                let input = ui.add(
-                    egui::TextEdit::singleline(&mut self.book_id_input)
-                        .desired_width(230.0)
-                        .char_limit(32),
-                );
-                if ui.button("Load book").clicked()
-                    || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                {
-                    self.load_book();
-                }
-            });
-            ui.add_space(10.0);
-        });
-        egui::Panel::bottom("reader-status").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        self.can_navigate(Direction::Previous),
-                        egui::Button::new("← Previous"),
-                    )
-                    .clicked()
-                {
-                    self.navigate(Direction::Previous);
-                }
-                if ui
-                    .add_enabled(
-                        self.can_navigate(Direction::Next),
-                        egui::Button::new("Next →"),
-                    )
-                    .clicked()
-                {
-                    self.navigate(Direction::Next);
-                }
-                ui.separator();
-                if let Some(stage) = self.loading {
-                    ui.spinner();
-                    ui.label(stage.label());
-                } else if let Some(error) = self.error.clone() {
-                    ui.colored_label(Color32::from_rgb(163, 56, 42), error);
-                    if ui
-                        .add_enabled(self.retry_target.is_some(), egui::Button::new("Retry"))
-                        .clicked()
-                    {
-                        self.retry();
-                    }
-                } else {
-                    ui.label("Ready");
-                }
-            });
-        });
-        egui::Panel::left("reader-catalog")
-            .default_size(280.0)
-            .size_range(180.0..=420.0)
-            .show(ui, |ui| {
-                ui.add_space(12.0);
-                if let Some(book) = &self.book {
-                    ui.heading(&book.title);
-                    ui.label(&book.author);
-                    ui.add_space(12.0);
-                    ui.label(format!("CONTENTS  /  {} chapters", self.chapters.len()));
-                    ui.separator();
-                } else {
-                    ui.heading("Contents");
-                    ui.label("Enter a book ID to begin.");
-                }
-                let row_height = 32.0;
-                let mut chosen = None;
-                egui::ScrollArea::vertical()
-                    .id_salt("catalog-scroll")
-                    .show_rows(ui, row_height, self.chapters.len(), |ui, range| {
-                        for i in range {
-                            if ui
-                                .add_sized(
-                                    [ui.available_width(), row_height],
-                                    egui::Button::selectable(
-                                        self.selected_index == Some(i),
-                                        &self.chapters[i].title,
-                                    ),
-                                )
-                                .clicked()
-                            {
-                                chosen = Some(i);
-                            }
-                        }
-                    });
-                if let Some(i) = chosen {
-                    self.select_chapter(i);
-                }
-            });
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(249, 246, 237))
-                    .inner_margin(28.0),
-            )
-            .show(ui, |ui| {
-                if let Some(chapter) = self.selected_index.and_then(|i| self.chapters.get(i)) {
-                    ui.heading(&chapter.title);
-                    ui.add_space(16.0);
-                }
-                if self.plaintext.is_empty() {
-                    ui.label(if self.loading.is_some() {
-                        "Your chapter is on its way…"
-                    } else {
-                        "Select a chapter to read."
-                    });
-                } else {
-                    // Conservative full-width-character line admission. Index once
-                    // on content/width changes; layout only the visible bounded rows.
-                    let columns = ((ui.available_width() - 20.0) / 20.0).floor().max(1.0) as usize;
-                    if columns != self.line_columns {
-                        self.lines = text_lines(&self.plaintext, columns);
-                        self.line_columns = columns;
-                    }
-                    egui::ScrollArea::vertical()
-                        .id_salt(("body-scroll", self.generation))
-                        .show_rows(ui, 30.0, self.lines.len(), |ui, range| {
-                            for i in range {
-                                ui.add_sized(
-                                    [ui.available_width(), 30.0],
-                                    egui::Label::new(
-                                        RichText::new(&self.plaintext[self.lines[i].clone()])
-                                            .size(20.0),
-                                    )
-                                    .truncate(),
-                                );
-                            }
-                        });
-                }
-            });
+        self.draw_qidu(ui);
     }
 }
-fn text_lines(text: &str, columns: usize) -> Vec<std::ops::Range<usize>> {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    let mut count = 0;
-    for (index, ch) in text.char_indices() {
-        if ch == '\n' {
-            lines.push(start..index);
-            start = index + 1;
-            count = 0;
-        } else {
-            if count == columns {
-                lines.push(start..index);
-                start = index;
-                count = 0;
-            }
-            count += 1;
-        }
+impl Drop for ReaderApp {
+    fn drop(&mut self) {
+        self.save_local(true);
     }
-    if start < text.len() {
-        lines.push(start..text.len());
-    }
-    lines
 }
 impl eframe::App for ReaderApp {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {

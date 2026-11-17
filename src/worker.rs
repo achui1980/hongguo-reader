@@ -1,9 +1,11 @@
 //! One serialized owner of HTTP, signer leases, private identity and decoding.
 use crate::{
     api::{ApiClient, ApiConfig, ApiError, EncryptedChapter, EndpointBuilder, Url},
+    bookstore::{BrowsePage, BrowseQuery},
     crypto::{self, CryptoError},
     identity::{IdentityError, IdentityStore, KeyStore, StoreError, WrappingKey},
     model::{Book, BookDetail, CatalogPage, ChapterItem, DeviceIdentity},
+    search::SearchPage,
     signer::{Signer, SignerConfig},
 };
 use std::{
@@ -25,13 +27,35 @@ pub enum Direction {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerCommand {
-    LoadBook { book_id: String },
-    LoadChapter { book_id: String, item_id: String },
-    LoadAdjacentChapter { direction: Direction },
+    LoadTrends,
+    Search {
+        query: String,
+    },
+    SearchMore {
+        query: String,
+        offset: usize,
+        search_id: String,
+    },
+    Browse {
+        query: BrowseQuery,
+    },
+    LoadBook {
+        book_id: String,
+    },
+    LoadChapter {
+        book_id: String,
+        item_id: String,
+    },
+    LoadAdjacentChapter {
+        direction: Direction,
+    },
     Retry,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
+    Trends,
+    Search,
+    Browse,
     Startup,
     Identity,
     Detail,
@@ -43,6 +67,9 @@ pub enum Stage {
 impl Stage {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Trends => "正在加载热搜",
+            Self::Search => "正在搜索",
+            Self::Browse => "正在加载书城",
             Self::Startup => "Starting signer",
             Self::Identity => "Loading device identity",
             Self::Detail => "Loading book",
@@ -88,6 +115,17 @@ impl fmt::Display for WorkerError {
     }
 }
 pub enum WorkerEvent {
+    TrendsLoaded {
+        cells: Vec<crate::search::TrendCell>,
+    },
+    SearchLoaded {
+        query: String,
+        page: SearchPage,
+    },
+    BrowseLoaded {
+        query: BrowseQuery,
+        page: BrowsePage,
+    },
     BookLoaded {
         book: Book,
         chapters: Vec<ChapterItem>,
@@ -117,6 +155,7 @@ pub struct WorkerResult {
 
 pub struct WorkerHandle {
     commands: Option<SyncSender<WorkerRequest>>,
+    preloads: Option<SyncSender<(u64, String, String)>>,
     events: Receiver<WorkerResult>,
     latest: Arc<AtomicU64>,
     thread: Option<thread::JoinHandle<()>>,
@@ -129,6 +168,7 @@ impl WorkerHandle {
     ) -> Self {
         Self {
             commands: Some(commands),
+            preloads: None,
             events,
             latest: Arc::new(AtomicU64::new(0)),
             thread: None,
@@ -143,6 +183,7 @@ impl WorkerHandle {
         repaint: impl Fn() + Send + 'static,
     ) -> Self {
         let (commands, rx) = mpsc::sync_channel::<WorkerRequest>(8);
+        let (preloads, preload_rx) = mpsc::sync_channel::<(u64, String, String)>(1);
         let (tx, events) = mpsc::sync_channel(8);
         let latest = Arc::new(AtomicU64::new(0));
         let active = latest.clone();
@@ -153,7 +194,29 @@ impl WorkerHandle {
                 let mut book: Option<Book> = None;
                 let mut chapters: Vec<ChapterItem> = Vec::new();
                 let mut selected = None;
-                while let Ok(request) = rx.recv() {
+                let mut cached: Option<(String, String, String)> = None;
+                loop {
+                    let request = match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                        Ok(request) => request,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if let Ok((generation, book_id, item_id)) = preload_rx.try_recv() {
+                                if active.load(Ordering::Acquire) == generation
+                                    && book.as_ref().is_some_and(|b| b.book_id == book_id)
+                                    && chapters.iter().any(|c| c.item_id == item_id)
+                                {
+                                    if let Ok(text) =
+                                        backend.load_chapter(&book_id, &item_id, &|_| {})
+                                    {
+                                        if active.load(Ordering::Acquire) == generation {
+                                            cached = Some((book_id, item_id, text));
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    };
                     if active.load(Ordering::Acquire) != request.generation {
                         continue;
                     }
@@ -161,7 +224,12 @@ impl WorkerHandle {
                         && !matches!(
                             &request.retry_target,
                             Some(
-                                WorkerCommand::LoadBook { .. } | WorkerCommand::LoadChapter { .. }
+                                WorkerCommand::LoadBook { .. }
+                                    | WorkerCommand::LoadChapter { .. }
+                                    | WorkerCommand::Browse { .. }
+                                    | WorkerCommand::Search { .. }
+                                    | WorkerCommand::SearchMore { .. }
+                                    | WorkerCommand::LoadTrends
                             )
                         )
                     {
@@ -217,7 +285,24 @@ impl WorkerHandle {
                         }
                     };
                     let result = match command {
+                        WorkerCommand::LoadTrends => backend
+                            .trends(&emit)
+                            .map(|cells| WorkerEvent::TrendsLoaded { cells }),
+                        WorkerCommand::Search { query } => backend
+                            .search(&query, &emit)
+                            .map(|page| WorkerEvent::SearchLoaded { query, page }),
+                        WorkerCommand::SearchMore {
+                            query,
+                            offset,
+                            search_id,
+                        } => backend
+                            .search_more(&query, offset, &search_id, &emit)
+                            .map(|page| WorkerEvent::SearchLoaded { query, page }),
+                        WorkerCommand::Browse { query } => backend
+                            .browse(&query, &emit)
+                            .map(|page| WorkerEvent::BrowseLoaded { query, page }),
                         WorkerCommand::LoadBook { book_id } => {
+                            cached = None;
                             book = None;
                             chapters.clear();
                             selected = None;
@@ -237,12 +322,18 @@ impl WorkerHandle {
                                 Err((Stage::Chapter, WorkerError::InvalidSelection))
                             } else {
                                 selected = index;
-                                backend
-                                    .load_chapter(&book_id, &item_id, &emit)
-                                    .map(|plaintext| WorkerEvent::ChapterLoaded {
-                                        chapter: chapters[index.unwrap()].clone(),
-                                        plaintext,
-                                    })
+                                let text = if cached
+                                    .as_ref()
+                                    .is_some_and(|(b, i, _)| b == &book_id && i == &item_id)
+                                {
+                                    Ok(cached.take().unwrap().2)
+                                } else {
+                                    backend.load_chapter(&book_id, &item_id, &emit)
+                                };
+                                text.map(|plaintext| WorkerEvent::ChapterLoaded {
+                                    chapter: chapters[index.unwrap()].clone(),
+                                    plaintext,
+                                })
                             }
                         }
                         _ => Err((Stage::Startup, WorkerError::InvalidSelection)),
@@ -258,6 +349,7 @@ impl WorkerHandle {
             .ok();
         Self {
             commands: Some(commands),
+            preloads: Some(preloads),
             events,
             latest,
             thread,
@@ -273,6 +365,12 @@ impl WorkerHandle {
                 TrySendError::Full(_) => WorkerError::Busy,
                 TrySendError::Disconnected(_) => WorkerError::Unavailable,
             })
+    }
+    /// Best-effort idle-only work; never advances the foreground generation.
+    pub fn preload(&self, generation: u64, book: String, item: String) {
+        if let Some(tx) = &self.preloads {
+            let _ = tx.try_send((generation, book, item));
+        }
     }
     pub fn try_recv(&self) -> Result<WorkerResult, mpsc::TryRecvError> {
         self.events.try_recv()
@@ -305,6 +403,24 @@ pub fn adjacent(selected: Option<usize>, count: usize, direction: Direction) -> 
 
 type Outcome<T> = Result<T, (Stage, WorkerError)>;
 trait Backend {
+    fn trends(&mut self, _: &dyn Fn(WorkerEvent)) -> Outcome<Vec<crate::search::TrendCell>> {
+        Err((Stage::Trends, WorkerError::Unavailable))
+    }
+    fn search_more(
+        &mut self,
+        _: &str,
+        _: usize,
+        _: &str,
+        _: &dyn Fn(WorkerEvent),
+    ) -> Outcome<SearchPage> {
+        Err((Stage::Search, WorkerError::Unavailable))
+    }
+    fn search(&mut self, _: &str, _: &dyn Fn(WorkerEvent)) -> Outcome<SearchPage> {
+        Err((Stage::Search, WorkerError::Unavailable))
+    }
+    fn browse(&mut self, _: &BrowseQuery, _: &dyn Fn(WorkerEvent)) -> Outcome<BrowsePage> {
+        Err((Stage::Browse, WorkerError::Unavailable))
+    }
     fn load_book(
         &mut self,
         id: &str,
@@ -334,6 +450,7 @@ struct Session {
     client: ApiClient,
     identity: DeviceIdentity,
     keys: KeyStore,
+    all_browse: crate::bookstore::AllBrowse,
 }
 impl LiveBackend {
     fn register_once(
@@ -426,14 +543,57 @@ impl RuntimeConfig {
             None => PathBuf::from(std::env::var_os("HOME").ok_or(WorkerError::Config)?)
                 .join("Library/Application Support/hongguo-reader-demo"),
         };
+        Self::from_sources(root, |key| std::env::var_os(key))
+    }
+    fn from_sources(
+        root: PathBuf,
+        environment: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Result<Self, WorkerError> {
         if !root.is_absolute() {
             return Err(WorkerError::Config);
         }
+        const PATHS: &[&str] = &[
+            "HG_SIGNER_JAR",
+            "HG_SIGNER_APK",
+            "HG_SIGNER_LIBRARY",
+            "HG_SIGNER_S4_CONSTANT",
+            "HG_SIGNER_PREFIX_CONSTANT",
+            "HG_SIGNER_LICENSE",
+            "HG_WRAPPING_KEY_FILE",
+            "HG_CA_CERT",
+        ];
+        let local: std::collections::BTreeMap<String, PathBuf> =
+            match std::fs::File::open(root.join("runtime.json")) {
+                Ok(_) => serde_json::from_slice(&read_external(root.join("runtime.json"), 65536)?)
+                    .map_err(|_| WorkerError::Config)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+                Err(_) => return Err(WorkerError::Config),
+            };
+        if local
+            .iter()
+            .any(|(key, path)| !PATHS.contains(&key.as_str()) || !path.is_absolute())
+        {
+            return Err(WorkerError::Config);
+        }
+        let path = |key: &str| {
+            environment(key).or_else(|| local.get(key).map(|p| p.as_os_str().to_owned()))
+        };
         let mut signer = SignerConfig::default();
-        if let Some(jar) = std::env::var_os("HG_SIGNER_JAR") {
+        for key in &PATHS[1..6] {
+            if let Some(value) = path(key) {
+                if !std::path::Path::new(&value).is_absolute() {
+                    return Err(WorkerError::Config);
+                }
+                signer.env.insert((*key).into(), value);
+            }
+        }
+        if let Some(jar) = path("HG_SIGNER_JAR") {
+            if !std::path::Path::new(&jar).is_absolute() {
+                return Err(WorkerError::Config);
+            }
             signer.args = vec!["-jar".into(), jar];
         }
-        let wrapping = std::env::var_os("HG_WRAPPING_KEY_FILE")
+        let wrapping = path("HG_WRAPPING_KEY_FILE")
             .map(|path| {
                 let bytes = read_external(PathBuf::from(path), 16)?;
                 let bytes: [u8; 16] = bytes
@@ -443,7 +603,7 @@ impl RuntimeConfig {
                 Ok(WrappingKey::new(bytes))
             })
             .transpose()?;
-        let ca = std::env::var_os("HG_CA_CERT")
+        let ca = path("HG_CA_CERT")
             .map(|path| read_external(PathBuf::from(path), 1024 * 1024))
             .transpose()?;
         Ok(Self {
@@ -503,6 +663,7 @@ impl RuntimeConfig {
             client,
             identity,
             keys,
+            all_browse: Default::default(),
         })
     }
 }
@@ -535,6 +696,106 @@ fn endpoint(session: &Session) -> Result<EndpointBuilder, WorkerError> {
     .map_err(WorkerError::Api)
 }
 impl Backend for LiveBackend {
+    fn trends(&mut self, progress: &dyn Fn(WorkerEvent)) -> Outcome<Vec<crate::search::TrendCell>> {
+        progress(WorkerEvent::Progress {
+            stage: Stage::Trends,
+        });
+        let session = self.session(progress)?;
+        let url = endpoint(session)
+            .and_then(|e| e.trends_url().map_err(WorkerError::Api))
+            .map_err(|e| (Stage::Trends, e))?;
+        let url = self.reading_url(url);
+        match self
+            .session
+            .as_mut()
+            .unwrap()
+            .client
+            .get_json(url, http::HeaderMap::new())
+        {
+            Ok(cells) => Ok(cells),
+            Err(e) => Err(self.api_failure(Stage::Trends, e)),
+        }
+    }
+    fn search(&mut self, query: &str, progress: &dyn Fn(WorkerEvent)) -> Outcome<SearchPage> {
+        self.search_more(query, 0, "", progress)
+    }
+    fn search_more(
+        &mut self,
+        query: &str,
+        offset: usize,
+        search_id: &str,
+        progress: &dyn Fn(WorkerEvent),
+    ) -> Outcome<SearchPage> {
+        progress(WorkerEvent::Progress {
+            stage: Stage::Search,
+        });
+        let session = self.session(progress)?;
+        let url = endpoint(session)
+            .and_then(|e| {
+                e.search_page_url(query, offset, search_id)
+                    .map_err(WorkerError::Api)
+            })
+            .map_err(|e| (Stage::Search, e))?;
+        let url = self.reading_url(url);
+        match self
+            .session
+            .as_mut()
+            .unwrap()
+            .client
+            .get_json(url, http::HeaderMap::new())
+        {
+            Ok(page) => Ok(page),
+            Err(e) => Err(self.api_failure(Stage::Search, e)),
+        }
+    }
+    fn browse(
+        &mut self,
+        query: &BrowseQuery,
+        progress: &dyn Fn(WorkerEvent),
+    ) -> Outcome<BrowsePage> {
+        if query.category_id == 0 {
+            let requests = self
+                .session(progress)?
+                .all_browse
+                .requests(query)
+                .map_err(|e| (Stage::Browse, WorkerError::Api(e)))?;
+            let mut pages = Vec::new();
+            for request in requests {
+                pages.push(self.browse(&request, progress)?);
+            }
+            return self
+                .session
+                .as_mut()
+                .unwrap()
+                .all_browse
+                .apply(query, pages)
+                .map_err(|e| (Stage::Browse, WorkerError::Api(e)));
+        }
+        query
+            .validate()
+            .map_err(|e| (Stage::Browse, WorkerError::Api(e)))?;
+        progress(WorkerEvent::Progress {
+            stage: Stage::Browse,
+        });
+        let session = self.session(progress)?;
+        let url = endpoint(session)
+            .and_then(|e| e.browse_url(query).map_err(WorkerError::Api))
+            .map_err(|e| (Stage::Browse, e))?;
+        let url = self.reading_url(url);
+        let page: BrowsePage = match self
+            .session
+            .as_mut()
+            .unwrap()
+            .client
+            .get_json(url, http::HeaderMap::new())
+        {
+            Ok(page) => page,
+            Err(e) => return Err(self.api_failure(Stage::Browse, e)),
+        };
+        page.validate(query)
+            .map_err(|e| (Stage::Browse, WorkerError::Api(e)))?;
+        Ok(page)
+    }
     fn load_book(
         &mut self,
         id: &str,
@@ -654,6 +915,72 @@ fn decode(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn idle_preload_is_reused_by_foreground_chapter() {
+        struct CachedBackend(Arc<std::sync::atomic::AtomicUsize>);
+        impl Backend for CachedBackend {
+            fn load_book(
+                &mut self,
+                _: &str,
+                _: &dyn Fn(WorkerEvent),
+            ) -> Outcome<(Book, Vec<ChapterItem>)> {
+                Ok((
+                    Book {
+                        book_id: "100".into(),
+                        title: "Synthetic".into(),
+                        author: "Author".into(),
+                    },
+                    vec![ChapterItem {
+                        item_id: "10".into(),
+                        title: "First".into(),
+                        chapter_index: 0,
+                    }],
+                ))
+            }
+            fn load_chapter(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &dyn Fn(WorkerEvent),
+            ) -> Outcome<String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok("Synthetic text".into())
+            }
+        }
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let worker = WorkerHandle::spawn(move || CachedBackend(counter), || {});
+        worker
+            .enqueue(WorkerRequest {
+                generation: 1,
+                command: WorkerCommand::LoadBook {
+                    book_id: "100".into(),
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        worker.events.recv_timeout(Duration::from_secs(3)).unwrap();
+        worker.preload(1, "100".into(), "10".into());
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while calls.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        worker
+            .enqueue(WorkerRequest {
+                generation: 2,
+                command: WorkerCommand::LoadChapter {
+                    book_id: "100".into(),
+                    item_id: "10".into(),
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(
+            matches!(worker.events.recv_timeout(Duration::from_secs(3)).unwrap().event, WorkerEvent::ChapterLoaded { plaintext, .. } if plaintext == "Synthetic text")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
     use super::*;
     use crate::model::RegisteredKey;
     use std::{
@@ -661,6 +988,123 @@ mod tests {
         net::TcpListener,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn browse_dispatch_and_retry_preserve_the_requested_cursor() {
+        struct BrowseBackend;
+        impl Backend for BrowseBackend {
+            fn browse(
+                &mut self,
+                query: &BrowseQuery,
+                _: &dyn Fn(WorkerEvent),
+            ) -> Outcome<BrowsePage> {
+                Ok(serde_json::from_value(serde_json::json!({
+                    "book_info": [], "offset": query.offset, "has_more": false
+                }))
+                .unwrap())
+            }
+            fn load_book(
+                &mut self,
+                _: &str,
+                _: &dyn Fn(WorkerEvent),
+            ) -> Outcome<(Book, Vec<ChapterItem>)> {
+                unreachable!()
+            }
+            fn load_chapter(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &dyn Fn(WorkerEvent),
+            ) -> Outcome<String> {
+                unreachable!()
+            }
+        }
+        let worker = WorkerHandle::spawn(|| BrowseBackend, || {});
+        let query = BrowseQuery {
+            offset: 8,
+            ..Default::default()
+        };
+        for generation in 1..=2 {
+            worker
+                .enqueue(WorkerRequest {
+                    generation,
+                    command: if generation == 1 {
+                        WorkerCommand::Browse {
+                            query: query.clone(),
+                        }
+                    } else {
+                        WorkerCommand::Retry
+                    },
+                    retry_target: Some(WorkerCommand::Browse {
+                        query: query.clone(),
+                    }),
+                })
+                .unwrap();
+            let result = worker.events.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(
+                matches!(result.event, WorkerEvent::BrowseLoaded { query: returned, page } if returned == query && page.offset == 8)
+            );
+        }
+    }
+
+    #[test]
+    fn local_runtime_config_works_without_launch_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let jar = dir.path().join("signer.jar");
+        let apk = dir.path().join("reader.apk");
+        std::fs::write(
+            dir.path().join("runtime.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "HG_SIGNER_JAR": jar,
+                "HG_SIGNER_APK": apk,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let config = RuntimeConfig::from_sources(dir.path().to_owned(), |_| None).unwrap();
+        assert_eq!(
+            config.signer.args,
+            vec![std::ffi::OsString::from("-jar"), jar.into_os_string()]
+        );
+        assert_eq!(
+            config.signer.env.get(std::ffi::OsStr::new("HG_SIGNER_APK")),
+            Some(&apk.into_os_string())
+        );
+    }
+
+    #[test]
+    fn launch_environment_overrides_local_runtime_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("runtime.json"),
+            br#"{"HG_SIGNER_APK":"/local/reader.apk"}"#,
+        )
+        .unwrap();
+        let config = RuntimeConfig::from_sources(dir.path().to_owned(), |key| {
+            (key == "HG_SIGNER_APK").then(|| "/override/reader.apk".into())
+        })
+        .unwrap();
+        assert_eq!(
+            config.signer.env.get(std::ffi::OsStr::new("HG_SIGNER_APK")),
+            Some(&std::ffi::OsString::from("/override/reader.apk"))
+        );
+    }
+
+    #[test]
+    fn malformed_or_relative_local_runtime_paths_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        for bytes in [
+            b"not json".as_slice(),
+            br#"{"HG_SIGNER_APK":"relative.apk"}"#,
+            br#"{"HG_DEVICE_ID":"123"}"#,
+        ] {
+            std::fs::write(dir.path().join("runtime.json"), bytes).unwrap();
+            assert!(matches!(
+                RuntimeConfig::from_sources(dir.path().to_owned(), |_| None),
+                Err(WorkerError::Config)
+            ));
+        }
+    }
 
     fn runtime(root: &std::path::Path, origin: Url) -> RuntimeConfig {
         let signer = SignerConfig {

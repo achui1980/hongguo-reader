@@ -1,0 +1,281 @@
+//! Local metadata and reading position only. Chapter bodies never enter this schema.
+use crate::{bookstore::ListingBook, model::Book};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{self, Read, Write},
+    path::PathBuf,
+};
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ReadingPosition {
+    pub item_id: String,
+    pub chapter_title: String,
+    pub scroll: f32,
+    #[serde(default)]
+    pub text_anchor: Option<(usize, f32)>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SavedBook {
+    pub book: Book,
+    pub listing: Option<ListingBook>,
+    pub pinned: bool,
+    pub position: Option<ReadingPosition>,
+    #[serde(default)]
+    pub catalog_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub unread_updates: Vec<String>,
+    #[serde(default)]
+    pub bookmarks: Vec<ReadingPosition>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub font_size: f32,
+    pub night: bool,
+    pub show_catalog: bool,
+    pub preload: bool,
+    pub line_height: f32,
+    pub text_width: f32,
+    pub paragraph_gap: f32,
+    pub auto_load_lists: bool,
+    pub auto_next_chapter: bool,
+    pub shelf_sort: u8,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            font_size: 21.0,
+            night: false,
+            show_catalog: true,
+            preload: true,
+            line_height: 1.8,
+            text_width: 760.0,
+            paragraph_gap: 12.0,
+            auto_load_lists: true,
+            auto_next_chapter: true,
+            shelf_sort: 0,
+        }
+    }
+}
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Library {
+    pub books: Vec<SavedBook>,
+    pub settings: Settings,
+    pub search_history: Vec<String>,
+    #[serde(skip)]
+    path: Option<PathBuf>,
+}
+pub fn data_root() -> Option<PathBuf> {
+    std::env::var_os("HG_READER_DATA_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join("Library/Application Support/hongguo-reader-demo"))
+        })
+}
+impl Library {
+    pub fn open(path: PathBuf) -> io::Result<Self> {
+        let mut library: Self = match std::fs::File::open(&path) {
+            Ok(file) => {
+                let mut bytes = Vec::new();
+                file.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+                if bytes.len() > 4 * 1024 * 1024 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData)?
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
+            Err(e) => return Err(e),
+        };
+        library.settings.font_size = if library.settings.font_size.is_finite() {
+            library.settings.font_size.clamp(16.0, 28.0)
+        } else {
+            21.0
+        };
+        for book in &mut library.books {
+            for p in book.position.iter_mut().chain(book.bookmarks.iter_mut()) {
+                if !p.scroll.is_finite() || p.scroll < 0.0 {
+                    p.scroll = 0.0;
+                }
+                if let Some((_, fraction)) = &mut p.text_anchor {
+                    *fraction = if fraction.is_finite() {
+                        fraction.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            book.bookmarks.truncate(200);
+        }
+        for (value, default, min, max) in [
+            (&mut library.settings.line_height, 1.8, 1.3, 2.4),
+            (&mut library.settings.text_width, 760.0, 400.0, 1000.0),
+            (&mut library.settings.paragraph_gap, 12.0, 0.0, 32.0),
+        ] {
+            *value = if value.is_finite() {
+                value.clamp(min, max)
+            } else {
+                default
+            };
+        }
+        library.path = Some(path);
+        library
+            .search_history
+            .retain(|q| !q.trim().is_empty() && q.chars().count() <= 100);
+        library.search_history.truncate(20);
+        Ok(library)
+    }
+    pub fn save(&self) -> io::Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        std::fs::create_dir_all(parent)?;
+        if path.exists() {
+            let backups = parent.join("backups");
+            std::fs::create_dir_all(&backups)?;
+            // Rotate the previous complete state, never chapter content or runtime credentials.
+            for index in (1..5).rev() {
+                let source = backups.join(format!("library-{index}.json"));
+                if source.exists() {
+                    std::fs::rename(source, backups.join(format!("library-{}.json", index + 1)))?;
+                }
+            }
+            std::fs::copy(path, backups.join("library-1.json"))?;
+        }
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(&bytes)?;
+        file.flush()?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|e| e.error)?;
+        Ok(())
+    }
+    pub fn remember(&mut self, book: Book, listing: Option<ListingBook>) {
+        if let Some(saved) = self
+            .books
+            .iter_mut()
+            .find(|b| b.book.book_id == book.book_id)
+        {
+            saved.book = book;
+            if listing.is_some() {
+                saved.listing = listing;
+            }
+        } else {
+            self.books.push(SavedBook {
+                book,
+                listing,
+                pinned: false,
+                position: None,
+                catalog_ids: None,
+                unread_updates: Vec::new(),
+                bookmarks: Vec::new(),
+            });
+        }
+    }
+    pub fn pin(&mut self, id: &str, value: bool) {
+        if let Some(book) = self.books.iter_mut().find(|b| b.book.book_id == id) {
+            book.pinned = value;
+        }
+    }
+    pub fn set_position(&mut self, id: &str, position: ReadingPosition) {
+        if let Some(i) = self.books.iter().position(|b| b.book.book_id == id) {
+            let mut book = self.books.remove(i);
+            book.unread_updates.retain(|item| item != &position.item_id);
+            book.position = Some(position);
+            self.books.insert(0, book);
+        }
+    }
+    pub fn remove(&mut self, id: &str) {
+        self.books.retain(|book| book.book.book_id != id);
+    }
+    pub fn update_catalog(&mut self, id: &str, ids: Vec<String>) {
+        if let Some(book) = self.books.iter_mut().find(|book| book.book.book_id == id) {
+            if let Some(previous) = &book.catalog_ids {
+                let previous: std::collections::HashSet<_> = previous.iter().collect();
+                for item in &ids {
+                    if !previous.contains(item) && !book.unread_updates.contains(item) {
+                        book.unread_updates.push(item.clone());
+                    }
+                }
+            }
+            book.unread_updates.retain(|item| ids.contains(item));
+            book.catalog_ids = Some(ids);
+        }
+    }
+    pub fn record_search(&mut self, query: &str) {
+        let query = query.trim();
+        if query.is_empty() || query.chars().count() > 100 {
+            return;
+        }
+        self.search_history.retain(|q| q != query);
+        self.search_history.insert(0, query.into());
+        self.search_history.truncate(20);
+    }
+    pub fn add_bookmark(&mut self, id: &str, position: ReadingPosition) {
+        if let Some(book) = self.books.iter_mut().find(|book| book.book.book_id == id) {
+            if !book
+                .bookmarks
+                .iter()
+                .any(|p| p.item_id == position.item_id && p.text_anchor == position.text_anchor)
+            {
+                book.bookmarks.push(position);
+                if book.bookmarks.len() > 200 {
+                    book.bookmarks.remove(0);
+                }
+            }
+        }
+    }
+    pub fn export_backup(&self, path: &std::path::Path) -> io::Result<()> {
+        let value = serde_json::json!({"format":"qidu-library","version":1,"library":self});
+        let bytes = serde_json::to_vec_pretty(&value).map_err(io::Error::other)?;
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|e| e.error)?;
+        Ok(())
+    }
+    pub fn import_backup(&mut self, path: &std::path::Path) -> io::Result<()> {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(4 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData)?;
+        let payload = if value["format"] == "qidu-library" && value["version"] == 1 {
+            value["library"].clone()
+        } else if value.get("format").is_none()
+            && value["books"].is_array()
+            && value["settings"].is_object()
+        {
+            value
+        } else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        if !payload["books"].is_array() || !payload["settings"].is_object() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut imported: Library =
+            serde_json::from_value(payload).map_err(|_| io::ErrorKind::InvalidData)?;
+        // Reuse the normal loader's validation/normalization before replacing anything.
+        let temp = tempfile::tempdir()?;
+        imported.path = Some(temp.path().join("library.json"));
+        imported.save()?;
+        imported = Library::open(imported.path.clone().unwrap())?;
+        imported.path = self.path.clone();
+        imported.save()?;
+        *self = imported;
+        Ok(())
+    }
+}

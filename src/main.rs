@@ -6,12 +6,22 @@ fn main() {
         ..Default::default()
     };
     let result = eframe::run_native(
-        "Hongguo Reader",
+        "栖读 · 私人的阅读时光",
         options,
         Box::new(|cc| {
             cc.egui_ctx.set_visuals(eframe::egui::Visuals::light());
             let worker = hongguo_reader_demo::worker::WorkerHandle::start(cc.egui_ctx.clone());
-            Ok(Box::new(hongguo_reader_demo::app::ReaderApp::new(worker)))
+            let library = hongguo_reader_demo::library::Library::open(
+                hongguo_reader_demo::library::data_root()
+                    .ok_or_else(|| std::io::Error::other("无法确定本地数据目录"))?
+                    .join("library.json"),
+            )
+            .map_err(|_| {
+                std::io::Error::other("本地书架无法读取，请保留 library.json 并检查文件。")
+            })?;
+            Ok(Box::new(
+                hongguo_reader_demo::app::ReaderApp::new(worker).with_library(library),
+            ))
         }),
     );
     if result.is_err() {

@@ -17,11 +17,30 @@ Additional optional runtime variables:
 | `HG_WRAPPING_KEY_FILE` | Absolute path to an external file containing exactly 16 raw wrapping-key bytes. Required for key registration and chapter-key unwrap; no built-in secret. |
 | `HG_CA_CERT` | Absolute path to an additional trusted PEM CA bundle (maximum 1 MiB). TLS verification remains enabled. |
 
+For launches without a configured shell environment (including directly running
+the built binary), save a `runtime.json` object in the application-data directory.
+Its keys are the path variables above, plus `HG_SIGNER_APK`, `HG_SIGNER_LIBRARY`,
+`HG_SIGNER_S4_CONSTANT`, `HG_SIGNER_PREFIX_CONSTANT`, and `HG_SIGNER_LICENSE`.
+For example, `{"HG_SIGNER_JAR":"/absolute/private/path/signer-sidecar.jar"}`
+selects a jar independently of the current working directory. Every configured
+value must be an absolute path; unknown keys, invalid JSON, and files over 64 KiB
+are rejected. Environment variables override the corresponding local paths.
+`HG_READER_DATA_DIR` selects the directory containing this file and cannot be set
+inside it. Keep this file and its referenced assets in private local storage.
+
 Keep assets, identity, wrapped keys and the wrapping-key file outside the
 repository. The worker overrides inherited DID/IID and signer state using the
 saved identity, retains the exclusive signer-state lease for the child lifetime,
 and restarts the child after first-run device registration. Initialization is
-lazy: opening a window alone performs no registration or HTTP request.
+lazy until the first request. Startup displays the local bookshelf without a
+network read. Entering the bookstore requests its initial category page using
+the saved identity; search and continue-reading also initialize requests lazily.
+
+`library.json` stores book metadata, favorites, chapter IDs, scroll positions and
+reader settings, with atomic replacement and a 4 MiB read/write limit. Corrupt
+files are preserved and reported rather than silently replaced. Chapter text is
+never written into this file. Continue-reading matches the saved chapter ID in
+the freshly loaded catalog before restoring its scroll offset.
 
 Load a decimal book ID, then select a chapter. Previous/next respect catalog
 boundaries. Book/chapter requests execute serially on the background thread;

@@ -627,6 +627,51 @@ impl EndpointBuilder {
         )
     }
 
+    pub fn search_url(&self, query: &str) -> Result<Url, ApiError> {
+        self.search_page_url(query, 0, "")
+    }
+
+    pub fn trends_url(&self) -> Result<Url, ApiError> {
+        self.url("/reading/bookapi/search/rank_list/v/", &[])
+    }
+
+    pub fn search_page_url(
+        &self,
+        query: &str,
+        offset: usize,
+        search_id: &str,
+    ) -> Result<Url, ApiError> {
+        let query = query.trim();
+        if query.is_empty() || query.chars().count() > 100 {
+            return Err(ApiError::InvalidRequest);
+        }
+        let offset = offset.to_string();
+        let mut parameters = vec![("q", query), ("offset", offset.as_str())];
+        if !search_id.is_empty() {
+            parameters.push(("search_id", search_id));
+        }
+        self.url("/reading/bookapi/search/search/v/", &parameters)
+    }
+
+    pub fn browse_url(&self, query: &crate::bookstore::BrowseQuery) -> Result<Url, ApiError> {
+        if query.category_id == 0 {
+            return Err(ApiError::InvalidRequest);
+        }
+        query.validate()?;
+        self.url(
+            "/reading/bookapi/new_category/landing/v/",
+            &[
+                ("category_id", &query.category_id.to_string()),
+                ("genre_type", "0"),
+                ("query_gender", "1"),
+                ("limit", "8"),
+                ("offset", &query.offset.to_string()),
+                ("book_status", if query.completed { "0" } else { "2" }),
+                ("sort_by", if query.hot { "24" } else { "0" }),
+            ],
+        )
+    }
+
     /// Only the all-items, single-response contract was observed. Fail closed
     /// rather than introducing guessed cursor/page query names.
     pub fn catalog_url(&self, book_id: &str, pagination: Option<&str>) -> Result<Url, ApiError> {

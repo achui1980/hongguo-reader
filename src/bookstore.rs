@@ -1,0 +1,258 @@
+//! Verified novel landing contract and transactional, query-bound pagination.
+use crate::{api::ApiError, model::Book};
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// Category IDs and labels verified against novel landing responses.
+pub const CATEGORIES: &[(u64, &str)] = &[
+    (1, "都市"),
+    (10, "悬疑"),
+    (1139, "古风世情"),
+    (5, "古代言情"),
+    (7, "玄幻"),
+    (6, "奇幻"),
+    (9, "仙侠"),
+    (16, "武侠"),
+    (258, "传统玄幻"),
+    (259, "奇幻仙侠"),
+    (511, "东方玄幻"),
+    (512, "异世大陆"),
+    (1141, "西方奇幻"),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowseQuery {
+    pub category_id: u64,
+    pub completed: bool,
+    pub hot: bool,
+    pub offset: u64,
+}
+impl Default for BrowseQuery {
+    fn default() -> Self {
+        Self {
+            category_id: 0,
+            completed: false,
+            hot: true,
+            offset: 0,
+        }
+    }
+}
+impl BrowseQuery {
+    pub fn validate(&self) -> Result<(), ApiError> {
+        if self.category_id == 0 || CATEGORIES.iter().any(|(id, _)| *id == self.category_id) {
+            Ok(())
+        } else {
+            Err(ApiError::InvalidRequest)
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ListingBook {
+    #[serde(flatten)]
+    pub book: Book,
+    #[serde(default, rename = "abstract")]
+    pub description: String,
+    #[serde(default)]
+    pub word_number: String,
+    #[serde(default, rename = "creation_status")]
+    pub status: String,
+    #[serde(default)]
+    pub score: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub read_count: String,
+    #[serde(default)]
+    pub thumb_url: String,
+    #[serde(
+        deserialize_with = "novel_only",
+        serialize_with = "serialize_novel",
+        rename = "genre_type"
+    )]
+    _genre: (),
+}
+fn serialize_novel<S: serde::Serializer>(_: &(), s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str("0")
+}
+impl ListingBook {
+    pub fn rating_label(&self) -> String {
+        match self.score.parse::<f32>() {
+            Ok(n) if n.is_finite() && n > 0.0 && n <= 10.0 => format!("{n:.1} 分"),
+            _ => "暂无评分".into(),
+        }
+    }
+    pub fn status_label(&self) -> &'static str {
+        match self.status.as_str() {
+            "0" => "完结",
+            "1" => "连载中",
+            _ => "状态未知",
+        }
+    }
+    pub fn readers_label(&self) -> String {
+        match self.read_count.parse::<u64>() {
+            Ok(n) => format!("近14天阅读人数：{n}"),
+            Err(_) => "近14天阅读人数：暂无数据".into(),
+        }
+    }
+    pub fn category_label(&self) -> &str {
+        if self.category.trim().is_empty() {
+            "分类暂无"
+        } else {
+            &self.category
+        }
+    }
+}
+fn novel_only<'de, D: Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+    let value = String::deserialize(d)?;
+    if value == "0" {
+        Ok(())
+    } else {
+        Err(serde::de::Error::custom("unsupported media"))
+    }
+}
+#[derive(Clone, Deserialize)]
+pub struct BrowsePage {
+    #[serde(rename = "book_info")]
+    pub books: Vec<ListingBook>,
+    pub offset: u64,
+    pub has_more: bool,
+}
+impl BrowsePage {
+    pub fn validate(&self, query: &BrowseQuery) -> Result<(), ApiError> {
+        query.validate()?;
+        if self.books.len()
+            > if query.category_id == 0 {
+                CATEGORIES.len() * 8
+            } else {
+                8
+            }
+            || (self.has_more && (self.offset <= query.offset || self.books.is_empty()))
+            || self.offset < query.offset
+            || self
+                .books
+                .iter()
+                .any(|b| !crate::identity::positive_id(&b.book.book_id))
+        {
+            return Err(ApiError::InvalidRequest);
+        }
+        Ok(())
+    }
+}
+
+/// Local federation, not a server-wide ranking. Offset is a committed batch token.
+#[derive(Default)]
+pub struct AllBrowse {
+    state: Option<(bool, bool, u64, Vec<BrowseQuery>)>,
+}
+impl AllBrowse {
+    pub fn requests(&self, query: &BrowseQuery) -> Result<Vec<BrowseQuery>, ApiError> {
+        if query.category_id != 0 {
+            return Err(ApiError::InvalidRequest);
+        }
+        if query.offset == 0 {
+            return Ok(CATEGORIES
+                .iter()
+                .map(|(id, _)| *id)
+                .filter(|category_id| !query.hot || ![512, 1141].contains(category_id))
+                .map(|category_id| BrowseQuery {
+                    category_id,
+                    ..query.clone()
+                })
+                .collect());
+        }
+        match &self.state {
+            Some((completed, hot, token, requests))
+                if (*completed, *hot, *token) == (query.completed, query.hot, query.offset) =>
+            {
+                Ok(requests.clone())
+            }
+            _ => Err(ApiError::InvalidRequest),
+        }
+    }
+    pub fn apply(
+        &mut self,
+        query: &BrowseQuery,
+        pages: Vec<BrowsePage>,
+    ) -> Result<BrowsePage, ApiError> {
+        let requests = self.requests(query)?;
+        if pages.len() != requests.len() || requests.is_empty() {
+            return Err(ApiError::InvalidRequest);
+        }
+        for (request, page) in requests.iter().zip(&pages) {
+            page.validate(request)?;
+        }
+        let mut books: Vec<ListingBook> = Vec::new();
+        // Interleave categories so the first screen is genuinely cross-category.
+        for index in 0..8 {
+            for page in &pages {
+                if let Some(book) = page.books.get(index) {
+                    if !books.iter().any(|b| b.book.book_id == book.book.book_id) {
+                        books.push(book.clone());
+                    }
+                }
+            }
+        }
+        let next: Vec<_> = requests
+            .into_iter()
+            .zip(pages)
+            .filter_map(|(mut request, page)| {
+                if !page.has_more {
+                    return None;
+                }
+                request.offset = page.offset;
+                Some(request)
+            })
+            .collect();
+        let offset = query
+            .offset
+            .checked_add(1)
+            .ok_or(ApiError::InvalidRequest)?;
+        let has_more = !next.is_empty();
+        self.state = Some((query.completed, query.hot, offset, next));
+        Ok(BrowsePage {
+            books,
+            offset,
+            has_more,
+        })
+    }
+}
+#[derive(Default)]
+pub struct BrowseState {
+    pub query: BrowseQuery,
+    pub books: Vec<ListingBook>,
+    pub exhausted: bool,
+}
+impl BrowseState {
+    pub fn next_query(&self) -> Option<BrowseQuery> {
+        (!self.exhausted).then(|| self.query.clone())
+    }
+    pub fn reset(&mut self, category_id: u64, completed: bool, hot: bool) {
+        *self = Self {
+            query: BrowseQuery {
+                category_id,
+                completed,
+                hot,
+                offset: 0,
+            },
+            ..Self::default()
+        };
+    }
+    pub fn apply(&mut self, query: &BrowseQuery, page: BrowsePage) -> Result<(), ApiError> {
+        if query != &self.query || self.exhausted {
+            return Err(ApiError::InvalidRequest);
+        }
+        page.validate(query)?;
+        for book in page.books {
+            if !self
+                .books
+                .iter()
+                .any(|b| b.book.book_id == book.book.book_id)
+            {
+                self.books.push(book);
+            }
+        }
+        self.query.offset = page.offset;
+        self.exhausted = !page.has_more;
+        Ok(())
+    }
+}

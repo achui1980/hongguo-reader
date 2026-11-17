@@ -34,6 +34,86 @@ fn setup() -> (
         events,
     )
 }
+
+#[test]
+fn saved_reading_resumes_matching_chapter_after_catalog_reload() {
+    let (app, commands, events) = setup();
+    let mut library = crate::library::Library::default();
+    library.remember(book("100"), None);
+    library.set_position(
+        "100",
+        crate::library::ReadingPosition {
+            item_id: "11".into(),
+            chapter_title: "Chapter 1".into(),
+            scroll: 240.0,
+            text_anchor: None,
+        },
+    );
+    let mut app = app.with_library(library);
+    app.resume_book("100");
+    let request = commands.try_recv().unwrap();
+    events
+        .send(WorkerResult {
+            generation: request.generation,
+            event: WorkerEvent::BookLoaded {
+                book: book("100"),
+                chapters: chapters(),
+            },
+        })
+        .unwrap();
+    app.poll();
+    assert!(matches!(commands.try_recv().unwrap().command,
+        WorkerCommand::LoadChapter { item_id, .. } if item_id == "11"));
+    assert_eq!(app.selected_index, Some(1));
+}
+
+#[test]
+fn bookstore_filters_cancel_stale_pages_and_return_keeps_loaded_books() {
+    use crate::bookstore::BrowseQuery;
+    let (mut app, commands, events) = setup();
+    app.browse_more();
+    let old = commands.try_recv().unwrap();
+    app.change_browse(BrowseQuery {
+        category_id: 6,
+        ..Default::default()
+    });
+    let current = commands.try_recv().unwrap();
+    let page = || {
+        serde_json::from_value(serde_json::json!({"book_info":[{
+        "book_id":"100", "book_name":"Example", "author":"Author", "genre_type":"0", "abstract":"Description"
+    }], "offset":8, "has_more":true})).unwrap()
+    };
+    events
+        .send(WorkerResult {
+            generation: old.generation,
+            event: WorkerEvent::BrowseLoaded {
+                query: BrowseQuery::default(),
+                page: page(),
+            },
+        })
+        .unwrap();
+    app.poll();
+    assert!(app.browse.books.is_empty());
+    events
+        .send(WorkerResult {
+            generation: current.generation,
+            event: WorkerEvent::BrowseLoaded {
+                query: app.browse.query.clone(),
+                page: page(),
+            },
+        })
+        .unwrap();
+    app.poll();
+    app.open_listing(0);
+    assert!(
+        matches!(commands.try_recv().unwrap().command, WorkerCommand::LoadBook { book_id } if book_id == "100")
+    );
+    app.return_to_store();
+    assert_eq!(app.browse.books.len(), 1);
+    assert_eq!(app.browse.query.offset, 8);
+    assert_eq!(app.browse.query.category_id, 6);
+    assert!(commands.try_recv().is_err());
+}
 fn loaded(
     app: &mut ReaderApp,
     commands: &mpsc::Receiver<WorkerRequest>,
@@ -229,6 +309,75 @@ fn invalid_new_request_cancels_inflight_result_and_cannot_retry_prior_book() {
 }
 
 #[test]
+fn bookstore_draw_starts_one_request_and_handles_minimum_window() {
+    let (mut app, commands, events) = setup();
+    let ctx = eframe::egui::Context::default();
+    for size in [[1120.0, 780.0], [760.0, 480.0]] {
+        let mut output = ctx.run_ui(
+            eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::Pos2::ZERO,
+                    size.into(),
+                )),
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        );
+        assert!(!output.shapes.is_empty());
+        output.textures_delta.clear();
+        if size[0] == 1120.0 {
+            let request = commands.try_recv().unwrap();
+            assert!(matches!(request.command, WorkerCommand::Browse { .. }));
+            let page = serde_json::from_value(serde_json::json!({"book_info":[{
+                "book_id":"100", "book_name":"中文示例书籍", "author":"示例作者", "genre_type":"0"
+            }], "offset":8, "has_more":true}))
+            .unwrap();
+            events
+                .send(WorkerResult {
+                    generation: request.generation,
+                    event: WorkerEvent::BrowseLoaded {
+                        query: app.browse.query.clone(),
+                        page,
+                    },
+                })
+                .unwrap();
+        }
+    }
+    assert_eq!(app.browse.books.len(), 1);
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn detail_two_columns_keep_large_catalog_virtualized_at_minimum_window() {
+    let (mut app, commands, events) = setup();
+    loaded(&mut app, &commands, &events);
+    app.chapters = (0..10_000)
+        .map(|i| ChapterItem {
+            item_id: format!("{}", i + 10),
+            title: format!("第 {i} 章 {}", "很长的章节标题".repeat(15)),
+            chapter_index: i,
+        })
+        .collect();
+    let ctx = eframe::egui::Context::default();
+    for width in [760.0, 1120.0] {
+        let mut output = ctx.run_ui(
+            eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::Pos2::ZERO,
+                    eframe::egui::vec2(width, 480.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        );
+        assert!(!output.shapes.is_empty());
+        assert!(output.shapes.len() < 1000, "offscreen catalog was laid out");
+        output.textures_delta.clear();
+    }
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
 fn native_ui_draws_large_unicode_chapter_without_laying_out_entire_body() {
     let (mut app, commands, events) = setup();
     loaded(&mut app, &commands, &events);
@@ -263,5 +412,9 @@ fn native_ui_draws_large_unicode_chapter_without_laying_out_entire_body() {
         "offscreen chapter text was laid out"
     );
     assert!(app.plaintext.starts_with("中文 paragraph"));
+    assert!(
+        commands.try_recv().is_err(),
+        "drawing the reader must not start a bookstore request"
+    );
     output.textures_delta.clear();
 }

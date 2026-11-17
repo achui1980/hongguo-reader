@@ -128,10 +128,11 @@ pub struct ApiEnvelope<T> {
     pub data: T,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(try_from = "BookWire")]
 pub struct Book {
     pub book_id: String,
+    #[serde(rename = "book_name")]
     pub title: String,
     pub author: String,
 }
