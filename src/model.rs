@@ -158,7 +158,7 @@ impl TryFrom<BookWire> for Book {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChapterItem {
     pub item_id: String,
     pub title: String,

@@ -70,4 +70,18 @@ impl ReadingLayout {
             .get(index)
             .map_or(0.0, |row| row.top + anchor.1 * self.line_height)
     }
+
+    pub fn follow_offset(
+        &self,
+        spoken: std::ops::Range<usize>,
+        viewport: std::ops::Range<f32>,
+    ) -> Option<f32> {
+        if spoken.is_empty() || self.rows.is_empty() || viewport.is_empty() {
+            return None;
+        }
+        let top = self.offset((spoken.start, 0.0));
+        let bottom = self.offset((spoken.end - 1, 0.0)) + self.line_height;
+        let required = (bottom - top).min((viewport.end - viewport.start).max(0.0));
+        (top < viewport.start || top + required > viewport.end).then_some(top)
+    }
 }

@@ -13,27 +13,29 @@ mode combines eleven verified categories; comprehensive mode combines all thirte
 The two remaining categories are still individually accessible, but their hot
 sort requests returned business code 101116 during verification. Each aggregate
 batch retains individual server cursors and commits only after all requests succeed.
-The paper/forest-green reader includes font-size and night-mode controls. Returning
-to the bookstore keeps the loaded list and filters. Book cards and their details
+The desktop toolbar switches between **发现**, **收藏**, and **沉浸阅读**.
+Returning to the bookstore keeps the loaded list and filters. Horizontal book cards and their details
 show real covers, scores, category, serialization status and explicitly labelled
 14-day reader counts when available. Heat is omitted. Covers load on an independent background thread,
 with a bounded memory cache and placeholders on failure; no reading signatures or
 device headers are sent to image hosts. The home bookshelf persists history,
 favorites, chapter IDs and scroll positions in local `library.json`; continuing
-reading reloads the catalog and matches the saved chapter ID. Font size, night
-mode, catalog visibility and next-chapter preload settings also survive restart.
-The reader's **阅读排版** panel adds persistent line spacing, centered text-column
-width and paragraph-gap controls. Changing font size, column width, line spacing
+reading reloads the catalog and matches the saved chapter ID. The reader's **Aa**
+panel preserves font size, line spacing, text-column width, paragraph gap,
+night mode, auto-next, and next-chapter preload across restarts. The floating
+chapter directory opens on demand and closes on selection or Escape, without
+changing the text column width. Changing font size, column width, line spacing
 or window width reflows virtualized rows around the current UTF-8 text anchor;
 the nearest containing line stays visible instead of retaining a stale pixel
 offset. Saved cross-session positions now include a text byte anchor and line
 fraction alongside the chapter/pixel fallback. Older records remain readable and
 gain an anchor on the next reading session; no chapter text is stored in the library.
-Search accepts book names or authors, retains the latest 20 queries, and appends
+**⌘K** opens quick search for titles and authors in favorites and offers an online
+search. Online search retains the latest 20 queries and appends
 relevance-ranked pages. Mixed non-novel entries are filtered, repeated books are
 deduplicated, and pagination stops when a page adds nothing or reaches its bound.
 The bookshelf can be sorted by recent reading, title or author.
-The top navigation's **热搜** page loads the service's **番茄热搜榜**, preserving
+The **发现 → 热搜** page loads the service's **番茄热搜榜**, preserving
 its returned order and heat labels. Selecting a keyword opens search with that
 query; refresh and explicit retry are supported. This is a search-trend list
 (including topics and non-novel subjects), not a global novel reading leaderboard.
@@ -45,12 +47,58 @@ establishes a baseline, later checks show newly discovered unread chapters, and
 reading those chapters clears their indicators. Checks are manual and preserve
 the saved reading position. The Book ID input is hidden from the interface.
 
+**Offline cache:** Online book details, catalogs, and opened chapters are kept in
+`reader-cache.sqlite` in the app data directory. Reopen a cached book from the shelf
+to resume reading without a connection; uncached content still needs the network.
+**检查更新** fetches a fresh catalog. The cache keeps up to 64 MiB of content and
+evicts older entries first. Use **清除阅读缓存** on the shelf to clear it without
+removing books, reading positions, bookmarks, or imported files.
+
 **Local reading tools:** multiple text-anchor bookmarks per book, literal in-chapter
 find, chapter progress, F11 focus mode and Escape to leave focus. The bookshelf's
 **备份与恢复** panel exports/imports library metadata, positions, bookmarks and settings
 using the entered file path. Imports require confirmation and validation. Each save
 keeps up to five previous library files under `backups/`; these files can also be
 restored through the panel. Backups contain neither chapter bodies nor signer assets.
+
+**Read aloud (macOS and Windows):** Open a chapter and click **听书**. The packaged
+app includes the [Edge TTS](https://github.com/rany2/edge-tts) runtime; no separate
+installation or terminal is needed. Playback starts at the current paragraph, supports
+pause/resume and stop, and ends when changing chapters or leaving the reader.
+Choose a Mandarin voice under **朗读声音**, such as **晓晓** (the default), **晓伊**,
+or **云希**. The app remembers your choice. Changing it rereads the current short
+passage in the new voice; paused playback stays paused. The reader highlights the
+current passage and scrolls to keep it visible. Turn off **跟读滚动** to keep the
+highlight without automatic scrolling.
+Read aloud requires internet access and sends the text being read to Microsoft's
+online synthesis service, including text from local books. Mobile playback is
+not available yet.
+
+**Chapter downloads:** Open **下载** in the reader. **下载正文** saves the current
+online chapter for offline reading from **收藏**; clearing the regular cache keeps
+it. **导出听书 MP3** uses the selected voice to synthesize the entire current
+chapter, starting at its beginning. Choose a destination and track or cancel the
+export without interrupting playback. MP3 export requires internet access.
+
+**Whole-book downloads:** In the same menu, **下载整本正文** saves every chapter
+in the current catalog for offline reading. **导出整本听书** creates a folder
+with one numbered MP3 per chapter in the selected voice. Both show chapter
+progress and keep completed chapters if cancelled or interrupted. To resume,
+start the same download again; for audio, select the same voice and destination.
+
+**Import books and sources:** In **收藏 → 导入书籍…**, choose a UTF-8 TXT, text EPUB,
+or DRM-free UTF-8 MOBI file, or paste an HTTP(S) download link for a single book.
+MOBI import supports classic MOBI with uncompressed or PalmDOC-compressed text.
+Confirm the title to add
+it to the shelf. Imported books are copied into the app's local library and remain
+readable offline. Reimporting identical bytes keeps the existing title, position,
+and bookmarks. JSON backups do not include imported book files; on another Mac,
+reimport the original file to reconnect it to the restored progress.
+
+In **收藏 → 书源管理…**, rename the built-in Hongguo source directly or load a JSON
+configuration link, review the name, and save it. A supported configuration is
+`{"version":1,"id":"hongguo","name":"红果","adapter":"hongguo"}`. This changes the
+source display name while keeping the existing connection and reading records.
 
 **Bottom loading:** bookstore/search lists offer automatic append and the reader
 offers automatic next chapter, each with a persistent switch. A deliberate downward
@@ -166,8 +214,9 @@ move/provision them privately and update configuration for long-term use.
 1. Open **我的书架**, **搜索**, or one of the five verified bookstore categories;
    optionally select **只看完结 / 热门优先**, and
    open a book. Use the bookshelf's **继续阅读** to resume a saved position.
-2. Click a catalog chapter. **Previous** is disabled at the first chapter;
-   **Next** is disabled at the last. Scroll the catalog/body and resize the window.
+2. Click a catalog chapter. In the reader, **目录** opens the sidebar at the
+   current chapter; picking a chapter closes it. **Previous** is disabled at
+   the first chapter; **Next** is disabled at the last.
 3. Fixed stage/error messages distinguish selection, signing, HTTP timeout,
    business code, corrupt storage and decoding failures. **Retry** repeats the
    failed read with fresh signing; it restarts a failed signer when appropriate.
@@ -176,7 +225,8 @@ Identity and wrapped keys persist under the selected data directory. Book metada
 favorites, chapter IDs, scroll position and reader settings persist in `library.json`;
 readable chapter text is never persisted. Use **继续阅读** after restarting.
 Left/right arrow keys switch chapters when no text field owns keyboard input;
-Escape returns from reading to details. Optional next-chapter preload uses a
+Escape closes an open catalog, exits focus mode, or returns to details.
+Optional next-chapter preload uses a
 single in-memory chapter cache and starts only when the worker is idle. An already
 started preload request cannot be interrupted and may delay a later foreground
 request until its configured deadline. The worker controls DID/IID and
@@ -192,6 +242,9 @@ the identity directory to troubleshoot a network error.
 
 ## Local macOS app bundle
 
+The build machine needs [`uv`](https://docs.astral.sh/uv/) on `PATH` to bundle
+the read-aloud runtime.
+
 ```sh
 rtk proxy python3 tools/package_macos.py --release
 rtk proxy open "target/bundle/栖读.app"
@@ -202,6 +255,38 @@ Omit `--release` for a faster development/debug build.
 It is locally ad-hoc signed, not notarized for distribution. It continues to use
 this Mac's Java runtime and private Application Support configuration/assets;
 those assets are not copied into the bundle.
+
+## Portable Windows build
+
+On Windows, with `uv` and the Rust build tools on `PATH`, run
+`python tools/package_windows.py --release`. Keep the `read-aloud` directory
+next to the reader executable when moving or distributing the portable folder.
+
+When running an unpackaged development binary, install `edge-tts` with
+`pipx install edge-tts` or point `QIDU_EDGE_TTS` at a compatible helper.
+
+## GitHub Actions packaging and releases
+
+After [Package Qidu](.github/workflows/package.yml) reaches the default branch,
+open **Actions → Package Qidu → Run workflow** to build test packages. The run
+page lists the three downloadable artifacts. Each contains one archive:
+
+| Platform | Archive | How to start |
+| --- | --- | --- |
+| Windows x64 | `qidu-windows-x64.zip` | Extract the whole folder and open `qidu.exe`. |
+| macOS Apple Silicon | `qidu-macos-arm64.zip` | Extract and open `栖读.app`. The app is ad-hoc signed, not notarized. |
+| Linux x86_64 | `qidu-linux-x86_64.tar.gz` | Extract and run `./qidu-linux/qidu` in a graphical desktop session. Ubuntu 24.04 is the build baseline; this package has no read-aloud helper. |
+
+To publish a release, tag a commit containing the workflow and all of its build
+inputs, then push that tag (example: `git tag v0.3.0` and
+`git push origin v0.3.0`). GitHub Releases receives all three archives only after
+all three jobs pass. Manual runs only upload Actions artifacts. Private online
+reader assets and configuration are not included in any package.
+
+For a local Linux release build on Ubuntu 24.04, install `pkg-config`,
+`libx11-dev`, `libxcursor-dev`, `libxrandr-dev`, `libxi-dev`,
+`libxkbcommon-dev`, `libwayland-dev` and `libgl1-mesa-dev`, then run
+`python3 tools/package_linux.py`. The archive is written under `target/bundle`.
 
 ## Verification commands
 

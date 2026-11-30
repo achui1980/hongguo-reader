@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 from make_icon import make_icon
+from package_read_aloud import package_read_aloud
 
 
 def main():
@@ -16,7 +17,9 @@ def main():
     if sys.platform != "darwin":
         parser.error("macOS is required")
     root = Path(__file__).resolve().parent.parent
-    command = ["cargo", "build"] + (["--release"] if args.release else [])
+    command = ["cargo", "build", "--locked", "--bin", "hongguo-reader-demo"]
+    if args.release:
+        command.append("--release")
     subprocess.run(command, cwd=root, check=True)
     profile = "release" if args.release else "debug"
     app = root / "target/bundle/栖读.app"
@@ -27,6 +30,10 @@ def main():
     resources.mkdir(exist_ok=True)
     make_icon(resources)
     shutil.copy2(root / f"target/{profile}/hongguo-reader-demo", macos / "qidu")
+    package_read_aloud(resources)
+    legacy_helper = macos / "read-aloud"
+    if legacy_helper.is_dir():
+        shutil.rmtree(legacy_helper)
     launcher = macos / "launch"
     launcher.write_text(
         '#!/bin/sh\n'
@@ -49,7 +56,7 @@ def main():
             "NSHumanReadableCopyright": "栖读 · 私人的阅读时光",
         }, stream)
     subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(app)], check=True)
-    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(app)], check=True)
+    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)], check=True)
     print(f"Local app bundle: {app}")
 
 

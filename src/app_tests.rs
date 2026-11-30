@@ -351,13 +351,15 @@ fn bookstore_draw_starts_one_request_and_handles_minimum_window() {
 fn detail_two_columns_keep_large_catalog_virtualized_at_minimum_window() {
     let (mut app, commands, events) = setup();
     loaded(&mut app, &commands, &events);
-    app.chapters = (0..10_000)
-        .map(|i| ChapterItem {
-            item_id: format!("{}", i + 10),
-            title: format!("第 {i} 章 {}", "很长的章节标题".repeat(15)),
-            chapter_index: i,
-        })
-        .collect();
+    app.replace_chapters(
+        (0..10_000)
+            .map(|i| ChapterItem {
+                item_id: format!("{}", i + 10),
+                title: format!("第 {i} 章 {}", "很长的章节标题".repeat(15)),
+                chapter_index: i,
+            })
+            .collect(),
+    );
     let ctx = eframe::egui::Context::default();
     for width in [760.0, 1120.0] {
         let mut output = ctx.run_ui(

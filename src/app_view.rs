@@ -115,6 +115,384 @@ mod removal_tests {
     }
 }
 
+#[cfg(test)]
+mod reader_settings_tests {
+    use super::*;
+
+    fn frame(
+        ctx: &egui::Context,
+        app: &mut ReaderApp,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        frame_at_width(ctx, app, events, 1120.0)
+    }
+
+    fn frame_at_width(
+        ctx: &egui::Context,
+        app: &mut ReaderApp,
+        events: Vec<egui::Event>,
+        width: f32,
+    ) -> egui::FullOutput {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 900.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        )
+    }
+
+    fn text_position(output: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
+        text_positions(output, text).next()
+    }
+
+    fn text_positions<'a>(
+        output: &'a egui::FullOutput,
+        text: &'a str,
+    ) -> impl Iterator<Item = egui::Pos2> + 'a {
+        output
+            .shapes
+            .iter()
+            .filter_map(move |shape| match &shape.shape {
+                egui::epaint::Shape::Text(galley) if galley.galley.text() == text => {
+                    Some(galley.pos + galley.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+    }
+
+    fn click(ctx: &egui::Context, app: &mut ReaderApp, pos: egui::Pos2) -> egui::FullOutput {
+        let mut output = frame(
+            ctx,
+            app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        output.textures_delta.clear();
+        output = frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+        output.textures_delta.clear();
+        frame(ctx, app, vec![])
+    }
+
+    #[test]
+    fn text_selection_has_readable_contrast_in_both_themes() {
+        fn luminance(color: Color32) -> f32 {
+            let linear = |channel: u8| {
+                let channel = f32::from(channel) / 255.0;
+                if channel <= 0.04045 {
+                    channel / 12.92
+                } else {
+                    ((channel + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+        }
+
+        for night in [false, true] {
+            let (tx, _) = std::sync::mpsc::sync_channel(8);
+            let (_, rx) = std::sync::mpsc::sync_channel(8);
+            let mut app = ReaderApp::new(WorkerHandle::from_channels(tx, rx));
+            app.started = true;
+            app.screen = Screen::Reader;
+            app.night = night;
+            let ctx = egui::Context::default();
+            frame(&ctx, &mut app, vec![]).textures_delta.clear();
+            let selection = ctx.global_style().visuals.selection;
+            let fg = luminance(selection.stroke.color);
+            let bg = luminance(selection.bg_fill);
+            let contrast = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+            assert!(contrast >= 4.5, "night={night}: contrast {contrast:.2}");
+        }
+    }
+
+    #[test]
+    fn desktop_toolbar_fits_default_and_minimum_windows() {
+        for (width, height) in [(1120.0, 780.0), (760.0, 480.0)] {
+            let (tx, _) = std::sync::mpsc::sync_channel(8);
+            let (_, rx) = std::sync::mpsc::sync_channel(8);
+            let mut app = ReaderApp::new(WorkerHandle::from_channels(tx, rx));
+            app.started = true;
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, height),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.draw(ui),
+            );
+            let positions = ["发现", "收藏", "沉浸阅读"].map(|text| text_position(&output, text));
+            output.textures_delta.clear();
+            let [discover, collection, reading] =
+                positions.map(|p| p.expect("desktop scene button"));
+            assert!(discover.x < collection.x && collection.x < reading.x);
+            assert!(reading.x < width && discover.y < 48.0);
+            assert!((discover.y - reading.y).abs() < 3.0);
+        }
+    }
+
+    #[test]
+    fn spotlight_shortcut_opens_and_dismisses_without_leaving_reader() {
+        let (tx, commands) = std::sync::mpsc::sync_channel(8);
+        let (_events, rx) = std::sync::mpsc::sync_channel(8);
+        let mut app = ReaderApp::new(WorkerHandle::from_channels(tx, rx));
+        app.started = true;
+        app.screen = Screen::Reader;
+        let ctx = egui::Context::default();
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+
+        let mut output = frame(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::K, egui::Modifiers::COMMAND)],
+        );
+        output.textures_delta.clear();
+        assert!(app.show_quick_search);
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::unique("qidu-quick-input"))));
+
+        output = frame(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        output.textures_delta.clear();
+        assert!(!app.show_quick_search);
+        assert!(app.screen == Screen::Reader);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn reader_starts_with_content_and_reveals_find_on_demand() {
+        let (tx, _commands) = std::sync::mpsc::sync_channel(8);
+        let (_events, rx) = std::sync::mpsc::sync_channel(8);
+        let mut app = ReaderApp::new(WorkerHandle::from_channels(tx, rx));
+        app.started = true;
+        app.screen = Screen::Reader;
+        app.show_catalog = false;
+        app.plaintext = "简洁阅读正文。".into();
+        app.chapters.push(crate::model::ChapterItem {
+            item_id: "10".into(),
+            title: "测试章节".into(),
+            chapter_index: 0,
+        });
+        app.selected_index = Some(0);
+        let ctx = egui::Context::default();
+        let mut output = frame(&ctx, &mut app, vec![]);
+        let title = text_position(&output, "测试章节");
+        let find = text_position(&output, "查找");
+        let inline_find = text_position(&output, "章内查找");
+        output.textures_delta.clear();
+        assert!(
+            title.is_some_and(|p| p.y < 130.0),
+            "chapter should start near the top: {title:?}"
+        );
+        assert!(
+            inline_find.is_none(),
+            "find must not occupy a row by default"
+        );
+        output = click(&ctx, &mut app, find.expect("find toolbar button"));
+        let expanded = text_position(&output, "下一处").is_some();
+        output.textures_delta.clear();
+        assert!(expanded, "find should expand when requested");
+    }
+
+    #[test]
+    fn reader_highlights_both_rows_when_a_chapter_match_wraps() {
+        fn highlighted_rows(output: &egui::FullOutput) -> Vec<&str> {
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text)
+                        if text.galley.job.sections.iter().any(|section| {
+                            section.format.background == Color32::from_rgb(130, 105, 45)
+                        }) =>
+                    {
+                        Some(text.galley.text())
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        let (tx, _commands) = std::sync::mpsc::sync_channel(8);
+        let (_events, rx) = std::sync::mpsc::sync_channel(8);
+        let mut app = ReaderApp::new(WorkerHandle::from_channels(tx, rx));
+        app.started = true;
+        app.screen = Screen::Reader;
+        app.show_catalog = false;
+        app.show_reader_find = true;
+        app.plaintext = "甲乙丙丁戊己\n无关文字".into();
+        app.find_text = "丙丁".into();
+        app.library.settings.text_width = 8.0 * app.font_size;
+        let ctx = egui::Context::default();
+        let mut wide = frame(&ctx, &mut app, vec![]);
+        assert_eq!(highlighted_rows(&wide), ["甲乙丙丁戊己"]);
+        wide.textures_delta.clear();
+
+        app.library.settings.text_width = 3.0 * app.font_size;
+        let output = click(
+            &ctx,
+            &mut app,
+            text_position(&wide, "下一处").expect("next match button"),
+        );
+        assert_eq!(app.local_message.as_deref(), Some("找到 1 处，当前第 1 处"));
+        assert_eq!(highlighted_rows(&output), ["甲乙丙", "丁戊己"]);
+    }
+
+    #[test]
+    fn reader_catalog_opens_at_current_chapter_and_closes_after_selection() {
+        let (tx, commands) = std::sync::mpsc::sync_channel(8);
+        let (_events, rx) = std::sync::mpsc::sync_channel(8);
+        let mut app = ReaderApp::new(WorkerHandle::from_channels(tx, rx));
+        app.started = true;
+        app.screen = Screen::Reader;
+        app.focus_mode = true;
+        app.book = Some(crate::model::Book {
+            book_id: "100".into(),
+            title: "测试书籍".into(),
+            author: "作者".into(),
+        });
+        app.plaintext = "正文。".into();
+        app.chapters = (0..100)
+            .map(|index| crate::model::ChapterItem {
+                item_id: (index + 200).to_string(),
+                title: format!("测试章节 {index}"),
+                chapter_index: index,
+            })
+            .collect();
+        app.selected_index = Some(60);
+        let ctx = egui::Context::default();
+        let mut output = frame(&ctx, &mut app, vec![]);
+        let catalog = text_position(&output, "目录");
+        let body_before = text_position(&output, "正文。");
+        let closed = text_position(&output, "目录 · 100 章").is_none();
+        output.textures_delta.clear();
+        assert!(closed, "catalog should start closed");
+
+        output = click(&ctx, &mut app, catalog.expect("catalog toolbar button"));
+        let current = text_positions(&output, "测试章节 60").find(|p| p.x < 290.0);
+        let next = text_position(&output, "测试章节 61");
+        let heading = text_position(&output, "目录 · 100 章");
+        let body_after = text_position(&output, "正文。");
+        output.textures_delta.clear();
+        assert!(heading.is_some());
+        assert_eq!(
+            body_before, body_after,
+            "directory must not reflow the body"
+        );
+        assert!(body_before.is_some());
+        assert!(current.is_some());
+
+        output = click(&ctx, &mut app, next.expect("adjacent catalog row"));
+        let closed = text_position(&output, "目录 · 100 章").is_none();
+        output.textures_delta.clear();
+        assert!(closed, "selecting a chapter should close the catalog");
+        assert_eq!(app.selected_index, Some(61));
+        assert!(matches!(
+            commands.try_recv().unwrap().command,
+            WorkerCommand::LoadChapter { .. }
+        ));
+    }
+
+    #[test]
+    fn narrow_reader_keeps_primary_controls_on_one_row() {
+        let (tx, _commands) = std::sync::mpsc::sync_channel(8);
+        let (_events, rx) = std::sync::mpsc::sync_channel(8);
+        let mut app = ReaderApp::new(WorkerHandle::from_channels(tx, rx));
+        app.started = true;
+        app.screen = Screen::Reader;
+        app.show_catalog = false;
+        app.plaintext = "正文。".into();
+        app.chapters = (0..1186)
+            .map(|index| crate::model::ChapterItem {
+                item_id: index.to_string(),
+                title: "测试章节".into(),
+                chapter_index: index,
+            })
+            .collect();
+        app.selected_index = Some(948);
+        let ctx = egui::Context::default();
+        let mut output = frame_at_width(&ctx, &mut app, vec![], 420.0);
+        let positions: Vec<_> = ["949 / 1186 · 0%", "目录", "Aa", "更多"]
+            .map(|label| text_position(&output, label))
+            .into_iter()
+            .collect();
+        let secondary_hidden =
+            text_position(&output, "查找").is_none() && text_position(&output, "书签").is_none();
+        output.textures_delta.clear();
+        assert!(secondary_hidden);
+        let positions: Vec<_> = positions.into_iter().map(Option::unwrap).collect();
+        assert!(positions.windows(2).all(|pair| pair[0].x < pair[1].x));
+        assert!(
+            positions
+                .iter()
+                .all(|pos| (pos.y - positions[0].y).abs() < 3.0)
+        );
+    }
+
+    #[test]
+    fn reader_settings_are_available_from_focus_mode_and_open_in_a_window() {
+        let (tx, _commands) = std::sync::mpsc::sync_channel(8);
+        let (_events, rx) = std::sync::mpsc::sync_channel(8);
+        let mut app = ReaderApp::new(WorkerHandle::from_channels(tx, rx));
+        app.screen = Screen::Reader;
+        app.started = true;
+        app.focus_mode = true;
+        app.show_catalog = false;
+        app.plaintext = "一段用于展示阅读设置的正文。".into();
+        app.chapters.push(crate::model::ChapterItem {
+            item_id: "10".into(),
+            title: "测试章节".into(),
+            chapter_index: 0,
+        });
+        app.selected_index = Some(0);
+
+        let ctx = egui::Context::default();
+        let mut output = frame(&ctx, &mut app, vec![]);
+        let settings_button = text_position(&output, "Aa");
+        output.textures_delta.clear();
+        let settings_button =
+            settings_button.expect("reader settings button should remain available in focus mode");
+
+        output = click(&ctx, &mut app, settings_button);
+        let missing: Vec<_> = ["阅读设置", "字号", "行距", "正文宽度", "段落间距"]
+            .into_iter()
+            .filter(|label| text_position(&output, label).is_none())
+            .collect();
+        output.textures_delta.clear();
+        assert!(missing.is_empty(), "settings window missing {missing:?}");
+    }
+}
+
 struct BookCard<'a> {
     book: &'a crate::model::Book,
     listing: Option<&'a crate::bookstore::ListingBook>,
@@ -122,13 +500,88 @@ struct BookCard<'a> {
     pinned: Option<bool>,
 }
 
+fn card_columns(width: f32, gap: f32) -> usize {
+    if width >= 2.0 * 450.0 + gap { 2 } else { 1 }
+}
+
 impl ReaderApp {
+    fn desktop_toolbar(&mut self, ui: &mut egui::Ui) {
+        let header = egui::Panel::top("qidu-header").exact_size(48.0);
+        header.show(ui, |ui| {
+            let rect = ui.max_rect();
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(RichText::new("栖读").size(21.0).strong().color(GREEN));
+                    if matches!(self.screen, Screen::Detail | Screen::Reader)
+                        && ui.button("← 返回").clicked()
+                    {
+                        self.return_to_source();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("关于栖读").clicked() {
+                            self.show_about = true;
+                        }
+                        if ui.button("搜索 ⌘K").clicked() {
+                            self.show_quick_search = true;
+                            ui.memory_mut(|m| {
+                                m.request_focus(egui::Id::unique("qidu-quick-input"))
+                            });
+                        }
+                    });
+                });
+            });
+            let scenes =
+                egui::Rect::from_center_size(rect.center(), egui::vec2(244.0, rect.height()));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(scenes), |ui| {
+                ui.horizontal_centered(|ui| {
+                    for (scene, label) in [
+                        (DesktopScene::Discover, "发现"),
+                        (DesktopScene::Collection, "收藏"),
+                        (DesktopScene::Reading, "沉浸阅读"),
+                    ] {
+                        if ui
+                            .selectable_label(self.desktop_scene() == scene, label)
+                            .clicked()
+                        {
+                            self.activate_scene(scene);
+                        }
+                    }
+                });
+            });
+        });
+        if matches!(self.screen, Screen::Store | Screen::Trends | Screen::Search) {
+            egui::Panel::top("qidu-discover-tabs").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (screen, label) in [
+                        (Screen::Store, "书城"),
+                        (Screen::Trends, "热搜"),
+                        (Screen::Search, "搜索"),
+                    ] {
+                        if ui.selectable_label(self.screen == screen, label).clicked() {
+                            self.open_discover(screen);
+                        }
+                    }
+                });
+            });
+        }
+    }
+
     pub(super) fn draw_qidu(&mut self, ui: &mut egui::Ui) {
         self.poll();
+        self.poll_imports(ui.ctx());
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+            self.show_quick_search = !self.show_quick_search;
+            if self.show_quick_search {
+                ui.memory_mut(|m| m.request_focus(egui::Id::unique("qidu-quick-input")));
+            }
+        }
         if self.screen == Screen::Reader && ui.input(|i| i.key_pressed(egui::Key::F11)) {
             self.focus_mode = !self.focus_mode;
         }
-        if self.screen == Screen::Reader && !ui.ctx().egui_wants_keyboard_input() {
+        if self.screen == Screen::Reader
+            && !self.show_quick_search
+            && !ui.ctx().egui_wants_keyboard_input()
+        {
             if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
                 self.navigate(Direction::Next);
             }
@@ -136,7 +589,9 @@ impl ReaderApp {
                 self.navigate(Direction::Previous);
             }
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                if self.focus_mode {
+                if self.show_catalog {
+                    self.show_catalog = false;
+                } else if self.focus_mode {
                     self.focus_mode = false;
                 } else {
                     self.screen = Screen::Detail;
@@ -154,105 +609,40 @@ impl ReaderApp {
         } else {
             egui::Visuals::light()
         };
-        visuals.selection.bg_fill = GREEN;
-        if !self.night {
+        if self.night {
+            visuals.selection.bg_fill = Color32::from_rgb(55, 81, 69);
+            visuals.selection.stroke.color = PAPER;
+        } else {
+            visuals.selection.bg_fill = Color32::from_rgb(207, 225, 214);
+            visuals.selection.stroke.color = INK;
             visuals.panel_fill = PAPER;
             visuals.window_fill = PAPER;
             visuals.override_text_color = Some(INK);
         }
         ui.ctx().set_visuals(visuals);
-        if !self.focus_mode || self.screen != Screen::Reader {
-            egui::Panel::top("qidu-header").show(ui, |ui| {
-                ui.add_space(12.0);
+        if self.screen != Screen::Reader || !self.focus_mode {
+            self.desktop_toolbar(ui);
+        }
+        if self.screen != Screen::Reader || self.loading.is_some() || self.error.is_some() {
+            egui::Panel::bottom("qidu-status").show(ui, |ui| {
+                ui.add_space(5.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("栖 读").size(27.0).strong().color(GREEN));
-                    ui.label(
-                        RichText::new("Q I D U   /   把时间留给好故事")
-                            .size(11.0)
-                            .weak(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button(if self.night { "浅色" } else { "夜读" })
-                            .clicked()
-                        {
-                            self.night = !self.night;
+                    if let Some(stage) = self.loading {
+                        ui.spinner();
+                        ui.label(stage.label());
+                    } else if let Some(error) = self.error.clone() {
+                        ui.colored_label(Color32::from_rgb(169, 70, 50), error);
+                        if ui.button("重试").clicked() {
+                            self.retry();
                         }
-                        if self.screen == Screen::Reader {
-                            if ui.button("目录").clicked() {
-                                self.show_catalog = !self.show_catalog;
-                            }
-                            ui.add(
-                                egui::Slider::new(&mut self.font_size, 16.0..=28.0).text("字号"),
-                            );
-                            if ui
-                                .checkbox(&mut self.library.settings.preload, "预载下一章")
-                                .changed()
-                            {
-                                self.dirty = true;
-                            }
-                        }
-                    });
-                });
-                ui.horizontal(|ui| {
-                    for (screen, label) in [
-                        (Screen::Shelf, "我的书架"),
-                        (Screen::Store, "书城"),
-                        (Screen::Trends, "热搜"),
-                        (Screen::Search, "搜索"),
-                    ] {
-                        if ui.selectable_label(self.screen == screen, label).clicked() {
-                            self.return_to_store();
-                            self.screen = screen;
-                            if screen == Screen::Store && self.browse.books.is_empty() {
-                                self.browse_more();
-                            }
-                            if screen == Screen::Trends && self.trends.is_none() {
-                                self.load_trends();
-                            }
-                        }
-                    }
-                    if ui.button("关于栖读").clicked() {
-                        self.show_about = true;
+                    } else {
+                        ui.small("红果内容源  ·  私人的阅读时光");
                     }
                 });
-                ui.add_space(12.0);
+                ui.add_space(5.0);
             });
         }
-        egui::Panel::bottom("qidu-status").show(ui, |ui| {
-            ui.add_space(5.0);
-            ui.horizontal(|ui| {
-                if let Some(stage) = self.loading {
-                    ui.spinner();
-                    ui.label(stage.label());
-                } else if let Some(error) = self.error.clone() {
-                    ui.colored_label(Color32::from_rgb(169, 70, 50), error);
-                    if ui.button("重试").clicked() {
-                        self.retry();
-                    }
-                } else {
-                    ui.small("红果内容源  ·  私人的阅读时光");
-                }
-            });
-            ui.add_space(5.0);
-        });
-        if self.screen == Screen::Reader && self.show_catalog && !self.focus_mode {
-            egui::Panel::left("qidu-catalog")
-                .default_size(245.0)
-                .size_range(180.0..=340.0)
-                .show(ui, |ui| {
-                    ui.add_space(16.0);
-                    if let Some(book) = &self.book {
-                        ui.heading(&book.title);
-                        ui.weak(&book.author);
-                    }
-                    ui.add_space(12.0);
-                    ui.label(format!("目录 · {} 章", self.chapters.len()));
-                    ui.separator();
-                    self.catalog(ui);
-                });
-        }
-        egui::CentralPanel::default()
+        let body = egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(if self.night {
@@ -260,7 +650,11 @@ impl ReaderApp {
                     } else {
                         PAPER
                     })
-                    .inner_margin(30.0),
+                    .inner_margin(if self.screen == Screen::Reader {
+                        16.0
+                    } else {
+                        30.0
+                    }),
             )
             .show(ui, |ui| match self.screen {
                 Screen::Store => self.store_view(ui),
@@ -270,7 +664,33 @@ impl ReaderApp {
                 Screen::Detail => self.detail_view(ui),
                 Screen::Reader => self.reader_view(ui),
             });
+        if self.screen == Screen::Reader && self.show_catalog {
+            let rect = body.response.rect;
+            let mut open = true;
+            egui::Window::new(format!("目录 · {} 章", self.chapters.len()))
+                .id(egui::Id::unique("qidu-reader-catalog"))
+                .open(&mut open)
+                .fixed_pos(rect.min + egui::vec2(8.0, 8.0))
+                .fixed_size(egui::vec2(270.0, (rect.height() - 64.0).max(100.0)))
+                .collapsible(false)
+                .show(ui.ctx(), |ui| self.catalog(ui));
+            self.show_catalog &= open;
+        }
+        if self.show_quick_search {
+            self.quick_search_window(ui.ctx());
+        }
+        if self.screen == Screen::Reader && self.show_reader_settings {
+            self.reader_settings_window(ui.ctx());
+        }
+        if self.screen != Screen::Reader {
+            self.show_catalog = false;
+            self.read_aloud.stop();
+        }
         self.removal_dialog(ui.ctx());
+        self.book_import_dialog(ui.ctx());
+        self.source_import_dialog(ui.ctx());
+        self.audio_download_window(ui.ctx());
+        self.whole_book_download_window(ui.ctx());
         if self.show_about {
             let mut open = true;
             egui::Window::new("关于栖读")
@@ -279,17 +699,15 @@ impl ReaderApp {
                     ui.heading("栖读 · 0.3.0");
                     ui.label("把时间留给好故事。macOS 原生阅读器。");
                     ui.label("阅读记录、书签与设置保存在本机；备份不包含正文或签名凭据。");
-                    ui.label("F11 专注 · Esc 退出专注 / 返回详情 · ← → 切章");
+                    ui.label("F11 专注 · Esc 关闭目录 / 退出专注 / 返回详情 · ← → 切章");
                 });
             self.show_about = open;
         }
         if self.library.settings.font_size != self.font_size
             || self.library.settings.night != self.night
-            || self.library.settings.show_catalog != self.show_catalog
         {
             self.library.settings.font_size = self.font_size;
             self.library.settings.night = self.night;
-            self.library.settings.show_catalog = self.show_catalog;
             self.dirty = true;
         }
         self.save_local(false);
@@ -305,6 +723,12 @@ impl ReaderApp {
         ui.add_space(24.0);
         self.library_tools(ui);
         ui.horizontal_wrapped(|ui| {
+            if ui.button("导入书籍…").clicked() {
+                self.open_book_import();
+            }
+            if ui.button("书源管理…").clicked() {
+                self.open_source_import();
+            }
             ui.selectable_value(&mut self.shelf_favorites, false, "全部记录");
             ui.selectable_value(&mut self.shelf_favorites, true, "仅收藏");
             ui.add(
@@ -313,6 +737,13 @@ impl ReaderApp {
             );
             if ui.button("清理未收藏记录…").clicked() {
                 self.remove_candidate = Some(String::new());
+            }
+            if ui
+                .add_enabled(self.loading.is_none(), egui::Button::new("清除阅读缓存"))
+                .on_hover_text("清除已缓存的在线目录和正文；书架与阅读进度会保留。")
+                .clicked()
+            {
+                self.clear_reading_cache();
             }
             let before = self.library.settings.shelf_sort;
             egui::ComboBox::from_id_salt("shelf-sort")
@@ -365,12 +796,13 @@ impl ReaderApp {
                         pinned: Some(saved.pinned),
                     })
                     .collect();
-                if let Some(index) = self.book_cards(ui, &cards) {
-                    open = Some(books[index].book.book_id.clone());
+                if let Some((index, read)) = self.book_cards(ui, &cards) {
+                    open = Some((books[index].book.book_id.clone(), read));
                 }
             });
-        if let Some(id) = open {
-            self.resume_book(&id);
+        if let Some((id, read)) = open {
+            self.open_saved_book(&id);
+            self.read_first = read && !id.starts_with("local:");
         }
     }
 
@@ -527,8 +959,8 @@ impl ReaderApp {
                         pinned: None,
                     })
                     .collect();
-                if let Some(index) = self.book_cards(ui, &cards) {
-                    open = Some(listings[index].clone());
+                if let Some((index, read)) = self.book_cards(ui, &cards) {
+                    open = Some((listings[index].clone(), read));
                 }
                 if self.search_more
                     && ui
@@ -558,10 +990,8 @@ impl ReaderApp {
         ) {
             self.more_search_results();
         }
-        if let Some(listing) = open {
-            self.book_id_input = listing.book.book_id.clone();
-            self.load_book();
-            self.listing = Some(listing);
+        if let Some((listing, read)) = open {
+            self.open_card(listing, read);
         }
     }
     fn store_view(&mut self, ui: &mut egui::Ui) {
@@ -659,13 +1089,30 @@ impl ReaderApp {
         ) {
             self.browse_more();
         }
-        if let Some(index) = open {
-            self.open_listing(index);
+        if let Some((index, read)) = open {
+            self.open_card(self.browse.books[index].clone(), read);
         }
     }
 
-    fn book_cards(&mut self, ui: &mut egui::Ui, cards: &[BookCard<'_>]) -> Option<usize> {
-        let columns = if ui.available_width() >= 900.0 { 2 } else { 1 };
+    fn open_card(&mut self, listing: crate::bookstore::ListingBook, read: bool) {
+        let id = listing.book.book_id.clone();
+        let remembered = self
+            .library
+            .books
+            .iter()
+            .any(|entry| entry.book.book_id == id);
+        if read && remembered {
+            self.resume_book(&id);
+        } else {
+            self.book_id_input = id;
+            self.load_book();
+        }
+        self.listing = Some(listing);
+        self.read_first = read;
+    }
+
+    fn book_cards(&mut self, ui: &mut egui::Ui, cards: &[BookCard<'_>]) -> Option<(usize, bool)> {
+        let columns = card_columns(ui.available_width(), ui.spacing().item_spacing.x);
         let mut open = None;
         for (row, chunk) in cards.chunks(columns).enumerate() {
             ui.columns(columns, |uis| {
@@ -731,7 +1178,7 @@ impl ReaderApp {
                                     );
                                 }
                                 if response.on_hover_text(&card.book.title).clicked() {
-                                    open = Some(index);
+                                    open = Some((index, false));
                                 }
                                 ui.add_space(12.0);
                                 ui.vertical(|ui| {
@@ -787,11 +1234,11 @@ impl ReaderApp {
                                         ui.visuals().weak_text_color(),
                                         ui.available_width(),
                                     );
-                                    job.wrap.max_rows = 3;
+                                    job.wrap.max_rows = 2;
                                     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
                                     ui.add_space(6.0);
                                     let (summary_rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(ui.available_width(), 54.0),
+                                        egui::vec2(ui.available_width(), 36.0),
                                         egui::Sense::hover(),
                                     );
                                     ui.painter().galley(
@@ -802,6 +1249,11 @@ impl ReaderApp {
                                 });
                             });
                             ui.add_space(10.0);
+                            if card.book.book_id.starts_with("local:") {
+                                ui.weak("本地");
+                            } else {
+                                ui.weak(self.library.hongguo_name());
+                            }
                             if let Some(progress) = card.progress {
                                 ui.label(format!("上次读到 · {progress}"));
                             }
@@ -822,12 +1274,13 @@ impl ReaderApp {
                                     );
                                 }
                                 ui.horizontal(|ui| {
-                                    if ui
-                                        .add_enabled(
-                                            self.loading.is_none(),
-                                            egui::Button::new("检查更新"),
-                                        )
-                                        .clicked()
+                                    if !card.book.book_id.starts_with("local:")
+                                        && ui
+                                            .add_enabled(
+                                                self.loading.is_none(),
+                                                egui::Button::new("检查更新"),
+                                            )
+                                            .clicked()
                                     {
                                         self.check_book_updates(card.book.book_id.clone());
                                     }
@@ -835,6 +1288,17 @@ impl ReaderApp {
                                         self.remove_candidate = Some(card.book.book_id.clone());
                                     }
                                 });
+                            }
+                            if card.pinned.is_none() {
+                                let mut pinned = self.library.books.iter().any(|entry| {
+                                    entry.book.book_id == card.book.book_id && entry.pinned
+                                });
+                                if ui.toggle_value(&mut pinned, "收藏").changed() {
+                                    self.library
+                                        .remember(card.book.clone(), card.listing.cloned());
+                                    self.library.pin(&card.book.book_id, pinned);
+                                    self.dirty = true;
+                                }
                             }
                             if ui
                                 .add_sized(
@@ -847,7 +1311,7 @@ impl ReaderApp {
                                 )
                                 .clicked()
                             {
-                                open = Some(index);
+                                open = Some((index, true));
                             }
                         });
                 }
@@ -1016,15 +1480,16 @@ impl ReaderApp {
         if let Some(message) = &self.catalog_message {
             ui.weak(message);
         }
-        let matches = self.catalog_matches();
-        if !self.catalog_query.trim().is_empty() {
-            ui.weak(format!(
-                "找到 {} / {} 章",
-                matches.len(),
-                self.chapters.len()
-            ));
+        self.refresh_catalog_filter();
+        let matches = self
+            .catalog_filter
+            .as_ref()
+            .map(|(_, indices)| indices.as_slice());
+        let row_count = matches.map_or(self.chapters.len(), <[usize]>::len);
+        if matches.is_some() {
+            ui.weak(format!("找到 {} / {} 章", row_count, self.chapters.len()));
         }
-        if matches.is_empty() {
+        if row_count == 0 {
             ui.weak("没有匹配的章节");
         }
         let mut chosen = None;
@@ -1032,12 +1497,12 @@ impl ReaderApp {
             .id_salt(("qidu-chapters", self.book.as_ref().map(|b| &b.book_id)))
             .auto_shrink([false, false]);
         if let Some(index) = self.catalog_focus.take() {
-            let row = matches.iter().position(|i| *i == index).unwrap_or(0);
+            let row = matches.map_or(index, |indices| indices.binary_search(&index).unwrap_or(0));
             area = area.vertical_scroll_offset(row as f32 * (32.0 + ui.spacing().item_spacing.y));
         }
-        area.show_rows(ui, 32.0, matches.len(), |ui, range| {
+        area.show_rows(ui, 32.0, row_count, |ui, range| {
             for row in range {
-                let i = matches[row];
+                let i = matches.map_or(row, |indices| indices[row]);
                 if ui
                     .add_sized(
                         [ui.available_width(), 32.0],
@@ -1057,115 +1522,570 @@ impl ReaderApp {
             }
         });
         if let Some(i) = chosen {
+            if self.screen == Screen::Reader {
+                self.show_catalog = false;
+                if self.selected_index == Some(i) && !self.plaintext.is_empty() {
+                    return;
+                }
+            }
             self.select_chapter(i);
         }
     }
 
-    fn reader_view(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
+    fn save_offline_chapter(&mut self) -> Result<(), String> {
+        let book = self.book.as_ref().ok_or("找不到当前书籍")?;
+        let chapter = self
+            .selected_index
+            .and_then(|i| self.chapters.get(i))
+            .ok_or("找不到当前章节")?;
+        let root = crate::library::data_root().ok_or("找不到阅读器的数据目录")?;
+        let mut cache = crate::reader_cache::ReaderCache::open(&root.join("reader-cache.sqlite"))
+            .ok_or("无法打开离线存储")?;
+        cache
+            .save_offline(book, &self.chapters, &chapter.item_id, &self.plaintext)
+            .map_err(|err| format!("无法下载正文：{err}"))?;
+        self.library.remember(book.clone(), self.listing.clone());
+        self.library
+            .save()
+            .map_err(|err| format!("正文已保存，但无法更新书架：{err}"))
+    }
+
+    fn book_download_input(&self) -> Result<crate::book_download::BookDownload, String> {
+        use crate::book_download::{BookDownload, ChapterSource};
+        let book = self.book.clone().ok_or("找不到当前书籍")?;
+        let source = if let Some(local) = &self.local_book {
+            ChapterSource::Local(
+                local
+                    .chapters
+                    .iter()
+                    .map(|chapter| (chapter.item_id.clone(), chapter.text.clone()))
+                    .collect(),
+            )
+        } else {
+            ChapterSource::Online(self.worker.downloads.clone().ok_or("正文服务不可用")?)
+        };
+        Ok(BookDownload {
+            book,
+            chapters: self.chapters.clone(),
+            source,
+        })
+    }
+
+    fn start_whole_book_text(&mut self) -> Result<WholeBookDownload, String> {
+        let input = self.book_download_input()?;
+        let root = crate::library::data_root().ok_or("找不到阅读器的数据目录")?;
+        self.library
+            .remember(input.book.clone(), self.listing.clone());
+        self.library
+            .save()
+            .map_err(|error| format!("无法更新书架：{error}"))?;
+        Ok(WholeBookDownload::start(
+            input,
+            crate::book_download::Destination::Text(root.join("reader-cache.sqlite")),
+        ))
+    }
+
+    fn download_folder() -> std::path::PathBuf {
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            .map(std::path::PathBuf::from)
+            .map(|home| home.join("Downloads"))
+            .filter(|dir| dir.is_dir())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default()
+    }
+
+    fn download_menu(&mut self, ui: &mut egui::Ui) {
+        use crate::read_aloud::ReadAloud;
+        let ready = self.selected_index.is_some() && !self.plaintext.trim().is_empty();
+        let local = self.local_book.is_some();
+        let book_ready = self.book.is_some() && !self.chapters.is_empty();
+        let batch_available = self.whole_book_download.is_none();
+        ui.menu_button("下载", |ui| {
             if ui
-                .button(if self.focus_mode {
-                    "退出专注 F11"
-                } else {
-                    "专注阅读 F11"
-                })
+                .add_enabled(
+                    ready && !local,
+                    egui::Button::new(if local {
+                        "本地正文已可离线阅读"
+                    } else {
+                        "下载本章正文"
+                    }),
+                )
                 .clicked()
             {
-                self.focus_mode = !self.focus_mode;
+                self.download_notice = Some(match self.save_offline_chapter() {
+                    Ok(()) => "本章正文已下载，可从书架离线阅读。".into(),
+                    Err(error) => error,
+                });
+                ui.close();
             }
-            if ui
-                .checkbox(
-                    &mut self.library.settings.auto_next_chapter,
-                    "触底自动下一章",
-                )
-                .changed()
+            if ReadAloud::SUPPORTED
+                && ui
+                    .add_enabled(
+                        ready && self.audio_download.is_none() && batch_available,
+                        egui::Button::new("导出本章听书 MP3"),
+                    )
+                    .clicked()
             {
-                self.dirty = true;
+                let title = self
+                    .selected_index
+                    .and_then(|i| self.chapters.get(i))
+                    .map_or("章节", |chapter| chapter.title.as_str());
+                let title: String = title
+                    .chars()
+                    .take(60)
+                    .map(|c| {
+                        if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
+                            '_'
+                        } else {
+                            c
+                        }
+                    })
+                    .collect();
+                self.audio_download = Some(AudioDownload::Choose {
+                    path: Self::download_folder()
+                        .join(format!("栖读 - {}.mp3", title.trim()))
+                        .to_string_lossy()
+                        .into(),
+                    text: self.plaintext.clone(),
+                    voice: self.library.settings.read_aloud_voice,
+                });
+                ui.close();
             }
+            ui.separator();
+            if ui
+                .add_enabled(
+                    book_ready && !local && batch_available,
+                    egui::Button::new("下载整本正文"),
+                )
+                .clicked()
+            {
+                self.whole_book_download = Some(
+                    self.start_whole_book_text()
+                        .unwrap_or_else(|error| WholeBookDownload::Finished(Err(error))),
+                );
+                ui.close();
+            }
+            if ReadAloud::SUPPORTED
+                && ui
+                    .add_enabled(
+                        book_ready && batch_available && self.audio_download.is_none(),
+                        egui::Button::new("导出整本听书 MP3"),
+                    )
+                    .clicked()
+            {
+                self.whole_book_download = Some(match self.book_download_input() {
+                    Ok(input) => WholeBookDownload::ChooseAudio {
+                        folder: Self::download_folder().to_string_lossy().into_owned(),
+                        input,
+                        voice: self.library.settings.read_aloud_voice,
+                    },
+                    Err(error) => WholeBookDownload::Finished(Err(error)),
+                });
+                ui.close();
+            }
+        });
+    }
+
+    fn whole_book_download_window(&mut self, ctx: &egui::Context) {
+        use crate::book_download::{Destination, Event};
+        use std::{path::PathBuf, sync::mpsc::TryRecvError};
+
+        let Some(mut state) = self.whole_book_download.take() else {
+            return;
+        };
+        if let WholeBookDownload::Running { job, done, .. } = &mut state {
+            loop {
+                match job.events.try_recv() {
+                    Ok(Event::Progress(count)) => *done = count,
+                    Ok(Event::Finished(result)) => {
+                        state = WholeBookDownload::Finished(result);
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        state = WholeBookDownload::Finished(Err(
+                            "任务意外中断，已完成的章节已保留。".into(),
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        let mut start = false;
+        let mut close = false;
+        egui::Window::new("整本下载")
+            .collapsible(false)
+            .show(ctx, |ui| match &mut state {
+                WholeBookDownload::ChooseAudio {
+                    folder,
+                    input,
+                    voice,
+                } => {
+                    ui.label(format!(
+                        "《{}》· {} 章 · {}",
+                        input.book.title,
+                        input.chapters.len(),
+                        voice.label()
+                    ));
+                    ui.label("每章生成一个 MP3，需要联网。选择同一目录和音色可继续未完成的导出。");
+                    ui.label("保存到（文件夹路径）");
+                    ui.add(egui::TextEdit::singleline(folder).desired_width(360.0));
+                    ui.horizontal(|ui| {
+                        start = ui
+                            .add_enabled(!folder.trim().is_empty(), egui::Button::new("开始导出"))
+                            .clicked();
+                        close = ui.button("取消").clicked();
+                    });
+                }
+                WholeBookDownload::Running {
+                    job,
+                    done,
+                    total,
+                    cancelling,
+                } => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                    ui.add(
+                        egui::ProgressBar::new(*done as f32 / (*total).max(1) as f32)
+                            .text(format!("{done} / {total} 章")),
+                    );
+                    if ui
+                        .add_enabled(
+                            !*cancelling,
+                            egui::Button::new(if *cancelling {
+                                "正在取消…"
+                            } else {
+                                "取消任务"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        *cancelling = true;
+                        job.cancel();
+                    }
+                }
+                WholeBookDownload::Finished(result) => {
+                    match result {
+                        Ok(Some(folder)) => {
+                            ui.label(format!("整本听书已导出：{}", folder.display()))
+                        }
+                        Ok(None) => ui.label("整本正文已下载，可从书架离线阅读。"),
+                        Err(error) => {
+                            ui.label(format!("{error}\n可重新开始任务，继续未完成的章节。"))
+                        }
+                    };
+                    close = ui.button("关闭").clicked();
+                }
+            });
+        if close {
+            return;
+        }
+        if start
+            && let WholeBookDownload::ChooseAudio {
+                folder,
+                input,
+                voice,
+            } = state
+        {
+            state = WholeBookDownload::start(
+                input,
+                Destination::Audio(PathBuf::from(folder.trim()), voice),
+            );
+            ctx.request_repaint();
+        }
+        self.whole_book_download = Some(state);
+    }
+
+    fn audio_download_window(&mut self, ctx: &egui::Context) {
+        use crate::read_aloud::{ExportEvent, Mp3Export};
+        use std::{path::PathBuf, sync::mpsc::TryRecvError};
+
+        let Some(mut state) = self.audio_download.take() else {
+            return;
+        };
+        if let AudioDownload::Running {
+            job, done, total, ..
+        } = &mut state
+        {
+            let result = loop {
+                match job.events.try_recv() {
+                    Ok(ExportEvent::Progress(current, count)) => (*done, *total) = (current, count),
+                    Ok(ExportEvent::Finished(result)) => break Some(result),
+                    Err(TryRecvError::Empty) => break None,
+                    Err(TryRecvError::Disconnected) => break Some(Err("导出意外中断".into())),
+                }
+            };
+            if let Some(result) = result {
+                state = AudioDownload::Finished(result);
+            }
+        }
+        let mut start = false;
+        let mut close = false;
+        egui::Window::new("导出听书 MP3")
+            .collapsible(false)
+            .show(ctx, |ui| match &mut state {
+                AudioDownload::Choose { path, voice, .. } => {
+                    ui.label(format!(
+                        "使用「{}」从本章开头合成，需要联网。",
+                        voice.label()
+                    ));
+                    ui.label("保存到（完整路径）");
+                    ui.add(egui::TextEdit::singleline(path).desired_width(360.0));
+                    ui.horizontal(|ui| {
+                        start = ui
+                            .add_enabled(!path.trim().is_empty(), egui::Button::new("开始导出"))
+                            .clicked();
+                        close = ui.button("取消").clicked();
+                    });
+                }
+                AudioDownload::Running {
+                    job,
+                    done,
+                    total,
+                    cancelling,
+                } => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                    if *total == 0 {
+                        ui.label("正在准备导出…");
+                    } else {
+                        ui.add(
+                            egui::ProgressBar::new(*done as f32 / *total as f32)
+                                .text(format!("{done} / {total} 段")),
+                        );
+                    }
+                    if ui
+                        .add_enabled(
+                            !*cancelling,
+                            egui::Button::new(if *cancelling {
+                                "正在取消…"
+                            } else {
+                                "取消导出"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        *cancelling = true;
+                        job.cancel();
+                    }
+                }
+                AudioDownload::Finished(result) => {
+                    match result {
+                        Ok(path) => {
+                            ui.label(format!("已保存：{}", path.display()));
+                        }
+                        Err(error) => {
+                            ui.label(error.as_str());
+                        }
+                    }
+                    close = ui.button("关闭").clicked();
+                }
+            });
+        if close {
+            return;
+        }
+        if start && let AudioDownload::Choose { path, text, voice } = state {
+            let mut path = PathBuf::from(path.trim());
+            if !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"))
+            {
+                path.as_mut_os_string().push(".mp3");
+            }
+            state = match Mp3Export::start(path, text, voice) {
+                Ok(job) => AudioDownload::Running {
+                    job,
+                    done: 0,
+                    total: 0,
+                    cancelling: false,
+                },
+                Err(error) => AudioDownload::Finished(Err(error)),
+            };
+            ctx.request_repaint();
+        }
+        self.audio_download = Some(state);
+    }
+
+    fn reader_view(&mut self, ui: &mut egui::Ui) {
+        use crate::read_aloud::{ReadAloud, Status, Voice};
+
+        self.read_aloud.poll();
+        let compact = ui.available_width() < 660.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             if !self.plaintext.is_empty() {
                 let anchor = self.reading_layout.anchor(self.reading_scroll).0;
                 ui.weak(format!(
-                    "本章 {:.0}% · 第 {} / {} 章",
-                    (anchor as f32 / self.plaintext.len().max(1) as f32 * 100.0).clamp(0.0, 100.0),
+                    "{} / {} · {:.0}%",
                     self.selected_index.unwrap_or(0) + 1,
-                    self.chapters.len()
+                    self.chapters.len(),
+                    (anchor as f32 / self.plaintext.len().max(1) as f32 * 100.0).clamp(0.0, 100.0)
                 ));
             }
-        });
-        self.bookmark_tools(ui);
-        ui.horizontal(|ui| {
-            ui.label("章内查找");
-            if ui.text_edit_singleline(&mut self.find_text).changed() {
-                self.find_index = 0;
-            }
-            if ui.button("下一处").clicked() {
-                self.find_in_chapter();
-            }
-        });
-        if let Some(message) = &self.local_message {
-            ui.weak(message);
-        }
-        ui.horizontal(|ui| {
-            if ui.button("← 返回详情").clicked() {
-                self.screen = Screen::Detail;
-            }
-            if ui
-                .button(match self.source_screen {
-                    Screen::Shelf => "返回书架",
-                    Screen::Search => "返回搜索",
-                    _ => "返回书城",
-                })
-                .clicked()
-            {
-                self.return_to_source();
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(
-                        self.can_navigate(Direction::Next),
-                        egui::Button::new("下一章 →"),
-                    )
-                    .clicked()
+                ui.menu_button("更多", |ui| {
+                    if ui.button("返回详情").clicked() {
+                        self.screen = Screen::Detail;
+                        ui.close();
+                    }
+                    if ui
+                        .button(if self.focus_mode {
+                            "退出专注 F11"
+                        } else {
+                            "专注阅读 F11"
+                        })
+                        .clicked()
+                    {
+                        self.focus_mode = !self.focus_mode;
+                        ui.close();
+                    }
+                    if compact {
+                        self.bookmark_tools(ui);
+                        if ui.button("查找").clicked() {
+                            self.show_reader_find = !self.show_reader_find;
+                            ui.close();
+                        }
+                    }
+                });
+                self.download_menu(ui);
+                if ui.button("Aa").on_hover_text("阅读设置").clicked() {
+                    self.show_reader_settings = true;
+                }
+                if ReadAloud::SUPPORTED
+                    && matches!(self.read_aloud.status(), Status::Idle)
+                    && ui
+                        .add_enabled(!self.plaintext.trim().is_empty(), egui::Button::new("听书"))
+                        .on_hover_text("从当前段落开始。Edge TTS 需要联网，会发送待朗读的正文。")
+                        .clicked()
                 {
-                    self.navigate(Direction::Next);
+                    let anchor = self.restore_anchor.map_or_else(
+                        || {
+                            if self.layout_key.is_some_and(|key| key.0 == self.generation) {
+                                self.reading_layout.anchor(self.reading_scroll).0
+                            } else {
+                                0
+                            }
+                        },
+                        |(byte, _)| byte,
+                    );
+                    self.read_aloud.start(
+                        &self.plaintext,
+                        anchor,
+                        self.library.settings.read_aloud_voice,
+                    );
                 }
                 if ui
                     .add_enabled(
-                        self.can_navigate(Direction::Previous),
-                        egui::Button::new("← 上一章"),
+                        !self.chapters.is_empty(),
+                        egui::Button::new("目录").selected(self.show_catalog),
                     )
                     .clicked()
                 {
-                    self.navigate(Direction::Previous);
+                    self.show_catalog = !self.show_catalog;
+                    if self.show_catalog {
+                        self.focus_catalog(self.selected_index.unwrap_or(0));
+                    }
+                }
+                if !compact {
+                    self.bookmark_tools(ui);
+                    if ui.button("查找").clicked() {
+                        self.show_reader_find = !self.show_reader_find;
+                    }
                 }
             });
         });
-        ui.collapsing("阅读排版", |ui| {
-            let settings = &mut self.library.settings;
-            let changed = ui
-                .add(egui::Slider::new(&mut settings.line_height, 1.3..=2.4).text("行距"))
-                .changed()
-                | ui.add(
-                    egui::Slider::new(&mut settings.text_width, 400.0..=1000.0).text("正文宽度"),
-                )
-                .changed()
-                | ui.add(
-                    egui::Slider::new(&mut settings.paragraph_gap, 0.0..=32.0).text("段落间距"),
-                )
-                .changed();
-            self.dirty |= changed;
-        });
-        ui.add_space(24.0);
-        if let Some(chapter) = self.selected_index.and_then(|i| self.chapters.get(i)) {
-            ui.heading(RichText::new(&chapter.title).size(26.0));
+        if let Some(notice) = &self.download_notice {
+            ui.label(notice);
         }
-        ui.add_space(22.0);
+        if ReadAloud::SUPPORTED {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("朗读声音");
+                let voice = &mut self.library.settings.read_aloud_voice;
+                let previous = *voice;
+                egui::ComboBox::from_id_salt("read_aloud_voice")
+                    .selected_text(previous.label())
+                    .width(100.0)
+                    .show_ui(ui, |ui| {
+                        for option in Voice::ALL {
+                            ui.selectable_value(voice, option, option.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text("切换后用新声音重读当前小段");
+                if *voice != previous {
+                    self.dirty = true;
+                    self.read_aloud.set_voice(*voice);
+                }
+                self.dirty |= ui
+                    .checkbox(&mut self.library.settings.read_aloud_follow, "跟读滚动")
+                    .changed();
+                let status = self.read_aloud.status();
+                if !matches!(status, Status::Idle) {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(100));
+                    ui.weak(match status {
+                        Status::Loading => "正在生成语音…",
+                        Status::Playing => "正在朗读",
+                        Status::Paused => "朗读已暂停",
+                        Status::Idle => unreachable!(),
+                    });
+                    if ui
+                        .button(if matches!(status, Status::Paused) {
+                            "继续"
+                        } else {
+                            "暂停"
+                        })
+                        .clicked()
+                    {
+                        self.read_aloud.toggle_pause();
+                    }
+                    if ui.button("停止").clicked() {
+                        self.read_aloud.stop();
+                    }
+                }
+            });
+            if let Some(error) = &self.read_aloud.error {
+                ui.weak(error);
+            }
+        }
+        if self.show_reader_find {
+            ui.horizontal(|ui| {
+                ui.label("章内查找");
+                ui.add(egui::TextEdit::singleline(&mut self.find_text).desired_width(200.0));
+                if ui.button("下一处").clicked() {
+                    self.find_in_chapter();
+                }
+                if ui.button("关闭").clicked() {
+                    self.show_reader_find = false;
+                    self.find_text.clear();
+                    self.local_message = None;
+                }
+            });
+            if let Some(message) = &self.local_message {
+                ui.weak(message);
+            }
+        }
+        ui.add_space(if ReadAloud::SUPPORTED { 4.0 } else { 12.0 });
+        if let Some(chapter) = self.selected_index.and_then(|i| self.chapters.get(i)) {
+            ui.vertical_centered(|ui| ui.heading(RichText::new(&chapter.title).size(26.0)));
+        }
+        ui.add_space(12.0);
         if self.plaintext.is_empty() {
             ui.weak(if self.loading.is_some() {
                 "正文正在路上…"
+            } else if self.chapters.is_empty() {
+                "从发现或收藏打开一本书，开始阅读。"
             } else {
                 "从目录选择一章，开始阅读。"
             });
+            if self.loading.is_none() && self.chapters.is_empty() && self.error.is_none() {
+                ui.horizontal(|ui| {
+                    if ui.button("去发现").clicked() {
+                        self.activate_scene(DesktopScene::Discover);
+                    }
+                    if ui.button("去收藏").clicked() {
+                        self.activate_scene(DesktopScene::Collection);
+                    }
+                });
+            }
             return;
         }
         let text_width = (ui.available_width() - 20.0)
@@ -1186,17 +2106,45 @@ impl ReaderApp {
             self.layout_key = Some(key);
         }
         let restoring = self.restore_anchor.is_some() || self.restore_scroll.is_some();
-        let mut area = egui::ScrollArea::vertical().id_salt(("qidu-body", self.generation));
+        let mut area = egui::ScrollArea::vertical()
+            .id_salt(("qidu-body", self.generation))
+            .scroll_source(if self.show_catalog || self.show_quick_search {
+                egui::scroll_area::ScrollSource::NONE
+            } else {
+                egui::scroll_area::ScrollSource::ALL
+            });
         if let Some(anchor) = self.restore_anchor.take() {
             self.restore_scroll = Some(self.reading_layout.offset(anchor));
         }
         if let Some(offset) = self.restore_scroll.take() {
             area = area.vertical_scroll_offset(offset);
         }
+        let mut turn = None;
+        self.refresh_chapter_find();
+        let spoken = self.read_aloud.active_range();
+        let follow = !restoring
+            && !self.show_catalog
+            && !self.show_quick_search
+            && self.library.settings.read_aloud_follow
+            && matches!(self.read_aloud.status(), Status::Playing);
         let output = area.show_viewport(ui, |ui, viewport| {
             let origin = ui.cursor().min;
             let width = ui.available_width();
             ui.allocate_space(egui::vec2(width, self.reading_layout.height));
+            if follow
+                && let Some(spoken) = &spoken
+                && let Some(top) = self
+                    .reading_layout
+                    .follow_offset(spoken.clone(), viewport.min.y..viewport.max.y)
+            {
+                ui.scroll_to_rect(
+                    egui::Rect::from_min_size(
+                        origin + egui::vec2(0.0, top),
+                        egui::vec2(1.0, height),
+                    ),
+                    Some(egui::Align::Min),
+                );
+            }
             let first = self
                 .reading_layout
                 .rows
@@ -1205,32 +2153,82 @@ impl ReaderApp {
                 .iter()
                 .take_while(|row| row.top <= viewport.max.y)
             {
-                let marked = !self.find_text.trim().is_empty()
-                    && self.plaintext[row.text.clone()].contains(self.find_text.trim());
+                let next_match = self
+                    .find_matches
+                    .partition_point(|matched| matched.end <= row.text.start);
+                let marked = !row.text.is_empty()
+                    && self
+                        .find_matches
+                        .get(next_match)
+                        .is_some_and(|matched| matched.start < row.text.end);
+                let background = if marked {
+                    Color32::from_rgb(130, 105, 45)
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let mut job = egui::text::LayoutJob::default();
+                let mut append = |range: std::ops::Range<usize>, background| {
+                    job.append(
+                        &self.plaintext[range],
+                        0.0,
+                        egui::TextFormat {
+                            font_id: egui::FontId::proportional(self.font_size),
+                            color: ui.visuals().text_color(),
+                            background,
+                            ..Default::default()
+                        },
+                    );
+                };
+                let overlap = spoken
+                    .as_ref()
+                    .map(|spoken| row.text.start.max(spoken.start)..row.text.end.min(spoken.end));
+                if let Some(span) = overlap.filter(|span| !span.is_empty()) {
+                    append(row.text.start..span.start, background);
+                    let highlight = if ui.visuals().dark_mode {
+                        Color32::from_rgb(48, 77, 95)
+                    } else {
+                        Color32::from_rgb(205, 230, 243)
+                    };
+                    append(span.start..span.end, highlight);
+                    append(span.end..row.text.end, background);
+                } else {
+                    append(row.text.clone(), background);
+                }
                 ui.put(
                     egui::Rect::from_min_size(
                         origin + egui::vec2((width - text_width) * 0.5, row.top),
                         egui::vec2(text_width, height),
                     ),
-                    egui::Label::new(
-                        RichText::new(&self.plaintext[row.text.clone()])
-                            .size(self.font_size)
-                            .background_color(if marked {
-                                Color32::from_rgb(130, 105, 45)
-                            } else {
-                                Color32::TRANSPARENT
-                            }),
-                    )
-                    .halign(egui::Align::Min)
-                    .truncate(),
+                    egui::Label::new(job).halign(egui::Align::Min).truncate(),
                 );
             }
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                for (direction, label) in [
+                    (Direction::Previous, "← 上一章"),
+                    (Direction::Next, "下一章 →"),
+                ] {
+                    if ui
+                        .add_enabled(self.can_navigate(direction), egui::Button::new(label))
+                        .clicked()
+                    {
+                        turn = Some(direction);
+                    }
+                }
+            });
         });
         self.reading_scroll = output.state.clamped_offset().y;
         self.remember_scroll(output.state.clamped_offset().y);
         let bottom = output.state.clamped_offset().y + output.inner_rect.height()
             >= output.content_size.y - 8.0;
-        let downward = !restoring && downward_scroll(ui, output.inner_rect);
+        if let Some(turn) = turn {
+            self.navigate(turn);
+            return;
+        }
+        let downward = !restoring
+            && !self.show_catalog
+            && !self.show_quick_search
+            && downward_scroll(ui, output.inner_rect);
         if self.reader_bottom.update(
             self.generation,
             bottom,
@@ -1243,6 +2241,100 @@ impl ReaderApp {
             self.navigate(Direction::Next);
         }
     }
+
+    fn quick_search_window(&mut self, ctx: &egui::Context) {
+        let mut online = false;
+        let mut local = None;
+        let dialog = egui::Modal::new(egui::Id::unique("qidu-quick-search")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.heading("搜索书名或作者");
+            let input = ui.add(
+                egui::TextEdit::singleline(&mut self.quick_search)
+                    .id(egui::Id::unique("qidu-quick-input"))
+                    .hint_text("搜索书城和收藏")
+                    .desired_width(f32::INFINITY),
+            );
+            if ctx.memory(|m| m.focused().is_none()) {
+                input.request_focus();
+            }
+            let query = self.quick_search.trim();
+            let valid = !query.is_empty() && query.chars().count() <= 100;
+            online = ui
+                .add_enabled(valid, egui::Button::new("搜索书城"))
+                .clicked()
+                || (valid && input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            if !query.is_empty() {
+                ui.separator();
+                ui.weak("收藏中的结果");
+                let query = query.to_lowercase();
+                let mut matches = self
+                    .library
+                    .books
+                    .iter()
+                    .filter(|saved| {
+                        saved.pinned
+                            && (saved.book.title.to_lowercase().contains(&query)
+                                || saved.book.author.to_lowercase().contains(&query))
+                    })
+                    .peekable();
+                if matches.peek().is_none() {
+                    ui.weak("收藏中没有匹配的书");
+                }
+                for saved in matches.take(6) {
+                    if ui
+                        .button(format!("{} · {}", saved.book.title, saved.book.author))
+                        .clicked()
+                    {
+                        local = Some(saved.book.book_id.clone());
+                    }
+                }
+            }
+        });
+        if online {
+            self.search_trend(self.quick_search.trim().to_owned());
+        } else if let Some(id) = &local {
+            self.open_saved_book(id);
+            self.read_first = true;
+        }
+        if online || local.is_some() || dialog.should_close() {
+            self.show_quick_search = false;
+        }
+    }
+
+    fn reader_settings_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_reader_settings;
+        let mut changed = false;
+        egui::Window::new("阅读设置")
+            .open(&mut open)
+            .resizable(false)
+            .show(ctx, |ui| {
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.font_size, 16.0..=28.0).text("字号"))
+                    .changed();
+                let settings = &mut self.library.settings;
+                changed |= ui
+                    .add(egui::Slider::new(&mut settings.line_height, 1.3..=2.4).text("行距"))
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut settings.text_width, 400.0..=1000.0)
+                            .text("正文宽度"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut settings.paragraph_gap, 0.0..=32.0).text("段落间距"),
+                    )
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut settings.auto_next_chapter, "触底自动下一章")
+                    .changed();
+                changed |= ui.checkbox(&mut settings.preload, "预载下一章").changed();
+                changed |= ui.checkbox(&mut self.night, "夜间模式").changed();
+            });
+        self.show_reader_settings = open;
+        self.dirty |= changed;
+    }
 }
 
 fn downward_scroll(ui: &egui::Ui, rect: egui::Rect) -> bool {
@@ -1254,4 +2346,9 @@ fn downward_scroll(ui: &egui::Ui, rect: egui::Rect) -> bool {
             }) || input.key_pressed(egui::Key::PageDown)
                 || input.key_pressed(egui::Key::End))
     })
+}
+#[test]
+fn book_card_columns_follow_minimum_card_width() {
+    assert_eq!(card_columns(916.0, 16.0), 2);
+    assert_eq!(card_columns(915.0, 16.0), 1);
 }

@@ -46,7 +46,10 @@ impl<'de> serde::Deserialize<'de> for ChapterResponse {
                 .get("compress_status")
                 .and_then(serde_json::Value::as_u64)
                 != Some(0)
-                || value.get("text_type").and_then(serde_json::Value::as_u64) != Some(1)
+                || !matches!(
+                    value.get("text_type").and_then(serde_json::Value::as_u64),
+                    Some(1 | 2)
+                )
                 || value.get("key_version").is_some()
                 || value
                     .get("content")
@@ -668,6 +671,29 @@ impl EndpointBuilder {
                 ("offset", &query.offset.to_string()),
                 ("book_status", if query.completed { "0" } else { "2" }),
                 ("sort_by", if query.hot { "24" } else { "0" }),
+            ],
+        )
+    }
+
+    pub fn category_cell_url(
+        &self,
+        category_id: u64,
+        kind: crate::rankings::RankKind,
+    ) -> Result<Url, ApiError> {
+        if !crate::bookstore::CATEGORIES
+            .iter()
+            .any(|(id, _)| *id == category_id)
+        {
+            return Err(ApiError::InvalidRequest);
+        }
+        self.url(
+            "/reading/bookapi/new_category/cell/v/",
+            &[
+                ("new_category_tab", "7"),
+                ("rank_algo_type", &kind.wire_value().to_string()),
+                ("rank_category_id", &category_id.to_string()),
+                ("req_type", "0"),
+                ("client_req_type", "7"),
             ],
         )
     }

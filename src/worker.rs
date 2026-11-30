@@ -5,6 +5,7 @@ use crate::{
     crypto::{self, CryptoError},
     identity::{IdentityError, IdentityStore, KeyStore, StoreError, WrappingKey},
     model::{Book, BookDetail, CatalogPage, ChapterItem, DeviceIdentity},
+    reader_cache::ReaderCache,
     search::SearchPage,
     signer::{Signer, SignerConfig},
 };
@@ -13,7 +14,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread,
@@ -42,6 +43,10 @@ pub enum WorkerCommand {
     LoadBook {
         book_id: String,
     },
+    RefreshBook {
+        book_id: String,
+    },
+    ClearCache,
     LoadChapter {
         book_id: String,
         item_id: String,
@@ -63,6 +68,7 @@ pub enum Stage {
     Chapter,
     Key,
     Decrypt,
+    Cache,
 }
 impl Stage {
     pub fn label(self) -> &'static str {
@@ -77,6 +83,7 @@ impl Stage {
             Self::Chapter => "Loading chapter",
             Self::Key => "Loading chapter key",
             Self::Decrypt => "Decoding chapter",
+            Self::Cache => "正在清理阅读缓存",
         }
     }
 }
@@ -93,6 +100,7 @@ pub enum WorkerError {
     RegistrationRequired,
     Unavailable,
     Busy,
+    Cache,
 }
 impl fmt::Display for WorkerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -111,10 +119,12 @@ impl fmt::Display for WorkerError {
             }
             Self::Unavailable => f.write_str("Background reader is unavailable"),
             Self::Busy => f.write_str("Background reader queue is full; try again"),
+            Self::Cache => f.write_str("无法清理阅读缓存"),
         }
     }
 }
 pub enum WorkerEvent {
+    CacheCleared,
     TrendsLoaded {
         cells: Vec<crate::search::TrendCell>,
     },
@@ -153,9 +163,17 @@ pub struct WorkerResult {
     pub event: WorkerEvent,
 }
 
+pub(crate) struct DownloadChapter {
+    pub book: String,
+    pub item: String,
+    pub cancelled: Arc<AtomicBool>,
+    pub reply: mpsc::Sender<Result<String, String>>,
+}
+
 pub struct WorkerHandle {
     commands: Option<SyncSender<WorkerRequest>>,
     preloads: Option<SyncSender<(u64, String, String)>>,
+    pub(crate) downloads: Option<SyncSender<DownloadChapter>>,
     events: Receiver<WorkerResult>,
     latest: Arc<AtomicU64>,
     thread: Option<thread::JoinHandle<()>>,
@@ -169,6 +187,7 @@ impl WorkerHandle {
         Self {
             commands: Some(commands),
             preloads: None,
+            downloads: None,
             events,
             latest: Arc::new(AtomicU64::new(0)),
             thread: None,
@@ -178,12 +197,27 @@ impl WorkerHandle {
     pub fn start(ctx: eframe::egui::Context) -> Self {
         Self::spawn(LiveBackend::from_environment, move || ctx.request_repaint())
     }
+    pub fn start_with_cache(ctx: eframe::egui::Context, path: PathBuf) -> Self {
+        Self::spawn_with_cache(
+            LiveBackend::from_environment,
+            move || ctx.request_repaint(),
+            Some(path),
+        )
+    }
     fn spawn<B: Backend + Send + 'static>(
         factory: impl FnOnce() -> B + Send + 'static,
         repaint: impl Fn() + Send + 'static,
     ) -> Self {
+        Self::spawn_with_cache(factory, repaint, None)
+    }
+    fn spawn_with_cache<B: Backend + Send + 'static>(
+        factory: impl FnOnce() -> B + Send + 'static,
+        repaint: impl Fn() + Send + 'static,
+        cache_path: Option<PathBuf>,
+    ) -> Self {
         let (commands, rx) = mpsc::sync_channel::<WorkerRequest>(8);
         let (preloads, preload_rx) = mpsc::sync_channel::<(u64, String, String)>(1);
+        let (downloads, download_rx) = mpsc::sync_channel::<DownloadChapter>(1);
         let (tx, events) = mpsc::sync_channel(8);
         let latest = Arc::new(AtomicU64::new(0));
         let active = latest.clone();
@@ -191,6 +225,7 @@ impl WorkerHandle {
             .name("reader-worker".into())
             .spawn(move || {
                 let mut backend = factory();
+                let mut disk = cache_path.as_deref().and_then(ReaderCache::open);
                 let mut book: Option<Book> = None;
                 let mut chapters: Vec<ChapterItem> = Vec::new();
                 let mut selected = None;
@@ -200,10 +235,34 @@ impl WorkerHandle {
                         Ok(request) => request,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if let Ok(request) = download_rx.try_recv() {
+                                if !request.cancelled.load(Ordering::Relaxed) {
+                                    let result = disk
+                                        .as_ref()
+                                        .and_then(|db| db.chapter(&request.book, &request.item))
+                                        .or_else(|| {
+                                            cached.as_ref().and_then(|(book, item, text)| {
+                                                (book == &request.book && item == &request.item)
+                                                    .then(|| text.clone())
+                                            })
+                                        })
+                                        .map(Ok)
+                                        .unwrap_or_else(|| {
+                                            backend
+                                                .load_chapter(&request.book, &request.item, &|_| {})
+                                                .map_err(|(_, error)| error.to_string())
+                                        });
+                                    let _ = request.reply.send(result);
+                                }
+                                continue;
+                            }
                             if let Ok((generation, book_id, item_id)) = preload_rx.try_recv() {
                                 if active.load(Ordering::Acquire) == generation
                                     && book.as_ref().is_some_and(|b| b.book_id == book_id)
                                     && chapters.iter().any(|c| c.item_id == item_id)
+                                    && !disk
+                                        .as_ref()
+                                        .is_some_and(|db| db.has_chapter(&book_id, &item_id))
                                 {
                                     if let Ok(text) =
                                         backend.load_chapter(&book_id, &item_id, &|_| {})
@@ -225,6 +284,7 @@ impl WorkerHandle {
                             &request.retry_target,
                             Some(
                                 WorkerCommand::LoadBook { .. }
+                                    | WorkerCommand::RefreshBook { .. }
                                     | WorkerCommand::LoadChapter { .. }
                                     | WorkerCommand::Browse { .. }
                                     | WorkerCommand::Search { .. }
@@ -284,7 +344,17 @@ impl WorkerHandle {
                             repaint();
                         }
                     };
+                    let refresh = matches!(command, WorkerCommand::RefreshBook { .. });
                     let result = match command {
+                        WorkerCommand::ClearCache => {
+                            cached = None;
+                            while preload_rx.try_recv().is_ok() {}
+                            match &disk {
+                                Some(db) if db.clear().is_ok() => Ok(WorkerEvent::CacheCleared),
+                                None if cache_path.is_none() => Ok(WorkerEvent::CacheCleared),
+                                _ => Err((Stage::Cache, WorkerError::Cache)),
+                            }
+                        }
                         WorkerCommand::LoadTrends => backend
                             .trends(&emit)
                             .map(|cells| WorkerEvent::TrendsLoaded { cells }),
@@ -301,19 +371,34 @@ impl WorkerHandle {
                         WorkerCommand::Browse { query } => backend
                             .browse(&query, &emit)
                             .map(|page| WorkerEvent::BrowseLoaded { query, page }),
-                        WorkerCommand::LoadBook { book_id } => {
+                        WorkerCommand::LoadBook { book_id }
+                        | WorkerCommand::RefreshBook { book_id } => {
                             cached = None;
                             book = None;
                             chapters.clear();
                             selected = None;
-                            backend.load_book(&book_id, &emit).map(|(b, c)| {
-                                book = Some(b.clone());
-                                chapters = c.clone();
-                                WorkerEvent::BookLoaded {
-                                    book: b,
-                                    chapters: c,
-                                }
-                            })
+                            let stored = if refresh {
+                                None
+                            } else {
+                                disk.as_ref().and_then(|db| db.book(&book_id))
+                            };
+                            stored
+                                .map(Ok)
+                                .unwrap_or_else(|| {
+                                    let loaded = backend.load_book(&book_id, &emit);
+                                    if let (Ok((b, c)), Some(db)) = (&loaded, &mut disk) {
+                                        db.put_book(b, c);
+                                    }
+                                    loaded
+                                })
+                                .map(|(b, c)| {
+                                    book = Some(b.clone());
+                                    chapters = c.clone();
+                                    WorkerEvent::BookLoaded {
+                                        book: b,
+                                        chapters: c,
+                                    }
+                                })
                         }
                         WorkerCommand::LoadChapter { book_id, item_id } => {
                             let index = chapters.iter().position(|c| c.item_id == item_id);
@@ -322,18 +407,28 @@ impl WorkerHandle {
                                 Err((Stage::Chapter, WorkerError::InvalidSelection))
                             } else {
                                 selected = index;
-                                let text = if cached
-                                    .as_ref()
-                                    .is_some_and(|(b, i, _)| b == &book_id && i == &item_id)
-                                {
-                                    Ok(cached.take().unwrap().2)
-                                } else {
-                                    backend.load_chapter(&book_id, &item_id, &emit)
-                                };
-                                text.map(|plaintext| WorkerEvent::ChapterLoaded {
-                                    chapter: chapters[index.unwrap()].clone(),
-                                    plaintext,
-                                })
+                                let stored =
+                                    disk.as_ref().and_then(|db| db.chapter(&book_id, &item_id));
+                                stored
+                                    .map(Ok)
+                                    .unwrap_or_else(|| {
+                                        let loaded = if cached
+                                            .as_ref()
+                                            .is_some_and(|(b, i, _)| b == &book_id && i == &item_id)
+                                        {
+                                            Ok(cached.take().unwrap().2)
+                                        } else {
+                                            backend.load_chapter(&book_id, &item_id, &emit)
+                                        };
+                                        if let (Ok(text), Some(db)) = (&loaded, &mut disk) {
+                                            db.put_chapter(&book_id, &item_id, text);
+                                        }
+                                        loaded
+                                    })
+                                    .map(|plaintext| WorkerEvent::ChapterLoaded {
+                                        chapter: chapters[index.unwrap()].clone(),
+                                        plaintext,
+                                    })
                             }
                         }
                         _ => Err((Stage::Startup, WorkerError::InvalidSelection)),
@@ -350,6 +445,7 @@ impl WorkerHandle {
         Self {
             commands: Some(commands),
             preloads: Some(preloads),
+            downloads: Some(downloads),
             events,
             latest,
             thread,
@@ -782,13 +878,24 @@ impl Backend for LiveBackend {
             .and_then(|e| e.browse_url(query).map_err(WorkerError::Api))
             .map_err(|e| (Stage::Browse, e))?;
         let url = self.reading_url(url);
-        let page: BrowsePage = match self
+        let mut response = self
             .session
             .as_mut()
             .unwrap()
             .client
-            .get_json(url, http::HeaderMap::new())
-        {
+            .get_json(url.clone(), http::HeaderMap::new());
+        // The same browse GET can transiently return 101116. Retry it once,
+        // retaining the category and pagination cursor rather than losing a page.
+        if matches!(response, Err(ApiError::Business { code: 101116 })) {
+            thread::sleep(std::time::Duration::from_millis(500));
+            response = self
+                .session
+                .as_mut()
+                .unwrap()
+                .client
+                .get_json(url, http::HeaderMap::new());
+        }
+        let page: BrowsePage = match response {
             Ok(page) => page,
             Err(e) => return Err(self.api_failure(Stage::Browse, e)),
         };
@@ -915,6 +1022,130 @@ fn decode(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn online_reading_survives_worker_restart_offline() {
+        struct Source(bool);
+        impl Backend for Source {
+            fn load_book(
+                &mut self,
+                _: &str,
+                _: &dyn Fn(WorkerEvent),
+            ) -> Outcome<(Book, Vec<ChapterItem>)> {
+                if !self.0 {
+                    return Err((Stage::Detail, WorkerError::Unavailable));
+                }
+                Ok((
+                    Book {
+                        book_id: "100".into(),
+                        title: "Synthetic".into(),
+                        author: "Author".into(),
+                    },
+                    vec![ChapterItem {
+                        item_id: "10".into(),
+                        title: "First".into(),
+                        chapter_index: 0,
+                    }],
+                ))
+            }
+            fn load_chapter(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &dyn Fn(WorkerEvent),
+            ) -> Outcome<String> {
+                if self.0 {
+                    Ok("离线阅读".into())
+                } else {
+                    Err((Stage::Chapter, WorkerError::Unavailable))
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reader-cache.sqlite");
+        let start = |online, path: PathBuf| {
+            WorkerHandle::spawn_with_cache(move || Source(online), || {}, Some(path))
+        };
+        for online in [true, false] {
+            let worker = start(online, path.clone());
+            let request = |generation, command| {
+                worker
+                    .enqueue(WorkerRequest {
+                        generation,
+                        command,
+                        retry_target: None,
+                    })
+                    .unwrap();
+                worker
+                    .events
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .event
+            };
+            assert!(
+                matches!(request(1, WorkerCommand::LoadBook { book_id: "100".into() }),
+                WorkerEvent::BookLoaded { book, chapters } if book.title == "Synthetic" && chapters[0].item_id == "10"),
+                "catalog unavailable (online={online})"
+            );
+            assert!(
+                matches!(request(2, WorkerCommand::LoadChapter { book_id: "100".into(), item_id: "10".into() }),
+                WorkerEvent::ChapterLoaded { plaintext, .. } if plaintext == "离线阅读"),
+                "chapter unavailable (online={online})"
+            );
+            if !online {
+                assert!(matches!(
+                    request(
+                        3,
+                        WorkerCommand::RefreshBook {
+                            book_id: "100".into()
+                        }
+                    ),
+                    WorkerEvent::Failed {
+                        stage: Stage::Detail,
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    request(
+                        4,
+                        WorkerCommand::LoadBook {
+                            book_id: "100".into()
+                        }
+                    ),
+                    WorkerEvent::BookLoaded { .. }
+                ));
+                assert!(matches!(
+                    request(5, WorkerCommand::ClearCache),
+                    WorkerEvent::CacheCleared
+                ));
+                assert!(matches!(
+                    request(
+                        6,
+                        WorkerCommand::LoadChapter {
+                            book_id: "100".into(),
+                            item_id: "10".into()
+                        }
+                    ),
+                    WorkerEvent::Failed {
+                        stage: Stage::Chapter,
+                        message: WorkerError::Unavailable
+                    }
+                ));
+                assert!(matches!(
+                    request(
+                        7,
+                        WorkerCommand::LoadBook {
+                            book_id: "100".into()
+                        }
+                    ),
+                    WorkerEvent::Failed {
+                        stage: Stage::Detail,
+                        ..
+                    }
+                ));
+            }
+        }
+    }
+
     #[test]
     fn idle_preload_is_reused_by_foreground_chapter() {
         struct CachedBackend(Arc<std::sync::atomic::AtomicUsize>);
@@ -1217,6 +1448,47 @@ for line in sys.stdin:
         serde_json::json!({"code":0,"message":"ok","data":{"content":ciphertext("<p>Readable 文字</p>".as_bytes(), [9;16]),"key_version":version,"compress_status":0,"crypt_status":0,"text_type":1}}).to_string()
     }
     #[test]
+    fn browse_recovers_from_one_101116_without_losing_the_cursor() {
+        for codes in [vec![101116, 0], vec![101116, 101116], vec![23]] {
+            let temp = tempfile::tempdir().unwrap();
+            IdentityStore::new(temp.path())
+                .unwrap()
+                .save(&identity())
+                .unwrap();
+            let responses = codes.iter().map(|code| {
+                let body = if *code == 0 {
+                    serde_json::json!({"code":0,"message":"ok","data":{"book_info":[],"offset":8,"has_more":false}})
+                } else {
+                    serde_json::json!({"code":code,"message":"synthetic","data":null})
+                };
+                ("/reading/bookapi/new_category/landing/v/", body.to_string())
+            }).collect();
+            let (origin, server) = server(responses);
+            let mut backend = LiveBackend {
+                config: Ok(runtime(temp.path(), origin)),
+                session: None,
+                registration_attempted: false,
+            };
+            let result = backend.browse(
+                &BrowseQuery {
+                    category_id: 6,
+                    offset: 8,
+                    ..Default::default()
+                },
+                &|_| {},
+            );
+            drop(backend);
+            server.join().unwrap();
+            if codes.last() == Some(&0) {
+                assert_eq!(result.unwrap().offset, 8);
+            } else {
+                assert!(
+                    matches!(result, Err((Stage::Browse, WorkerError::Api(ApiError::Business { code }))) if code == *codes.last().unwrap())
+                );
+            }
+        }
+    }
+    #[test]
     fn second_text_type_uses_cached_exact_key_without_registration() {
         let temp = tempfile::tempdir().unwrap();
         IdentityStore::new(temp.path())
@@ -1458,7 +1730,8 @@ for line in sys.stdin:
         }
         // Keep server cleanup ahead of assertions even on the pre-fix RED path.
         let error = app.error.clone();
-        let no_content = app.book.is_none() && app.chapters.is_empty() && app.plaintext.is_empty();
+        let no_content =
+            app.book.is_none() && app.chapters().is_empty() && app.plaintext.is_empty();
         let loading = app.loading;
         drop(app);
         server.join().unwrap();

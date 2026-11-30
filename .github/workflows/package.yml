@@ -1,0 +1,125 @@
+name: Package Qidu
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-2025
+            archive: qidu-windows-x64.zip
+          - platform: macos-arm64
+            runner: macos-15
+            archive: qidu-macos-arm64.zip
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            archive: qidu-linux-x86_64.tar.gz
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - uses: astral-sh/setup-uv@v7
+        if: runner.os != 'Linux'
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+
+      - name: Test reader
+        run: cargo test --locked
+
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python tools/package_windows.py --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -LiteralPath target/bundle/qidu-windows -DestinationPath dist/qidu-windows-x64.zip
+          Expand-Archive -LiteralPath dist/qidu-windows-x64.zip -DestinationPath target/package-check
+          $bundle = 'target/package-check/qidu-windows'
+          if (!(Test-Path "$bundle/qidu.exe" -PathType Leaf)) { throw 'Reader missing from archive' }
+          & "$bundle/read-aloud/qidu-edge-tts.exe" --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          python tools/package_macos.py --release
+          mkdir -p dist target/package-check
+          ditto -c -k --sequesterRsrc --keepParent 'target/bundle/栖读.app' dist/qidu-macos-arm64.zip
+          ditto -x -k dist/qidu-macos-arm64.zip target/package-check
+          app='target/package-check/栖读.app'
+          codesign --verify --deep --strict "$app"
+          lipo -verify_arch arm64 "$app/Contents/MacOS/qidu"
+          "$app/Contents/Resources/read-aloud/qidu-edge-tts" --help
+
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          python tools/package_linux.py
+          mkdir -p dist target/package-check
+          cp target/bundle/qidu-linux-x86_64.tar.gz dist/
+          tar -xzf dist/qidu-linux-x86_64.tar.gz -C target/package-check
+          binary=target/package-check/qidu-linux/qidu
+          test -x "$binary"
+          cmp "$binary" target/release/hongguo-reader-demo
+          ldd "$binary" | tee target/package-check/linux-dependencies.txt
+          if grep -Fq 'not found' target/package-check/linux-dependencies.txt; then exit 1; fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qidu-${{ matrix.platform }}
+          path: dist/${{ matrix.archive }}
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish GitHub release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: qidu-*
+          merge-multiple: true
+          path: dist
+
+      - name: Publish all three archives
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            dist/qidu-windows-x64.zip dist/qidu-macos-arm64.zip dist/qidu-linux-x86_64.tar.gz

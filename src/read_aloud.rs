@@ -1,0 +1,820 @@
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Voice {
+    Xiaoyi,
+    Yunxi,
+    Yunjian,
+    Yunxia,
+    Yunyang,
+    #[default]
+    #[serde(other)]
+    Xiaoxiao,
+}
+
+impl Voice {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Xiaoxiao,
+        Self::Xiaoyi,
+        Self::Yunxi,
+        Self::Yunjian,
+        Self::Yunxia,
+        Self::Yunyang,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Xiaoxiao => "晓晓 · 女声",
+            Self::Xiaoyi => "晓伊 · 女声",
+            Self::Yunxi => "云希 · 男声",
+            Self::Yunjian => "云健 · 男声",
+            Self::Yunxia => "云夏 · 男声",
+            Self::Yunyang => "云扬 · 男声",
+        }
+    }
+
+    #[cfg(any(target_os = "macos", windows, all(test, unix)))]
+    pub(crate) fn provider_id(self) -> &'static str {
+        match self {
+            Self::Xiaoxiao => "zh-CN-XiaoxiaoNeural",
+            Self::Xiaoyi => "zh-CN-XiaoyiNeural",
+            Self::Yunxi => "zh-CN-YunxiNeural",
+            Self::Yunjian => "zh-CN-YunjianNeural",
+            Self::Yunxia => "zh-CN-YunxiaNeural",
+            Self::Yunyang => "zh-CN-YunyangNeural",
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", windows, all(test, unix)))]
+use std::{
+    ffi::OsString,
+    fs::File,
+    io::{self, Seek, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+fn paragraph_start(text: &str, anchor: usize) -> usize {
+    let mut anchor = anchor.min(text.len());
+    while !text.is_char_boundary(anchor) {
+        anchor -= 1;
+    }
+    text[..anchor].rfind('\n').map_or(0, |index| index + 1)
+}
+
+/// Split readable text starting at the paragraph that contains a byte anchor.
+pub fn speech_chunks(text: &str, anchor: usize, max_chars: usize) -> Vec<&str> {
+    let mut rest = text[paragraph_start(text, anchor)..].trim_start();
+    let mut chunks = Vec::new();
+    let max_chars = max_chars.max(1);
+    while !rest.is_empty() {
+        let Some((limit, _)) = rest.char_indices().nth(max_chars) else {
+            if !rest.trim().is_empty() {
+                chunks.push(rest);
+            }
+            break;
+        };
+        let prefix = &rest[..limit];
+        let end = prefix
+            .char_indices()
+            .filter(|(_, ch)| matches!(ch, '。' | '！' | '？' | '；' | '!' | '?' | '\n'))
+            .map(|(index, ch)| index + ch.len_utf8())
+            .rfind(|end| !rest[..*end].trim().is_empty())
+            .unwrap_or(limit);
+        let (chunk, tail) = rest.split_at(end);
+        if !chunk.trim().is_empty() {
+            chunks.push(chunk);
+        }
+        rest = tail;
+    }
+    chunks
+}
+
+struct NarrationChunk {
+    text: String,
+    range: std::ops::Range<usize>,
+}
+
+fn narration_chunks(text: &str, anchor: usize) -> Vec<NarrationChunk> {
+    text[paragraph_start(text, anchor)..]
+        .split('\n')
+        .flat_map(|paragraph| speech_chunks(paragraph, 0, 120))
+        .filter_map(|slice| {
+            let slice = slice.trim();
+            // Edge TTS can return NoAudioReceived for standalone punctuation or
+            // ornamental scene breaks. Leave those out of the playback queue.
+            if slice.chars().all(|ch| {
+                ch.is_whitespace()
+                    || ch.is_ascii_punctuation()
+                    || matches!(
+                        ch,
+                        '…' | '—'
+                            | '–'
+                            | '·'
+                            | '⋯'
+                            | '─'
+                            | '━'
+                            | '◇'
+                            | '◆'
+                            | '※'
+                            | '。'
+                            | '，'
+                            | '、'
+                            | '！'
+                            | '？'
+                            | '：'
+                            | '；'
+                            | '「'
+                            | '」'
+                            | '『'
+                            | '』'
+                            | '“'
+                            | '”'
+                            | '‘'
+                            | '’'
+                            | '（'
+                            | '）'
+                            | '＊'
+                    )
+            }) {
+                return None;
+            }
+            let start = slice.as_ptr() as usize - text.as_ptr() as usize;
+            Some(NarrationChunk {
+                text: slice.to_owned(),
+                range: start..start + slice.len(),
+            })
+        })
+        .collect()
+}
+
+#[cfg(any(target_os = "macos", windows, all(test, unix)))]
+const INSTALL_HINT: &str = "找不到朗读组件，请重新打开完整的栖读应用。开发版可设置 QIDU_EDGE_TTS 或运行 pipx install edge-tts。";
+
+#[cfg(any(target_os = "macos", windows, all(test, unix)))]
+fn resolve_cli(
+    override_path: Option<OsString>,
+    executable: Option<&Path>,
+    home: Option<OsString>,
+) -> PathBuf {
+    if let Some(path) = override_path.filter(|p| !p.is_empty()) {
+        return path.into();
+    }
+    let suffix = std::env::consts::EXE_SUFFIX;
+    if let Some(parent) = executable.and_then(Path::parent) {
+        let bundle_dir = if parent.ends_with("Contents/MacOS") {
+            parent.with_file_name("Resources")
+        } else {
+            parent.to_path_buf()
+        };
+        let bundled = bundle_dir
+            .join("read-aloud")
+            .join(format!("qidu-edge-tts{suffix}"));
+        if bundled.is_file() {
+            return bundled;
+        }
+    }
+    if let Some(home) = home {
+        let local = PathBuf::from(home)
+            .join(".local")
+            .join("bin")
+            .join(format!("edge-tts{suffix}"));
+        if local.is_file() {
+            return local;
+        }
+    }
+    PathBuf::from(format!("edge-tts{suffix}"))
+}
+
+#[cfg(any(target_os = "macos", windows, all(test, unix)))]
+fn synthesize(
+    cli: &Path,
+    text: &str,
+    voice: Voice,
+    interrupted: impl Fn() -> bool,
+) -> Result<File, String> {
+    if interrupted() {
+        return Err("语音合成已取消".into());
+    }
+    let temp_error = |_| "无法创建朗读临时文件".to_owned();
+    let dir = tempfile::tempdir().map_err(temp_error)?;
+    let output = dir.path().join("speech.mp3");
+    let mut input = tempfile::tempfile().map_err(temp_error)?;
+    input.write_all(text.as_bytes()).map_err(temp_error)?;
+    input.rewind().map_err(temp_error)?;
+    let mut command = Command::new(cli);
+    command
+        .args([
+            "--voice",
+            voice.provider_id(),
+            "--file",
+            "-",
+            "--no-progress",
+            "--write-media",
+        ])
+        .arg(&output)
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdin(Stdio::from(input))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = command.spawn().map_err(|err| match err.kind() {
+        io::ErrorKind::NotFound => INSTALL_HINT.into(),
+        _ => format!("无法启动 Edge TTS：{err}"),
+    })?;
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        let interrupted = if interrupted() {
+            "语音合成已取消"
+        } else if Instant::now() >= deadline {
+            "Edge TTS 合成超时，请检查网络后重试。"
+        } else {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(Some(_)) => return Err("Edge TTS 合成失败，请检查网络和 edge-tts 版本。".into()),
+                Ok(None) => {
+                    thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                Err(_) => "无法读取 Edge TTS 运行状态",
+            }
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(interrupted.into());
+    }
+    // Copy out of the named directory before it is deleted (including on Windows).
+    let mut source = File::open(output).map_err(|_| "Edge TTS 没有生成音频".to_owned())?;
+    let mut audio = tempfile::tempfile().map_err(temp_error)?;
+    if io::copy(&mut source, &mut audio).map_err(temp_error)? == 0 {
+        return Err("Edge TTS 生成的音频为空".into());
+    }
+    audio.rewind().map_err(temp_error)?;
+    Ok(audio)
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn write_mp3<R: std::io::Read>(
+    path: &std::path::Path,
+    text: &str,
+    cancelled: &AtomicBool,
+    mut progress: impl FnMut(usize, usize),
+    mut synthesize_part: impl FnMut(&str) -> Result<R, String>,
+) -> Result<(), String> {
+    let chunks = narration_chunks(text, 0);
+    if chunks.is_empty() {
+        return Err("本章没有可朗读的正文".into());
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    if path.exists() {
+        return Err("文件已存在，请换一个文件名".into());
+    }
+    let mut output = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|err| format!("无法在目标文件夹创建文件：{err}"))?;
+    progress(0, chunks.len());
+    for (index, chunk) in chunks.iter().enumerate() {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("已取消导出".into());
+        }
+        let mut audio = synthesize_part(&chunk.text)?;
+        std::io::copy(&mut audio, &mut output).map_err(|err| format!("无法写入 MP3：{err}"))?;
+        progress(index + 1, chunks.len());
+    }
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("已取消导出".into());
+    }
+    output
+        .persist_noclobber(path)
+        .map_err(|err| format!("无法保存 MP3：{}", err.error))?;
+    Ok(())
+}
+
+pub(crate) enum ExportEvent {
+    Progress(usize, usize),
+    Finished(Result<std::path::PathBuf, String>),
+}
+
+pub(crate) fn export_mp3(
+    path: &std::path::Path,
+    text: &str,
+    voice: Voice,
+    stop: &AtomicBool,
+    progress: impl FnMut(usize, usize),
+) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let cli = installed_cli();
+        write_mp3(path, text, stop, progress, |part| {
+            synthesize(&cli, part, voice, || stop.load(Ordering::Relaxed))
+        })
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (path, text, voice, stop, progress);
+        Err("当前系统不支持导出听书".into())
+    }
+}
+
+pub(crate) struct Mp3Export {
+    pub(crate) events: mpsc::Receiver<ExportEvent>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Mp3Export {
+    pub(crate) fn start(
+        path: std::path::PathBuf,
+        text: String,
+        voice: Voice,
+    ) -> Result<Self, String> {
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let (tx, events) = mpsc::channel();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let stop = Arc::clone(&cancelled);
+            thread::Builder::new()
+                .name("mp3-export".into())
+                .spawn(move || {
+                    let result = export_mp3(&path, &text, voice, &stop, |done, total| {
+                        let _ = tx.send(ExportEvent::Progress(done, total));
+                    });
+                    let result = if stop.load(Ordering::Relaxed) && result.is_err() {
+                        Err("已取消导出".into())
+                    } else {
+                        result.map(|()| path)
+                    };
+                    let _ = tx.send(ExportEvent::Finished(result));
+                })
+                .map_err(|err| format!("无法启动导出：{err}"))?;
+            Ok(Self { events, cancelled })
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let _ = (path, text, voice);
+            Err("当前系统不支持导出听书".into())
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Mp3Export {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn installed_cli() -> PathBuf {
+    use std::env;
+    resolve_cli(
+        env::var_os("QIDU_EDGE_TTS"),
+        env::current_exe().ok().as_deref(),
+        env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }),
+    )
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn export_writes_all_spoken_parts_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("章节.mp3");
+        let cancelled = AtomicBool::new(false);
+        super::write_mp3(
+            &path,
+            "第一段。\n……\n第二段。",
+            &cancelled,
+            |_, _| {},
+            |text| Ok(std::io::Cursor::new(text.as_bytes().to_vec())),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "第一段。第二段。");
+    }
+
+    #[test]
+    fn cancelling_export_after_first_part_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("章节.mp3");
+        let cancelled = AtomicBool::new(false);
+        let result = super::write_mp3(
+            &path,
+            "第一段。\n第二段。",
+            &cancelled,
+            |done, _| {
+                if done == 1 {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+            },
+            |_| Ok(std::io::Cursor::new(vec![1])),
+        );
+        assert!(result.is_err());
+        assert!(!path.exists());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+}
+
+type PlaybackResult = Result<(), String>;
+
+#[derive(Default)]
+pub(crate) struct ReadAloud {
+    session: Option<Session>,
+    pub(crate) error: Option<String>,
+}
+
+#[derive(Default)]
+struct Controls {
+    cancelled: AtomicBool,
+    paused: AtomicBool,
+    playing: AtomicBool,
+    active_range: Mutex<Option<std::ops::Range<usize>>>,
+    voice: Mutex<VoiceSelection>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct VoiceSelection {
+    voice: Voice,
+    revision: u64,
+}
+
+#[cfg(any(target_os = "macos", windows, all(test, unix)))]
+#[derive(Debug, PartialEq, Eq)]
+enum ChunkAction {
+    Stop,
+    Advance,
+    Retry,
+    Pause,
+    Play,
+}
+
+impl Controls {
+    fn set_voice(&self, voice: Voice) {
+        let mut current = self.voice.lock().unwrap();
+        if current.voice != voice {
+            current.voice = voice;
+            current.revision += 1;
+        }
+    }
+
+    #[cfg(any(target_os = "macos", windows, all(test, unix)))]
+    fn selection(&self) -> VoiceSelection {
+        *self.voice.lock().unwrap()
+    }
+
+    #[cfg(any(target_os = "macos", windows, all(test, unix)))]
+    fn chunk_action(&self, selection: VoiceSelection, finished: bool) -> ChunkAction {
+        if self.cancelled.load(Ordering::Relaxed) {
+            ChunkAction::Stop
+        } else if finished {
+            ChunkAction::Advance
+        } else if self.selection() != selection {
+            ChunkAction::Retry
+        } else if self.paused.load(Ordering::Relaxed) {
+            ChunkAction::Pause
+        } else {
+            ChunkAction::Play
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", windows, all(test, unix)))]
+type SynthesisJob<T> = Result<thread::JoinHandle<Result<T, String>>, String>;
+
+/// A change invalidates both audio and errors from the old attempt for this chunk.
+#[cfg(any(target_os = "macos", windows, all(test, unix)))]
+fn current_audio<T>(
+    controls: &Controls,
+    mut attempt: (VoiceSelection, SynthesisJob<T>),
+    prefetch: impl Fn(VoiceSelection) -> SynthesisJob<T>,
+) -> Result<Option<(VoiceSelection, T)>, String> {
+    loop {
+        let (selection, job) = attempt;
+        let result =
+            job.and_then(|worker| worker.join().map_err(|_| "语音合成意外中断".to_owned())?);
+        if controls.cancelled.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let current = controls.selection();
+        if current == selection {
+            return result.map(|audio| Some((selection, audio)));
+        }
+        attempt = (current, prefetch(current));
+    }
+}
+
+struct Session {
+    controls: Arc<Controls>,
+    finished: mpsc::Receiver<PlaybackResult>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Status {
+    Idle,
+    Loading,
+    Playing,
+    Paused,
+}
+
+impl ReadAloud {
+    pub(crate) const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
+
+    pub(crate) fn start(&mut self, text: &str, anchor: usize, voice: Voice) {
+        self.stop();
+        let chunks = narration_chunks(text, anchor);
+        if chunks.is_empty() {
+            self.error = Some("当前位置没有可朗读的正文".into());
+            return;
+        }
+        let controls = Arc::new(Controls::default());
+        controls.set_voice(voice);
+        let worker_controls = Arc::clone(&controls);
+        let (send, finished) = mpsc::channel();
+        match thread::Builder::new()
+            .name("read-aloud".into())
+            .spawn(move || {
+                let result = play(chunks, &worker_controls);
+                worker_controls.cancelled.store(true, Ordering::Relaxed);
+                let _ = send.send(result);
+            }) {
+            Ok(_) => self.session = Some(Session { controls, finished }),
+            Err(error) => self.error = Some(format!("无法启动朗读：{error}")),
+        }
+    }
+
+    pub(crate) fn poll(&mut self) {
+        let Some(session) = &self.session else { return };
+        let error = match session.finished.try_recv() {
+            Ok(result) => result.err(),
+            Err(mpsc::TryRecvError::Disconnected) => Some("朗读意外中断".into()),
+            Err(mpsc::TryRecvError::Empty) => return,
+        };
+        self.stop();
+        self.error = error;
+    }
+
+    pub(crate) fn status(&self) -> Status {
+        match &self.session {
+            None => Status::Idle,
+            Some(session) if session.controls.paused.load(Ordering::Relaxed) => Status::Paused,
+            Some(session) if session.controls.playing.load(Ordering::Relaxed) => Status::Playing,
+            Some(_) => Status::Loading,
+        }
+    }
+
+    pub(crate) fn active_range(&self) -> Option<std::ops::Range<usize>> {
+        self.session
+            .as_ref()?
+            .controls
+            .active_range
+            .lock()
+            .unwrap()
+            .clone()
+    }
+
+    pub(crate) fn toggle_pause(&self) {
+        if let Some(session) = &self.session {
+            session.controls.paused.fetch_xor(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn set_voice(&self, voice: Voice) {
+        if let Some(session) = &self.session {
+            session.controls.set_voice(voice);
+        }
+    }
+
+    pub(crate) fn stop(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.controls.cancelled.store(true, Ordering::Relaxed);
+        }
+        self.error = None;
+    }
+}
+
+impl Drop for ReadAloud {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn play(chunks: Vec<NarrationChunk>, controls: &Arc<Controls>) -> PlaybackResult {
+    use rodio::{Decoder, OutputStreamBuilder, Sink};
+
+    let cli = installed_cli();
+    let prefetch = |text: &str, selection: VoiceSelection| {
+        let cli = cli.clone();
+        let text = text.to_owned();
+        let controls = Arc::clone(controls);
+        thread::Builder::new()
+            .name("edge-tts".into())
+            .spawn(move || {
+                synthesize(&cli, &text, selection.voice, || {
+                    controls.cancelled.load(Ordering::Relaxed) || controls.selection() != selection
+                })
+            })
+            .map_err(|err| format!("无法启动语音合成：{err}"))
+    };
+    let begin = |chunk: &NarrationChunk| {
+        let selection = controls.selection();
+        (selection, prefetch(&chunk.text, selection))
+    };
+    let mut remaining = chunks.iter().peekable();
+    let mut next = None;
+    let mut stream = None;
+    while let Some(chunk) = remaining.next() {
+        let mut attempt = next.take().unwrap_or_else(|| begin(chunk));
+        'retry: loop {
+            let Some((selection, file)) = current_audio(controls, attempt, |selection| {
+                prefetch(&chunk.text, selection)
+            })?
+            else {
+                return Ok(());
+            };
+            let decoded =
+                Decoder::try_from(file).map_err(|err| format!("无法解码朗读音频：{err}"))?;
+            if stream.is_none() {
+                stream = Some(
+                    OutputStreamBuilder::open_default_stream()
+                        .map_err(|err| format!("无法打开音频输出：{err}"))?,
+                );
+            }
+            let sink = Sink::connect_new(stream.as_ref().unwrap().mixer());
+            sink.pause();
+            sink.append(decoded);
+            if next.is_none() {
+                next = remaining.peek().map(|chunk| begin(chunk));
+            }
+            let mut started = false;
+            loop {
+                match controls.chunk_action(selection, sink.empty()) {
+                    ChunkAction::Stop => return Ok(()),
+                    ChunkAction::Advance => {
+                        controls.playing.store(false, Ordering::Relaxed);
+                        *controls.active_range.lock().unwrap() = None;
+                        break 'retry;
+                    }
+                    ChunkAction::Retry => {
+                        sink.stop();
+                        controls.playing.store(false, Ordering::Relaxed);
+                        attempt = begin(chunk);
+                        continue 'retry;
+                    }
+                    ChunkAction::Pause => sink.pause(),
+                    ChunkAction::Play => {
+                        sink.play();
+                        if !started {
+                            *controls.active_range.lock().unwrap() = Some(chunk.range.clone());
+                            controls.playing.store(true, Ordering::Relaxed);
+                            started = true;
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn play(_chunks: Vec<NarrationChunk>, _controls: &Arc<Controls>) -> PlaybackResult {
+    Err("此平台暂未接入朗读".into())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{Controls, Voice, current_audio, synthesize};
+    use std::{io::Read, path::Path, thread};
+
+    #[test]
+    fn narration_ranges_start_at_the_current_paragraph_and_keep_utf8_offsets() {
+        let text = "前文。\n  第二段。还有内容。\n\n第三段。";
+        let chunks = super::narration_chunks(text, text.find('段').unwrap() + 1);
+        let actual: Vec<_> = chunks
+            .iter()
+            .map(|chunk| {
+                assert_eq!(&text[chunk.range.clone()], chunk.text);
+                chunk.text.as_str()
+            })
+            .collect();
+        assert_eq!(actual, ["第二段。还有内容。", "第三段。"]);
+    }
+
+    #[test]
+    fn narration_continues_past_standalone_separators() {
+        let text = "他推开门。\n……\n —— \n◇ ◇ ◇\n？！\n「」\n***\n她走了。\n（完）\n123\n🙂";
+        let chunks = super::narration_chunks(text, 0);
+        let actual: Vec<_> = chunks
+            .iter()
+            .map(|chunk| &text[chunk.range.clone()])
+            .collect();
+        assert_eq!(actual, ["他推开门。", "她走了。", "（完）", "123", "🙂"]);
+    }
+
+    #[test]
+    fn changing_voice_retries_the_playing_chunk_even_while_paused() {
+        use super::ChunkAction;
+        use std::sync::atomic::Ordering;
+
+        let controls = Controls::default();
+        let playing = controls.selection();
+        controls.paused.store(true, Ordering::Relaxed);
+        assert_eq!(controls.chunk_action(playing, false), ChunkAction::Pause);
+        controls.set_voice(Voice::Yunxi);
+        assert_eq!(controls.chunk_action(playing, false), ChunkAction::Retry);
+        assert_eq!(
+            controls.chunk_action(controls.selection(), false),
+            ChunkAction::Pause
+        );
+        assert_eq!(controls.chunk_action(playing, true), ChunkAction::Advance);
+        controls.cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(controls.chunk_action(playing, false), ChunkAction::Stop);
+    }
+
+    #[test]
+    fn macos_bundle_finds_its_resources_helper_without_an_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        let contents = dir.path().join("栖读.app/Contents");
+        let helper = contents.join("Resources/read-aloud/qidu-edge-tts");
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        std::fs::File::create(&helper).unwrap();
+        let cli = super::resolve_cli(None, Some(&contents.join("MacOS/qidu")), None);
+        assert_eq!(cli, helper);
+    }
+
+    #[test]
+    fn packaged_reader_finds_its_helper_without_an_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("read-aloud/qidu-edge-tts");
+        std::fs::create_dir(helper.parent().unwrap()).unwrap();
+        std::fs::write(&helper, "helper").unwrap();
+        let cli = super::resolve_cli(None, Some(&dir.path().join("qidu")), None);
+        assert_eq!(cli, helper);
+    }
+
+    #[test]
+    fn provider_passes_utf8_text_through_stdin() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("fake-edge-tts");
+        fs::write(
+            &cli,
+            "#!/bin/sh\n[ \"$1 $2 $3 $4 $5 $6\" = '--voice zh-CN-YunxiNeural --file - --no-progress --write-media' ] || exit 2\ncat > \"$7\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut audio = synthesize(&cli, "你好，世界。", Voice::Yunxi, || false).unwrap();
+        let mut bytes = Vec::new();
+        audio.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, "你好，世界。".as_bytes());
+    }
+
+    #[test]
+    fn missing_provider_gives_an_install_hint() {
+        let error = synthesize(
+            Path::new("/no-such-edge-tts-bin"),
+            "你好",
+            Voice::default(),
+            || false,
+        )
+        .unwrap_err();
+        assert!(error.contains("pipx install edge-tts"));
+    }
+
+    #[test]
+    fn ready_prefetch_is_replaced_on_voice_change_without_skipping_text() {
+        let controls = Controls::default();
+        let old = controls.selection();
+        let stale = thread::spawn(|| Ok("旧音频".to_owned()));
+        controls.set_voice(Voice::Yunxi);
+
+        let audio = current_audio(&controls, (old, Ok(stale)), |selection| {
+            Ok(thread::spawn(move || {
+                Ok(format!("{}：下一段正文", selection.voice.provider_id()))
+            }))
+        });
+        assert_eq!(audio.unwrap().unwrap().1, "zh-CN-YunxiNeural：下一段正文");
+    }
+}

@@ -69,6 +69,30 @@ const KEY: [u8; 16] = [0x37; 16];
 const WRAPPER: [u8; 16] = [0x91; 16];
 
 #[test]
+fn text_type_two_registration_challenge_is_not_encrypted_chapter_data() {
+    use hongguo_reader_demo::api::ChapterResponse;
+    let data = serde_json::json!({"content":"marker!","compress_status":0,
+        "crypt_status":2,"text_type":2});
+    assert!(matches!(
+        serde_json::from_value::<ChapterResponse>(data.clone()),
+        Ok(ChapterResponse::RegistrationRequired)
+    ));
+    for patch in [
+        serde_json::json!({"text_type":3}),
+        serde_json::json!({"compress_status":1}),
+        serde_json::json!({"key_version":42}),
+        serde_json::json!({"content":""}),
+    ] {
+        let mut malformed = data.clone();
+        malformed
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        assert!(serde_json::from_value::<ChapterResponse>(malformed).is_err());
+    }
+}
+
+#[test]
 fn observed_text_type_two_still_requires_cbc_and_inert_html_projection() {
     use hongguo_reader_demo::api::parse_chapter;
     let body = serde_json::json!({"code":0,"message":"ok","data":{

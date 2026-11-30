@@ -1,5 +1,5 @@
 //! Local metadata and reading position only. Chapter bodies never enter this schema.
-use crate::{bookstore::ListingBook, model::Book};
+use crate::{bookstore::ListingBook, model::Book, read_aloud::Voice};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Read, Write},
@@ -17,6 +17,8 @@ pub struct ReadingPosition {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SavedBook {
     pub book: Book,
+    #[serde(default)]
+    pub origin: BookOrigin,
     pub listing: Option<ListingBook>,
     pub pinned: bool,
     pub position: Option<ReadingPosition>,
@@ -26,6 +28,21 @@ pub struct SavedBook {
     pub unread_updates: Vec<String>,
     #[serde(default)]
     pub bookmarks: Vec<ReadingPosition>,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BookOrigin {
+    #[default]
+    Hongguo,
+    Local { format: LocalFormat },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalFormat {
+    Txt,
+    Epub,
+    Mobi,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -40,6 +57,8 @@ pub struct Settings {
     pub auto_load_lists: bool,
     pub auto_next_chapter: bool,
     pub shelf_sort: u8,
+    pub read_aloud_voice: Voice,
+    pub read_aloud_follow: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -49,20 +68,24 @@ impl Default for Settings {
             show_catalog: true,
             preload: true,
             line_height: 1.8,
-            text_width: 760.0,
+            text_width: 720.0,
             paragraph_gap: 12.0,
             auto_load_lists: true,
             auto_next_chapter: true,
             shelf_sort: 0,
+            read_aloud_voice: Voice::default(),
+            read_aloud_follow: true,
         }
     }
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Library {
     pub books: Vec<SavedBook>,
     pub settings: Settings,
     pub search_history: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hongguo_name: Option<String>,
     #[serde(skip)]
     path: Option<PathBuf>,
 }
@@ -75,6 +98,49 @@ pub fn data_root() -> Option<PathBuf> {
         })
 }
 impl Library {
+    pub(crate) fn storage_root(&self) -> Option<PathBuf> {
+        self.path.as_deref().and_then(std::path::Path::parent).map(std::path::Path::to_path_buf).or_else(data_root)
+    }
+    pub fn hongguo_name(&self) -> &str {
+        self.custom_hongguo_name().unwrap_or("红果")
+    }
+
+    pub fn custom_hongguo_name(&self) -> Option<&str> {
+        self.hongguo_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty() && name.chars().count() <= 80)
+    }
+
+    pub fn set_hongguo_name(&mut self, name: String) {
+        let name = name.trim();
+        if !name.is_empty() && name.chars().count() <= 80 {
+            self.hongguo_name = Some(name.into());
+        }
+    }
+
+    pub fn register_local(&mut self, book: Book, format: LocalFormat) -> bool {
+        if let Some(saved) = self
+            .books
+            .iter_mut()
+            .find(|saved| saved.book.book_id == book.book_id)
+        {
+            if matches!(saved.origin, BookOrigin::Local { .. }) {
+                saved.pinned = true;
+            }
+            return false;
+        }
+        self.books.push(SavedBook {
+            book,
+            origin: BookOrigin::Local { format },
+            listing: None,
+            pinned: true,
+            position: None,
+            catalog_ids: None,
+            unread_updates: Vec::new(),
+            bookmarks: Vec::new(),
+        });
+        true
+    }
     pub fn open(path: PathBuf) -> io::Result<Self> {
         let mut library: Self = match std::fs::File::open(&path) {
             Ok(file) => {
@@ -168,6 +234,7 @@ impl Library {
         } else {
             self.books.push(SavedBook {
                 book,
+                origin: BookOrigin::Hongguo,
                 listing,
                 pinned: false,
                 position: None,

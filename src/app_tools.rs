@@ -52,7 +52,6 @@ impl ReaderApp {
                             {
                                 self.font_size = self.library.settings.font_size;
                                 self.night = self.library.settings.night;
-                                self.show_catalog = self.library.settings.show_catalog;
                                 self.dirty = false;
                                 "备份已恢复"
                             } else {
@@ -71,7 +70,8 @@ impl ReaderApp {
     }
 
     pub(super) fn bookmark_tools(&mut self, ui: &mut egui::Ui) {
-        ui.collapsing("我的书签", |ui| {
+        ui.menu_button("书签", |ui| {
+            ui.set_max_width(320.0);
             let Some(book_id) = self.book.as_ref().map(|b| b.book_id.clone()) else {
                 return;
             };
@@ -145,27 +145,43 @@ impl ReaderApp {
         });
     }
 
-    pub(super) fn find_in_chapter(&mut self) {
+    pub(super) fn invalidate_chapter_find(&mut self) {
+        self.find_query.clear();
+        self.find_matches.clear();
+        self.find_index = 0;
+    }
+
+    pub(super) fn refresh_chapter_find(&mut self) {
         let query = self.find_text.trim();
-        if query.is_empty() {
+        if self.find_query == query {
             return;
         }
-        let positions: Vec<_> = self
-            .plaintext
-            .match_indices(query)
-            .map(|(index, _)| index)
-            .collect();
-        if positions.is_empty() {
+        self.find_query.clear();
+        self.find_query.push_str(query);
+        self.find_matches.clear();
+        self.find_index = 0;
+        if !query.is_empty() {
+            self.find_matches.extend(
+                self.plaintext
+                    .match_indices(query)
+                    .map(|(start, matched)| start..start + matched.len()),
+            );
+        }
+    }
+
+    pub(super) fn find_in_chapter(&mut self) {
+        self.refresh_chapter_find();
+        if self.find_query.is_empty() {
+            return;
+        }
+        let count = self.find_matches.len();
+        if count == 0 {
             self.local_message = Some("本章没有匹配文字".into());
             return;
         }
-        let position = positions[self.find_index % positions.len()];
-        self.find_index = self.find_index.wrapping_add(1);
-        self.restore_scroll = Some(self.reading_layout.offset((position, 0.0)));
-        self.local_message = Some(format!(
-            "找到 {} 处，当前第 {} 处",
-            positions.len(),
-            (self.find_index - 1) % positions.len() + 1
-        ));
+        let index = self.find_index;
+        self.find_index = (index + 1) % count;
+        self.restore_anchor = Some((self.find_matches[index].start, 0.0));
+        self.local_message = Some(format!("找到 {count} 处，当前第 {} 处", index + 1));
     }
 }

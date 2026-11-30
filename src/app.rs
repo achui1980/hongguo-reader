@@ -370,6 +370,37 @@ mod catalog_tests {
     }
 
     #[test]
+    fn unchanged_catalog_filter_reuses_results() {
+        let (tx, _) = std::sync::mpsc::sync_channel(1);
+        let (_, rx) = std::sync::mpsc::sync_channel(1);
+        let mut app = ReaderApp::new(WorkerHandle::from_channels(tx, rx));
+        app.chapters = vec![ChapterItem {
+            item_id: "1".into(),
+            title: "山雨".into(),
+            chapter_index: 0,
+        }];
+        app.catalog_query = "山雨".into();
+        app.refresh_catalog_filter();
+        let first = app.catalog_filter.as_ref().unwrap().1.as_ptr();
+        app.refresh_catalog_filter();
+        let (_, second) = app.catalog_filter.as_ref().unwrap();
+        assert_eq!(second, &[0]);
+        assert_eq!(first, second.as_ptr());
+
+        app.replace_chapters(vec![ChapterItem {
+            item_id: "2".into(),
+            title: "晴空".into(),
+            chapter_index: 0,
+        }]);
+        app.refresh_catalog_filter();
+        assert!(app.catalog_filter.as_ref().unwrap().1.is_empty());
+
+        app.catalog_query = "  ".into();
+        app.refresh_catalog_filter();
+        assert!(app.catalog_filter.is_none());
+    }
+
+    #[test]
     fn catalog_search_and_position_do_not_start_reading() {
         let (tx, commands) = std::sync::mpsc::sync_channel(8);
         let (_, rx) = std::sync::mpsc::sync_channel(8);
@@ -382,7 +413,8 @@ mod catalog_tests {
             })
             .collect();
         app.catalog_query = "第328章".into();
-        assert_eq!(app.catalog_matches(), vec![327]);
+        app.refresh_catalog_filter();
+        assert_eq!(app.catalog_filter.as_ref().unwrap().1, [327]);
         app.locate_chapter_number("328");
         assert!(app.catalog_query.is_empty());
         assert_eq!(app.catalog_focus, Some(327));
@@ -436,6 +468,61 @@ enum Screen {
     Reader,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DesktopScene {
+    Discover,
+    Collection,
+    Reading,
+}
+
+enum WholeBookDownload {
+    ChooseAudio {
+        folder: String,
+        input: crate::book_download::BookDownload,
+        voice: crate::read_aloud::Voice,
+    },
+    Running {
+        job: crate::book_download::Job,
+        done: usize,
+        total: usize,
+        cancelling: bool,
+    },
+    Finished(Result<Option<std::path::PathBuf>, String>),
+}
+
+impl WholeBookDownload {
+    fn start(
+        input: crate::book_download::BookDownload,
+        destination: crate::book_download::Destination,
+    ) -> Self {
+        let total = input.chapters.len();
+        match crate::book_download::Job::start(input, destination) {
+            Ok(job) => Self::Running {
+                job,
+                done: 0,
+                total,
+                cancelling: false,
+            },
+            Err(error) => Self::Finished(Err(error)),
+        }
+    }
+}
+
+enum AudioDownload {
+    Choose {
+        path: String,
+        text: String,
+        voice: crate::read_aloud::Voice,
+    },
+    Running {
+        job: crate::read_aloud::Mp3Export,
+        done: usize,
+        total: usize,
+        cancelling: bool,
+    },
+    Finished(Result<std::path::PathBuf, String>),
+}
+
 pub struct ReaderApp {
     pub browse: BrowseState,
     screen: Screen,
@@ -447,7 +534,7 @@ pub struct ReaderApp {
     covers: crate::covers::Covers,
     pub book_id_input: String,
     pub book: Option<Book>,
-    pub chapters: Vec<ChapterItem>,
+    chapters: Vec<ChapterItem>,
     pub selected_index: Option<usize>,
     pub plaintext: String,
     pub loading: Option<Stage>,
@@ -459,8 +546,15 @@ pub struct ReaderApp {
     reading_layout: crate::reading_layout::ReadingLayout,
     layout_key: Option<(u64, usize, u32, u32)>,
     reading_scroll: f32,
+    read_aloud: crate::read_aloud::ReadAloud,
+    audio_download: Option<AudioDownload>,
+    whole_book_download: Option<WholeBookDownload>,
+    download_notice: Option<String>,
     library: crate::library::Library,
     resume: Option<crate::library::ReadingPosition>,
+    read_first: bool,
+    show_quick_search: bool,
+    quick_search: String,
     restore_scroll: Option<f32>,
     restore_anchor: Option<(usize, f32)>,
     dirty: bool,
@@ -476,25 +570,72 @@ pub struct ReaderApp {
     focus_mode: bool,
     find_text: String,
     find_index: usize,
+    find_query: String,
+    find_matches: Vec<std::ops::Range<usize>>,
     backup_path: String,
     import_pending: bool,
     local_message: Option<String>,
     show_about: bool,
     trends: Option<Vec<crate::search::TrendCell>>,
     catalog_query: String,
+    catalog_filter: Option<(String, Vec<usize>)>,
     catalog_number: String,
     catalog_focus: Option<usize>,
     catalog_highlight: Option<usize>,
     catalog_message: Option<String>,
     source_screen: Screen,
+    discover_screen: Screen,
     shelf_query: String,
     shelf_favorites: bool,
     remove_candidate: Option<String>,
     update_target: Option<String>,
     update_message: Option<String>,
+    show_reader_settings: bool,
+    show_reader_find: bool,
+    imports: imports::Imports,
+    local_book: Option<crate::local_books::ParsedBook>,
 }
+#[path = "app_import.rs"]
+mod imports;
 #[path = "app_tools.rs"]
 mod tools;
+
+#[cfg(test)]
+mod local_reader_tests {
+    use super::*;
+
+    #[test]
+    fn local_import_uses_reader_without_online_worker() {
+        use crate::local_books::{ImportInput, commit_book, open_local_book, prepare_book};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("小说.txt");
+        std::fs::write(&path, "第一章 起\n甲\n第二章 续\n乙").unwrap();
+        let entry = commit_book(
+            dir.path(),
+            prepare_book(ImportInput::File(path)).unwrap(),
+            "小说".into(),
+        )
+        .unwrap();
+        let id = entry.book.book_id.clone();
+        let parsed = open_local_book(dir.path(), &id, entry.format).unwrap();
+        let (tx, requests) = std::sync::mpsc::sync_channel(4);
+        let (_events, rx) = std::sync::mpsc::channel();
+        let mut app = ReaderApp::new(WorkerHandle::from_channels(tx, rx));
+        app.library.register_local(entry.book.clone(), entry.format);
+        app.library.books[0].position = Some(crate::library::ReadingPosition {
+            item_id: parsed.chapters[0].item_id.clone(),
+            chapter_title: "第一章 起".into(),
+            scroll: 42.0,
+            text_anchor: None,
+        });
+        app.install_local_book(entry.book, parsed);
+        assert_eq!(app.restore_scroll, Some(42.0));
+        assert!(app.plaintext.contains('甲'));
+        app.navigate(Direction::Next);
+        assert!(app.plaintext.contains('乙'));
+        assert!(requests.try_recv().is_err());
+    }
+}
 impl ReaderApp {
     pub fn new(worker: WorkerHandle) -> Self {
         Self {
@@ -504,7 +645,7 @@ impl ReaderApp {
             started: false,
             font_size: 21.0,
             night: false,
-            show_catalog: true,
+            show_catalog: false,
             covers: crate::covers::Covers::default(),
             book_id_input: String::new(),
             book: None,
@@ -520,8 +661,15 @@ impl ReaderApp {
             reading_layout: Default::default(),
             layout_key: None,
             reading_scroll: 0.0,
+            read_aloud: crate::read_aloud::ReadAloud::default(),
+            audio_download: None,
+            whole_book_download: None,
+            download_notice: None,
             library: Default::default(),
             resume: None,
+            read_first: false,
+            show_quick_search: false,
+            quick_search: String::new(),
             restore_scroll: None,
             restore_anchor: None,
             dirty: false,
@@ -537,6 +685,8 @@ impl ReaderApp {
             focus_mode: false,
             find_text: String::new(),
             find_index: 0,
+            find_query: String::new(),
+            find_matches: Vec::new(),
             backup_path: crate::library::data_root()
                 .map(|p| p.join("qidu-backup.json").to_string_lossy().into_owned())
                 .unwrap_or_default(),
@@ -545,28 +695,55 @@ impl ReaderApp {
             show_about: false,
             trends: None,
             catalog_query: String::new(),
+            catalog_filter: None,
             catalog_number: String::new(),
             catalog_focus: None,
             catalog_highlight: None,
             catalog_message: None,
             source_screen: Screen::Store,
+            discover_screen: Screen::Store,
             shelf_query: String::new(),
             shelf_favorites: false,
             remove_candidate: None,
             update_target: None,
             update_message: None,
+            show_reader_settings: false,
+            show_reader_find: false,
+            imports: Default::default(),
+            local_book: None,
         }
     }
-    fn catalog_matches(&self) -> Vec<usize> {
-        let query = self.catalog_query.trim().to_lowercase();
-        self.chapters
+    pub fn chapters(&self) -> &[ChapterItem] {
+        &self.chapters
+    }
+
+    pub(crate) fn replace_chapters(&mut self, chapters: Vec<ChapterItem>) {
+        self.chapters = chapters;
+        self.catalog_filter = None;
+    }
+
+    fn refresh_catalog_filter(&mut self) {
+        let query = self.catalog_query.trim();
+        if query.is_empty() {
+            self.catalog_filter = None;
+            return;
+        }
+        let query = query.to_lowercase();
+        if self
+            .catalog_filter
+            .as_ref()
+            .is_some_and(|(cached, _)| *cached == query)
+        {
+            return;
+        }
+        let matches = self
+            .chapters
             .iter()
             .enumerate()
-            .filter(|(_, chapter)| {
-                query.is_empty() || chapter.title.to_lowercase().contains(&query)
-            })
+            .filter(|(_, chapter)| chapter.title.to_lowercase().contains(&query))
             .map(|(index, _)| index)
-            .collect()
+            .collect();
+        self.catalog_filter = Some((query, matches));
     }
     fn locate_chapter_number(&mut self, number: &str) {
         match number
@@ -621,7 +798,6 @@ impl ReaderApp {
     pub fn with_library(mut self, library: crate::library::Library) -> Self {
         self.font_size = library.settings.font_size;
         self.night = library.settings.night;
-        self.show_catalog = library.settings.show_catalog;
         self.library = library;
         self.screen = Screen::Shelf;
         self.started = true;
@@ -714,6 +890,7 @@ impl ReaderApp {
     fn search_trend(&mut self, keyword: String) {
         self.return_to_store();
         self.screen = Screen::Search;
+        self.discover_screen = Screen::Search;
         self.search_input = keyword;
         self.search();
     }
@@ -751,7 +928,60 @@ impl ReaderApp {
         self.load_book();
         self.listing = Some(listing);
     }
+    fn desktop_scene(&self) -> DesktopScene {
+        match self.screen {
+            Screen::Reader => DesktopScene::Reading,
+            Screen::Shelf => DesktopScene::Collection,
+            Screen::Detail if self.source_screen == Screen::Shelf => DesktopScene::Collection,
+            _ => DesktopScene::Discover,
+        }
+    }
+
+    fn open_discover(&mut self, screen: Screen) {
+        if self.screen == screen {
+            return;
+        }
+        self.return_to_store();
+        self.screen = screen;
+        self.discover_screen = screen;
+        if screen == Screen::Store && self.browse.books.is_empty() {
+            self.browse_more();
+        } else if screen == Screen::Trends && self.trends.is_none() {
+            self.load_trends();
+        }
+    }
+
+    fn activate_scene(&mut self, scene: DesktopScene) {
+        match scene {
+            DesktopScene::Discover => self.open_discover(self.discover_screen),
+            DesktopScene::Collection if self.screen != Screen::Shelf => {
+                self.return_to_store();
+                self.screen = Screen::Shelf;
+            }
+            DesktopScene::Reading if self.screen != Screen::Reader => {
+                if !self.plaintext.is_empty() && self.selected_index.is_some() {
+                    self.restore_scroll = Some(self.reading_scroll);
+                    self.restore_anchor = Some(self.reading_layout.anchor(self.reading_scroll));
+                    self.screen = Screen::Reader;
+                } else if let Some(id) = self
+                    .library
+                    .books
+                    .iter()
+                    .find(|entry| entry.position.is_some())
+                    .map(|entry| entry.book.book_id.clone())
+                {
+                    self.open_saved_book(&id);
+                } else {
+                    self.return_to_store();
+                    self.screen = Screen::Reader;
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn return_to_store(&mut self) {
+        self.cancel_local_open();
         self.save_local(true);
         self.generation = self.generation.saturating_add(1);
         self.worker.invalidate(self.generation);
@@ -760,6 +990,7 @@ impl ReaderApp {
         self.pending = None;
         self.retry_target = None;
         self.screen = Screen::Store;
+        self.read_first = false;
         self.update_target = None;
     }
     fn return_to_source(&mut self) {
@@ -768,13 +999,22 @@ impl ReaderApp {
         self.screen = source;
     }
     fn check_book_updates(&mut self, id: String) {
-        if self.loading.is_some() {
+        if self.loading.is_some() || id.starts_with("local:") {
             return;
         }
         self.update_message = None;
         self.update_target = Some(id.clone());
-        let command = WorkerCommand::LoadBook { book_id: id };
+        let command = WorkerCommand::RefreshBook { book_id: id };
         self.send(command.clone(), command, Stage::Catalog);
+    }
+    fn clear_reading_cache(&mut self) {
+        self.update_target = None;
+        self.update_message = None;
+        self.send(
+            WorkerCommand::ClearCache,
+            WorkerCommand::ClearCache,
+            Stage::Cache,
+        );
     }
     fn send(&mut self, command: WorkerCommand, target: WorkerCommand, stage: Stage) {
         let Some(generation) = self.generation.checked_add(1) else {
@@ -800,6 +1040,8 @@ impl ReaderApp {
         self.error = Some(error.to_string());
     }
     pub fn load_book(&mut self) {
+        self.cancel_local_open();
+        self.read_first = false;
         let id = self.book_id_input.trim();
         if !crate::identity::positive_id(id) {
             self.generation = self.generation.saturating_add(1);
@@ -810,7 +1052,10 @@ impl ReaderApp {
             return;
         }
         let command = WorkerCommand::LoadBook { book_id: id.into() };
-        if matches!(self.screen, Screen::Shelf | Screen::Search | Screen::Store) {
+        if matches!(
+            self.screen,
+            Screen::Shelf | Screen::Search | Screen::Store | Screen::Trends
+        ) {
             self.source_screen = self.screen;
         }
         self.update_target = None;
@@ -818,7 +1063,8 @@ impl ReaderApp {
         self.resume = None;
         self.listing = None;
         self.book = None;
-        self.chapters.clear();
+        self.local_book = None;
+        self.replace_chapters(Vec::new());
         self.catalog_query.clear();
         self.catalog_number.clear();
         self.catalog_focus = None;
@@ -829,7 +1075,10 @@ impl ReaderApp {
         self.send(command.clone(), command, Stage::Detail);
     }
     fn clear_text(&mut self) {
+        self.download_notice = None;
+        self.read_aloud.stop();
         self.plaintext.clear();
+        self.invalidate_chapter_find();
     }
     pub fn select_chapter(&mut self, index: usize) {
         let Some(book) = &self.book else {
@@ -838,6 +1087,23 @@ impl ReaderApp {
         let Some(chapter) = self.chapters.get(index) else {
             return;
         };
+        if let Some(local) = &self.local_book {
+            let Some(chapter) = local.chapters.get(index) else {
+                return;
+            };
+            self.read_aloud.stop();
+            self.generation = self.generation.saturating_add(1);
+            self.selected_index = Some(index);
+            self.screen = Screen::Reader;
+            self.restore_scroll = Some(0.0);
+            self.restore_anchor = None;
+            self.layout_key = None;
+            self.plaintext.clone_from(&chapter.text);
+            self.invalidate_chapter_find();
+            self.error = None;
+            self.reader_bottom = Default::default();
+            return;
+        }
         let command = WorkerCommand::LoadChapter {
             book_id: book.book_id.clone(),
             item_id: chapter.item_id.clone(),
@@ -859,6 +1125,10 @@ impl ReaderApp {
             return;
         }
         let index = adjacent(self.selected_index, self.chapters.len(), direction).unwrap();
+        if self.local_book.is_some() {
+            self.select_chapter(index);
+            return;
+        }
         let target = WorkerCommand::LoadChapter {
             book_id: self.book.as_ref().unwrap().book_id.clone(),
             item_id: self.chapters[index].item_id.clone(),
@@ -883,6 +1153,7 @@ impl ReaderApp {
                 WorkerCommand::Browse { .. } => Stage::Browse,
                 WorkerCommand::Search { .. } | WorkerCommand::SearchMore { .. } => Stage::Search,
                 WorkerCommand::LoadBook { .. } => Stage::Detail,
+                WorkerCommand::RefreshBook { .. } => Stage::Catalog,
                 _ => Stage::Chapter,
             };
             self.send(WorkerCommand::Retry, target, stage);
@@ -905,6 +1176,14 @@ impl ReaderApp {
                 continue;
             }
             match result.event {
+                WorkerEvent::CacheCleared => {
+                    if matches!(self.pending, Some(WorkerCommand::ClearCache)) {
+                        self.loading = None;
+                        self.pending = None;
+                        self.retry_target = None;
+                        self.update_message = Some("在线阅读缓存已清除。".into());
+                    }
+                }
                 WorkerEvent::TrendsLoaded { cells } => {
                     if matches!(self.pending, Some(WorkerCommand::LoadTrends)) {
                         self.trends = Some(cells);
@@ -950,7 +1229,7 @@ impl ReaderApp {
                 }
                 WorkerEvent::Progress { stage } => self.loading = Some(stage),
                 WorkerEvent::BookLoaded { book, chapters } => {
-                    if !matches!(&self.pending, Some(WorkerCommand::LoadBook { book_id }) if *book_id == book.book_id)
+                    if !matches!(&self.pending, Some(WorkerCommand::LoadBook { book_id } | WorkerCommand::RefreshBook { book_id }) if *book_id == book.book_id)
                     {
                         continue;
                     }
@@ -968,7 +1247,7 @@ impl ReaderApp {
                         continue;
                     }
                     self.book = Some(book);
-                    self.chapters = chapters;
+                    self.replace_chapters(chapters);
                     self.selected_index = None;
                     self.clear_text();
                     self.loading = None;
@@ -980,6 +1259,7 @@ impl ReaderApp {
                         self.chapters.iter().map(|c| c.item_id.clone()).collect(),
                     );
                     self.dirty = true;
+                    let read_first = std::mem::take(&mut self.read_first);
                     if let Some(position) = self.resume.take() {
                         if let Some(index) = self
                             .chapters
@@ -992,6 +1272,8 @@ impl ReaderApp {
                         } else {
                             self.error = Some("上次阅读的章节已不在目录中，请重新选择。".into());
                         }
+                    } else if read_first && !self.chapters.is_empty() {
+                        self.select_chapter(0);
                     }
                 }
                 WorkerEvent::ChapterLoaded { chapter, plaintext } => {
@@ -1004,6 +1286,7 @@ impl ReaderApp {
                         continue;
                     }
                     self.plaintext = plaintext;
+                    self.invalidate_chapter_find();
                     self.loading = None;
                     self.error = None;
                     if self.library.settings.preload {
@@ -1020,7 +1303,13 @@ impl ReaderApp {
                 }
                 WorkerEvent::Failed { stage, message } => {
                     self.loading = None;
-                    self.error = Some(format!("{}: {message}", stage.label()));
+                    if matches!(self.pending, Some(WorkerCommand::ClearCache)) {
+                        self.pending = None;
+                        self.retry_target = None;
+                        self.update_message = Some(message.to_string());
+                    } else {
+                        self.error = Some(format!("{}: {message}", stage.label()));
+                    }
                 }
             }
         }
