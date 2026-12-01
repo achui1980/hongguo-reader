@@ -1,0 +1,182 @@
+import { before, after, test } from "node:test";
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { createServer } from "vite";
+import { chromium } from "playwright";
+
+let server, browser, url;
+before(async () => {
+  server = await createServer({ root: fileURLToPath(new URL("../..", import.meta.url)), server: { host: "127.0.0.1", port: 0 } });
+  await server.listen();
+  url = server.resolvedUrls.local[0];
+  browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || "chrome" });
+});
+after(async () => { await browser?.close(); await server?.close(); });
+
+async function fixture(writable = true) {
+  const context = await browser.newContext({ viewport: { width: 1000, height: 720 } });
+  const page = await context.newPage();
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.addInitScript(({ writable }) => {
+    const text = Array.from({ length: 100 }, (_, i) => `第${i}段 甲😀乙。渡口的风吹来，一页页文字仍有自己的重量。`.repeat(3)).join("\n\n");
+    const initial = { books: [{ id: "local:test", title: "测试手记", author: "本地", pinned: true, position: null }], settings: { font_size: 22, line_height: 1.8, text_width: 720, paragraph_gap: 12, night: false, preload_ahead: 3 }, writable };
+    window.fixture = JSON.parse(localStorage.getItem("fixture") || "null") || initial;
+    window.calls = [];
+    window.failWrites = false;
+    window.pauseWrites = false;
+    window.blockedWrites = [];
+    window.releaseWrites = () => { window.pauseWrites = false; window.blockedWrites.splice(0).forEach((resolve) => resolve()); };
+    window.destroyed = false;
+    const callbacks = new Map(), listeners = new Map();
+    let callbackId = 0;
+    window.triggerClose = async () => {
+      for (const [id, handler] of [...listeners]) await callbacks.get(handler)?.({ event: "tauri://close-requested", id, payload: null });
+    };
+    window.isTauri = true;
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: (_, id) => listeners.delete(id) };
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: "main" } },
+      transformCallback: (callback) => { callbacks.set(++callbackId, callback); return callbackId; },
+      invoke: async (command, args) => {
+        window.calls.push({ command, args });
+        if (command === "plugin:event|listen") { listeners.set(args.handler, args.handler); return args.handler; }
+        if (command === "plugin:event|unlisten") return;
+        if (command === "plugin:window|destroy") { window.destroyed = true; return; }
+        if (command === "local_shelf") return structuredClone(window.fixture);
+        if (command === "local_chapter") {
+          const position = window.fixture.books[0].position;
+          const id = args.chapterId || position?.item_id || "local-chapter:0";
+          return { book_id: "local:test", book_title: "测试手记", chapter_id: id, chapter_text: text, catalog: [{ id: "local-chapter:0", title: "第一章 起点" }, { id: "local-chapter:1", title: "第二章 渡口" }], position: position?.item_id === id ? position : null };
+        }
+        if (command.startsWith("save_")) {
+          if (window.pauseWrites) await new Promise((resolve) => window.blockedWrites.push(resolve));
+          if (window.failWrites) throw new Error("fixture disk full");
+          if (command === "save_local_position") window.fixture.books[0].position = args.position;
+          else Object.assign(window.fixture.settings, args.settings);
+          localStorage.setItem("fixture", JSON.stringify(window.fixture));
+          return;
+        }
+        throw new Error(`Unexpected command: ${command}`);
+      },
+    };
+  }, { writable });
+  await page.goto(url);
+  await page.waitForLoadState("networkidle");
+  return { context, page, errors };
+}
+
+async function openBook(page) {
+  await page.getByRole("button", { name: "收藏", exact: true }).click();
+  try { await page.getByRole("button", { name: /开始阅读|继续阅读/ }).click(); }
+  catch (error) { console.error(await page.locator("body").innerText(), await page.evaluate(() => calls)); throw error; }
+  await page.getByRole("heading", { name: /第一章 起点|第二章 渡口/ }).waitFor();
+}
+
+test("scroll, immediate navigation, re-opening, preferences and failed close preserve the latest snapshot", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    assert.equal(await page.evaluate(() => calls.some(({ command }) => command.startsWith("save_"))), false, "initial shelf loading must not write defaults");
+    await openBook(page);
+    await page.locator(".workspace").evaluate((element) => { element.scrollTop = 1800; });
+    await page.waitForFunction(() => fixture.books[0].position?.text_anchor?.[0] > 100);
+    const position = await page.evaluate(() => structuredClone(fixture.books[0].position));
+    const scroll = await page.locator(".workspace").evaluate((element) => element.scrollTop);
+    await page.getByRole("button", { name: "收藏", exact: true }).click();
+    await page.getByRole("button", { name: "沉浸阅读", exact: true }).click();
+    await page.getByRole("heading", { name: "第一章 起点" }).waitFor();
+    const resumed = await page.locator(".workspace").evaluate((element) => element.scrollTop);
+    assert.ok(Math.abs(resumed - scroll) < 2, `resumed ${resumed}, expected ${scroll}`);
+    assert.ok(position.text_anchor[0] > 100);
+
+    // Wrapped text (not just blank lines) must also retain its actual visible row.
+    await page.locator(".workspace").evaluate((element) => { element.scrollTop = 2010; });
+    await page.getByRole("button", { name: "收藏", exact: true }).click();
+    await page.getByRole("button", { name: "沉浸阅读", exact: true }).click();
+    await page.getByRole("heading", { name: "第一章 起点" }).waitFor();
+    const wrapped = await page.locator(".workspace").evaluate((element) => element.scrollTop);
+    assert.ok(Math.abs(wrapped - 2010) < 2, `wrapped text resumed at ${wrapped}`);
+
+    // No throttle wait: changing chapter must flush this final position synchronously.
+    await page.locator(".workspace").evaluate((element) => { element.scrollTop = 2600; });
+    await page.keyboard.press("ArrowRight");
+    await page.getByRole("heading", { name: "第二章 渡口" }).waitFor();
+    const prior = await page.evaluate(() => calls.filter(({ command, args }) => command === "save_local_position" && args.position.item_id === "local-chapter:0").at(-1).args.position);
+    assert.ok(prior.scroll > position.scroll + 500);
+
+    await page.getByRole("button", { name: "排版" }).click();
+    await page.getByRole("slider", { name: "字号", exact: true }).fill("26");
+    await page.getByRole("slider", { name: "行距", exact: true }).fill("2.1");
+    await page.getByRole("slider", { name: "正文宽度", exact: true }).fill("800");
+    await page.getByRole("slider", { name: "段落间距", exact: true }).fill("20");
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "夜间模式" }).click();
+    await page.waitForFunction(() => fixture.settings.night && fixture.settings.font_size === 26);
+    assert.deepEqual(await page.evaluate(() => {
+      const { font_size, line_height, text_width, paragraph_gap, night } = fixture.settings;
+      return { font_size, line_height, text_width, paragraph_gap, night };
+    }), { font_size: 26, line_height: 2.1, text_width: 800, paragraph_gap: 20, night: true });
+    assert.equal(await page.evaluate(() => calls.filter(({ command }) => command === "save_reading_settings").length), 1, "slider changes should coalesce");
+    await page.reload();
+    await openBook(page);
+    await page.getByRole("heading", { name: "第二章 渡口" }).waitFor();
+    assert.equal(await page.locator("html").getAttribute("data-theme"), "night");
+
+    await page.evaluate(() => { window.failWrites = true; });
+    await page.getByRole("button", { name: "夜间模式" }).click();
+    await page.evaluate(() => window.triggerClose());
+    await page.getByRole("alert").waitFor();
+    assert.equal(await page.evaluate(() => window.destroyed), false);
+    assert.equal(await page.evaluate(() => document.body.inert), false, "failed close must restore interaction");
+    assert.equal(await page.locator(".workspace").evaluate((element) => getComputedStyle(element).overflowY), "auto");
+    await page.evaluate(() => { window.failWrites = false; });
+    await page.getByRole("button", { name: "重试", exact: true }).click();
+    await page.getByRole("alert").waitFor({ state: "hidden" });
+    await page.evaluate(() => window.triggerClose());
+    await page.waitForFunction(() => window.destroyed);
+    assert.equal(await page.evaluate(() => fixture.settings.night), false);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("slow close freezes reader input until its final snapshot is saved", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await openBook(page);
+    await page.waitForFunction(() => fixture.books[0].position !== null);
+    const workspace = page.locator(".workspace");
+    await workspace.evaluate((element) => { element.scrollTop = 1800; });
+    await page.evaluate(() => { window.pauseWrites = true; window.closeTask = window.triggerClose(); });
+    await page.waitForFunction(() => blockedWrites.length > 0);
+    const frozen = await page.evaluate(() => structuredClone(calls.filter(({ command }) => command === "save_local_position").at(-1).args.position));
+    const before = await workspace.evaluate((element) => element.scrollTop);
+    const bounds = await workspace.boundingBox();
+    await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+    await page.evaluate(() => {
+      window.wheelSeen = new Promise((resolve) => document.addEventListener("wheel", () => requestAnimationFrame(() => requestAnimationFrame(resolve)), { once: true }));
+    });
+    await page.mouse.wheel(0, 500);
+    await page.evaluate(() => wheelSeen);
+    assert.equal(await workspace.evaluate((element) => element.scrollTop), before, "pending close must not accept further scrolling");
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await page.getByRole("heading", { name: "第二章 渡口", includeHidden: true }).count(), 0, "pending close must not change chapters");
+    await page.evaluate(() => releaseWrites());
+    await page.evaluate(() => closeTask);
+    assert.equal(await page.evaluate(() => destroyed), true);
+    assert.equal(await page.evaluate(() => fixture.books[0].position.item_id), "local-chapter:0");
+    assert.deepEqual(await page.evaluate(() => fixture.books[0].position), frozen, "the frozen position and UTF-8 anchor must be fully persisted");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("a disconnected preview changes appearance without issuing any save", async () => {
+  const { context, page, errors } = await fixture(false);
+  try {
+    await page.getByRole("button", { name: "夜间模式" }).click();
+    assert.equal(await page.locator("html").getAttribute("data-theme"), "night");
+    await page.evaluate(() => window.triggerClose());
+    assert.equal(await page.evaluate(() => calls.some(({ command }) => command.startsWith("save_"))), false);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});

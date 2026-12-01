@@ -1,9 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { BookOpen, List, Moon, Sun, Type, X } from "lucide-react";
 import { Dialog, Popover } from "radix-ui";
 import { Button } from "./components/ui/button";
 import { LocalReader } from "./LocalReader";
-import { defaultReadingSettings, readChapter, readShelf, type LocalChapter, type ShelfBook } from "./local-library";
+import { defaultReadingSettings, readChapter, readShelf, savePosition, saveSettings, type LocalChapter, type Position, type ReadingSettings, type ShelfBook } from "./local-library";
+import { SaveQueue, type SaveState } from "./persistence";
 
 const scenes = [
   ["discover", "发现"],
@@ -15,6 +18,8 @@ type Scene = (typeof scenes)[number][0];
 export function App() {
   const [scene, setScene] = useState<Scene>("reader");
   const [night, setNight] = useState(false);
+  const [writable, setWritable] = useState(false);
+  const [saveState, setSaveState] = useState<SaveState>({ pending: false });
   const [settings, setSettings] = useState(defaultReadingSettings);
   const [books, setBooks] = useState<ShelfBook[]>([]);
   const [shelfState, setShelfState] = useState<{ loading: boolean; error?: string }>({ loading: true });
@@ -25,16 +30,91 @@ export function App() {
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [layoutOpen, setLayoutOpen] = useState(false);
   const shelfRequest = useRef(0);
+  const [saves] = useState(() => new SaveQueue(setSaveState));
+  const reader = useRef<{ capture: () => void }>(null);
+  const pendingSettings = useRef<ReadingSettings | undefined>(undefined);
+  const settingsTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  const flushSettings = useCallback(() => {
+    clearTimeout(settingsTimer.current);
+    const snapshot = pendingSettings.current;
+    pendingSettings.current = undefined;
+    if (snapshot) saves.enqueue("settings", () => saveSettings(snapshot));
+  }, [saves]);
+
+  function changeSettings(next: ReadingSettings) {
+    setSettings(next);
+    setNight(next.night);
+    if (!writable) return;
+    pendingSettings.current = next;
+    setSaveState((previous) => ({ ...previous, pending: true }));
+    clearTimeout(settingsTimer.current);
+    settingsTimer.current = setTimeout(flushSettings, 350);
+  }
+
+  const onPosition = useCallback((bookId: string, position: Position) => {
+    if (!writable) return;
+    saves.enqueue(`position:${bookId}`, () => savePosition(bookId, position));
+    setBooks((books) => {
+      const current = books.find((book) => book.id === bookId);
+      return current ? [{ ...current, position }, ...books.filter((book) => book.id !== bookId)] : books;
+    });
+  }, [writable, saves]);
+
+  useEffect(() => {
+    const capture = () => { reader.current?.capture(); flushSettings(); };
+    window.addEventListener("pagehide", capture);
+    const onVisibility = () => { if (document.visibilityState === "hidden") capture(); };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => { capture(); window.removeEventListener("pagehide", capture); document.removeEventListener("visibilitychange", onVisibility); };
+  }, [flushSettings]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    let closing = false;
+    let removeListener: (() => void) | undefined;
+    const window = getCurrentWindow();
+    const listener = window.onCloseRequested(async (event) => {
+      event.preventDefault();
+      if (closing) return;
+      closing = true;
+      // Snapshot only after freezing input: a slow write must not leave a window
+      // for scrolling or editing settings that would escape the final flush.
+      const wasInert = document.body.inert;
+      const viewport = document.querySelector<HTMLElement>(".workspace");
+      const overflow = viewport?.style.overflow ?? "";
+      document.body.inert = true;
+      if (viewport) viewport.style.overflow = "hidden";
+      try {
+        reader.current?.capture();
+        flushSettings();
+        await saves.flush();
+        await window.destroy();
+      } catch (error) {
+        setSaveState({ pending: true, error: String(error) });
+        closing = false;
+      } finally {
+        document.body.inert = wasInert;
+        if (viewport) viewport.style.overflow = overflow;
+      }
+    });
+    void listener.then((unlisten) => { if (active) removeListener = unlisten; else unlisten(); }).catch((error: unknown) => {
+      if (active) setSaveState({ pending: false, error: `无法保护关闭时的进度：${String(error)}` });
+    });
+    return () => { active = false; removeListener?.(); };
+  }, [saves, flushSettings]);
 
   async function loadShelf() {
     const requestId = ++shelfRequest.current;
     setShelfState({ loading: true });
     try {
-      const { books, settings } = await readShelf();
+      const { books, settings, writable } = await readShelf();
       if (shelfRequest.current !== requestId) return;
       setBooks(books);
       setSettings(settings);
       setNight(settings.night);
+      setWritable(writable);
       setShelfState({ loading: false });
     } catch (error) {
       if (shelfRequest.current === requestId) setShelfState({ loading: false, error: String(error) });
@@ -49,12 +129,12 @@ export function App() {
   useEffect(() => {
     if (!request) return;
     let current = true;
-    readChapter(request.bookId, request.chapterId).then(
+    saves.flush().then(() => readChapter(request.bookId, request.chapterId)).then(
       (chapter) => { if (current) setResult({ request, chapter }); },
       (error: unknown) => { if (current) setResult({ request, error: String(error) }); },
     );
     return () => { current = false; };
-  }, [request]);
+  }, [request, saves]);
 
   const chapter = result?.request === request ? result?.chapter : undefined;
   const chapterError = result?.request === request ? result?.error : undefined;
@@ -68,6 +148,7 @@ export function App() {
   useEffect(() => {
     if (!reading || catalogOpen || layoutOpen) return;
     function onKey(event: KeyboardEvent) {
+      if (document.body.inert) return;
       if (!chapter || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       if (event.target instanceof Element && event.target.closest("button, a, input, select, textarea, [contenteditable]")) return;
       if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
@@ -92,7 +173,10 @@ export function App() {
         <div className="brand"><BookOpen aria-hidden="true" />栖读</div>
         <nav className="scene-navigation" aria-label="主导航">
           {scenes.map(([id, label]) => (
-            <Button key={id} variant="ghost" aria-pressed={scene === id} onClick={() => setScene(id)}>
+            <Button key={id} variant="ghost" aria-pressed={scene === id} onClick={() => {
+              if (id === "reader" && scene !== "reader" && request) setRequest({ ...request });
+              setScene(id);
+            }}>
               {label}
             </Button>
           ))}
@@ -115,19 +199,26 @@ export function App() {
               <Popover.Trigger asChild><Button aria-label="排版" title="排版" size="icon" variant="ghost"><Type /></Button></Popover.Trigger>
               <Popover.Portal><Popover.Content className="layout-panel" align="end" sideOffset={10}>
                 <label>字号 <output>{settings.font_size}px</output>
-                  <input aria-label="字号" type="range" min="16" max="28" value={settings.font_size} onChange={(event) => setSettings({ ...settings, font_size: event.target.valueAsNumber })} />
+                  <input aria-label="字号" type="range" min="16" max="28" value={settings.font_size} onChange={(event) => changeSettings({ ...settings, font_size: event.target.valueAsNumber })} />
                 </label>
+                {([
+                  ["line_height", "行距", 1.3, 2.4, 0.1],
+                  ["text_width", "正文宽度", 400, 1000, 20],
+                  ["paragraph_gap", "段落间距", 0, 32, 1],
+                ] as const).map(([field, label, min, max, step]) => <label key={field}>{label} <output>{settings[field]}</output>
+                  <input aria-label={label} type="range" min={min} max={max} step={step} value={settings[field]} onChange={(event) => changeSettings({ ...settings, [field]: event.target.valueAsNumber })} />
+                </label>)}
               </Popover.Content></Popover.Portal>
             </Popover.Root>
           </>}
-          <Button aria-label="夜间模式" aria-pressed={night} size="icon" variant="ghost" onClick={() => setNight(!night)}>
+          <Button aria-label="夜间模式" aria-pressed={night} size="icon" variant="ghost" onClick={() => changeSettings({ ...settings, night: !night })}>
             {night ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
           </Button>
         </div>
       </header>
 
       <main className="workspace" key={scene}>
-        {reading ? <LocalReader chapter={chapter} settings={settings} onSelect={selectChapter} /> : scene === "reader" && request ? (
+        {reading ? <LocalReader key={`${chapter.book_id}/${chapter.chapter_id}`} ref={reader} chapter={chapter} settings={settings} onSelect={selectChapter} onPosition={onPosition} /> : scene === "reader" && request ? (
           <section className="empty-scene" aria-busy={!chapterError}>
             <h1>{chapterError ? "章节加载失败" : "正在读取章节"}</h1>
             {chapterError && <><p role="alert">{chapterError}</p><Button onClick={() => setRequest({ ...request })}>重试</Button></>}
@@ -149,7 +240,7 @@ export function App() {
           </article>
         ) : scene === "collection" ? (
           <section className="empty-scene shelf">
-            <p className="eyebrow">本地书库 · 只读预览</p>
+            <p className="eyebrow">本地书库 · 独立副本</p>
             <h1>我的收藏</h1>
             <div className="shelf-filters">
               <Button variant="ghost" aria-pressed={collection === "pinned"} onClick={() => setCollection("pinned")}>收藏</Button>
@@ -170,7 +261,10 @@ export function App() {
           </section>
         )}
       </main>
-      <footer className="status"><span>栖读 · 桌面开发预览</span><span>{reading ? "本地阅读 · 只读" : scene === "reader" && !request ? "示例章节" : "独立预览"}</span></footer>
+      <footer className="status"><span>栖读 · 桌面开发预览</span>
+        {saveState.error ? <span role="alert" className="save-error" title={saveState.error}>保存失败，进度尚未落盘 <button onClick={() => { flushSettings(); void saves.retry().catch(() => {}); }}>重试</button></span>
+          : <span role="status">{writable ? saveState.pending ? "正在保存到副本…" : "已连接副本 · 更改自动保存" : "未连接书库 · 设置仅当前会话"}</span>}
+      </footer>
     </div>
   );
 }

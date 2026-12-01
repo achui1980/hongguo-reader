@@ -4,6 +4,7 @@
 )]
 
 mod local_reader;
+mod preview_store;
 
 fn main() {
     use tauri::Manager;
@@ -23,7 +24,9 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             local_reader::local_shelf,
-            local_reader::local_chapter
+            local_reader::local_chapter,
+            local_reader::save_local_position,
+            local_reader::save_reading_settings
         ])
         .run(tauri::generate_context!())
         .expect("could not start the Qidu desktop preview");

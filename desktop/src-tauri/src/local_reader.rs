@@ -63,12 +63,126 @@ mod tests {
         );
         assert!(PreviewLibrary::open(Some(directory.path()), &[directory.path().into()]).is_err());
     }
+
+    fn fixture() -> (tempfile::TempDir, String) {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("sample.txt");
+        std::fs::write(
+            &source,
+            "第一章 起点\n\n甲😀乙。\n\n第二章 渡口\n\n后来。\n",
+        )
+        .unwrap();
+        let imported = commit_book(
+            directory.path(),
+            prepare_book(ImportInput::File(source)).unwrap(),
+            "手记".into(),
+        )
+        .unwrap();
+        let id = imported.book.book_id.clone();
+        let mut library = Library::open(directory.path().join("library.json")).unwrap();
+        library.register_local(imported.book, imported.format);
+        library.save().unwrap();
+        (directory, id)
+    }
+
+    #[test]
+    fn progress_and_preferences_survive_reopening_without_losing_newer_data() {
+        use serde_json::{Value, json};
+        let (directory, id) = fixture();
+        let path = directory.path().join("library.json");
+        let mut raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        raw["reading_stats"] = json!({"minutes":42});
+        raw["settings"]["ai"] = json!({"enabled":false});
+        raw["books"][0]["group"] = json!("稍后读");
+        raw["books"][0]["read_chapters"] = json!(["older"]);
+        raw["books"][0]["unread_updates"] = json!(["local-chapter:0", "local-chapter:1"]);
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let reader = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
+        reader
+            .save_position(
+                &id,
+                ReadingPosition {
+                    item_id: "local-chapter:0".into(),
+                    chapter_title: "not trusted".into(),
+                    scroll: 15.0,
+                    text_anchor: Some((3, 0.5)),
+                },
+            )
+            .unwrap();
+        reader.save_settings(preferences()).unwrap();
+        drop(reader);
+        let reader = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
+        let shelf = reader.shelf().unwrap();
+        assert_eq!(shelf.settings.font_size, 24.0);
+        assert!(shelf.settings.night);
+        let position = reader.read(&id, None).unwrap().position.unwrap();
+        assert_eq!(position.chapter_title, "第一章 起点");
+        assert_eq!(position.text_anchor, Some((3, 0.5)));
+        let raw: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(raw["reading_stats"], json!({"minutes":42}));
+        assert_eq!(raw["settings"]["ai"], json!({"enabled":false}));
+        assert_eq!(raw["books"][0]["group"], "稍后读");
+        assert_eq!(raw["books"][0]["read_chapters"], json!(["older"]));
+        assert_eq!(
+            raw["books"][0]["unread_updates"],
+            json!(["local-chapter:1"])
+        );
+    }
+
+    fn preferences() -> ReadingPreferences {
+        ReadingPreferences {
+            font_size: 24.0,
+            line_height: 2.0,
+            text_width: 800.0,
+            paragraph_gap: 16.0,
+            night: true,
+        }
+    }
+
+    #[test]
+    fn invalid_progress_and_preferences_never_change_the_library() {
+        let (directory, id) = fixture();
+        let file = directory.path().join("library.json");
+        let original = std::fs::read(&file).unwrap();
+        let reader = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
+        for (book, chapter, anchor) in [
+            (&id[..], "unknown", Some((0, 0.0))),
+            ("unknown", "local-chapter:1", None),
+            (&id, "local-chapter:1", Some((4, 0.0))),
+            (&id, "local-chapter:1", Some((9999, 0.0))),
+            (&id, "local-chapter:1", Some((0, 2.0))),
+        ] {
+            assert!(
+                reader
+                    .save_position(
+                        book,
+                        ReadingPosition {
+                            item_id: chapter.into(),
+                            chapter_title: "".into(),
+                            scroll: 0.0,
+                            text_anchor: anchor
+                        }
+                    )
+                    .is_err()
+            );
+        }
+        let mut invalid = preferences();
+        invalid.font_size = 100.0;
+        assert!(reader.save_settings(invalid).is_err());
+        assert_eq!(std::fs::read(file).unwrap(), original);
+        assert!(
+            PreviewLibrary::open(None, &[])
+                .unwrap()
+                .save_settings(preferences())
+                .is_err()
+        );
+    }
 }
 use hongguo_reader_demo::{
     library::{BookOrigin, Library, ReadingPosition, Settings},
     local_books::{ParsedBook, open_local_book},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     sync::Mutex,
@@ -77,6 +191,17 @@ use std::{
 pub struct PreviewLibrary {
     root: Option<PathBuf>,
     parsed: Mutex<Option<(String, ParsedBook)>>,
+    store: Option<crate::preview_store::PreviewStore>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadingPreferences {
+    font_size: f32,
+    line_height: f32,
+    text_width: f32,
+    paragraph_gap: f32,
+    night: bool,
 }
 
 #[derive(Serialize)]
@@ -92,6 +217,7 @@ pub struct ShelfBook {
 pub struct Shelf {
     books: Vec<ShelfBook>,
     settings: Settings,
+    writable: bool,
 }
 
 #[derive(Serialize)]
@@ -111,6 +237,79 @@ pub struct ReaderChapter {
 }
 
 impl PreviewLibrary {
+    fn save_position(&self, id: &str, mut position: ReadingPosition) -> Result<(), String> {
+        let chapter = self.read(id, Some(&position.item_id))?;
+        if !position.scroll.is_finite() || position.scroll < 0.0 {
+            return Err("无效的滚动位置".into());
+        }
+        if let Some((offset, fraction)) = position.text_anchor {
+            if !chapter.chapter_text.is_char_boundary(offset)
+                || !fraction.is_finite()
+                || !(0.0..=1.0).contains(&fraction)
+            {
+                return Err("无效的正文位置".into());
+            }
+        }
+        position.chapter_title = chapter
+            .catalog
+            .iter()
+            .find(|c| c.id == position.item_id)
+            .ok_or("找不到章节")?
+            .title
+            .clone();
+        let patch = serde_json::to_value(&position).map_err(|e| e.to_string())?;
+        self.store
+            .as_ref()
+            .ok_or("尚未连接预览书库")?
+            .update(|raw| {
+                let books = raw["books"].as_array_mut().ok_or("书库中没有找到这本书")?;
+                let index = books
+                    .iter()
+                    .position(|b| b["book"]["book_id"].as_str() == Some(id))
+                    .ok_or("书库中没有找到这本书")?;
+                let mut book = books.remove(index);
+                if book["position"].is_null() {
+                    book["position"] = serde_json::json!({});
+                }
+                book["position"]
+                    .as_object_mut()
+                    .ok_or("无效的阅读位置")?
+                    .extend(patch.as_object().unwrap().clone());
+                if let Some(unread) = book["unread_updates"].as_array_mut() {
+                    unread.retain(|v| v.as_str() != Some(&position.item_id));
+                }
+                books.insert(0, book);
+                Ok(())
+            })
+    }
+
+    fn save_settings(&self, settings: ReadingPreferences) -> Result<(), String> {
+        for (value, min, max) in [
+            (settings.font_size, 16.0, 28.0),
+            (settings.line_height, 1.3, 2.4),
+            (settings.text_width, 400.0, 1000.0),
+            (settings.paragraph_gap, 0.0, 32.0),
+        ] {
+            if !value.is_finite() || !(min..=max).contains(&value) {
+                return Err("排版设置超出允许范围".into());
+            }
+        }
+        let patch = serde_json::to_value(settings).map_err(|e| e.to_string())?;
+        self.store
+            .as_ref()
+            .ok_or("尚未连接预览书库")?
+            .update(|raw| {
+                if raw["settings"].is_null() {
+                    raw["settings"] = serde_json::json!({});
+                }
+                raw["settings"]
+                    .as_object_mut()
+                    .ok_or("无效的排版设置")?
+                    .extend(patch.as_object().unwrap().clone());
+                Ok(())
+            })
+    }
+
     pub fn open(root: Option<&Path>, active: &[PathBuf]) -> Result<Self, String> {
         let root = root
             .map(|path| {
@@ -129,9 +328,14 @@ impl PreviewLibrary {
                 }
             }
         }
+        let store = root
+            .as_deref()
+            .map(crate::preview_store::PreviewStore::open)
+            .transpose()?;
         Ok(Self {
             root,
             parsed: Mutex::default(),
+            store,
         })
     }
 
@@ -160,6 +364,7 @@ impl PreviewLibrary {
         Ok(Shelf {
             books,
             settings: library.settings,
+            writable: self.store.is_some(),
         })
     }
 
@@ -229,6 +434,29 @@ pub async fn local_chapter(
 ) -> Result<ReaderChapter, String> {
     let library = state.inner().clone()?;
     tauri::async_runtime::spawn_blocking(move || library.read(&book_id, chapter_id.as_deref()))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_local_position(
+    state: tauri::State<'_, Result<std::sync::Arc<PreviewLibrary>, String>>,
+    book_id: String,
+    position: ReadingPosition,
+) -> Result<(), String> {
+    let library = state.inner().clone()?;
+    tauri::async_runtime::spawn_blocking(move || library.save_position(&book_id, position))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_reading_settings(
+    state: tauri::State<'_, Result<std::sync::Arc<PreviewLibrary>, String>>,
+    settings: ReadingPreferences,
+) -> Result<(), String> {
+    let library = state.inner().clone()?;
+    tauri::async_runtime::spawn_blocking(move || library.save_settings(settings))
         .await
         .map_err(|error| error.to_string())?
 }

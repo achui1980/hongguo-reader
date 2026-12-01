@@ -1,19 +1,35 @@
-import { useLayoutEffect, useRef } from "react";
+import { useImperativeHandle, useLayoutEffect, useRef, type Ref } from "react";
 import { Button } from "./components/ui/button";
-import type { LocalChapter, ReadingSettings } from "./local-library";
+import type { LocalChapter, Position, ReadingSettings } from "./local-library";
+import { utf16Offset, visiblePosition } from "./reading-position";
 
 type Props = {
   chapter: LocalChapter;
   settings: ReadingSettings;
   onSelect: (id: string) => void;
+  onPosition: (bookId: string, position: Position) => void;
+  ref?: Ref<{ capture: () => void }>;
 };
 
-export function LocalReader({ chapter, settings, onSelect }: Props) {
+export function LocalReader({ chapter, settings, onSelect, onPosition, ref }: Props) {
   const text = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const layout = useRef(settings);
   const index = chapter.catalog.findIndex(({ id }) => id === chapter.chapter_id);
   const title = chapter.catalog[index]?.title;
+  const report = useRef(onPosition);
+  useLayoutEffect(() => { report.current = onPosition; }, [onPosition]);
+
+  function capture() {
+    const body = text.current;
+    const viewport = body?.closest(".workspace");
+    if (!body || !viewport) return;
+    report.current(chapter.book_id, {
+      item_id: chapter.chapter_id, chapter_title: title,
+      ...visiblePosition(body, viewport, layout.current.font_size * layout.current.line_height),
+    });
+  }
+  useImperativeHandle(ref, () => ({ capture }));
 
   useLayoutEffect(() => { layout.current = settings; }, [settings]);
 
@@ -34,7 +50,6 @@ export function LocalReader({ chapter, settings, onSelect }: Props) {
     }
     // Legacy anchors are UTF-8 byte offsets; DOM Range uses UTF-16 offsets.
     const encoder = new TextEncoder();
-    const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
     let remaining = anchor[0];
     for (const paragraph of body.children) {
       const content = paragraph.firstChild;
@@ -43,7 +58,7 @@ export function LocalReader({ chapter, settings, onSelect }: Props) {
         remaining -= bytes.length + 1;
         continue;
       }
-      const offset = Math.min(decoder.decode(bytes.subarray(0, remaining)).length, paragraph.textContent.length);
+      const offset = utf16Offset(paragraph.textContent, remaining);
       const range = document.createRange();
       if (content) {
         range.setStart(content, offset);
@@ -54,6 +69,20 @@ export function LocalReader({ chapter, settings, onSelect }: Props) {
       viewport.scrollTop = top - viewport.getBoundingClientRect().top + anchor[1] * font_size * line_height;
       break;
     }
+  }, [chapter]);
+
+  useLayoutEffect(() => {
+    const viewport = text.current?.closest(".workspace");
+    if (!viewport) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const save = () => { clearTimeout(timer); timer = undefined; capture(); };
+    const onScroll = () => {
+      // A periodic trailing snapshot also saves during continuous scrolling.
+      if (!timer) timer = setTimeout(save, 700);
+    };
+    viewport.addEventListener("scroll", onScroll, { passive: true });
+    capture();
+    return () => { viewport.removeEventListener("scroll", onScroll); save(); };
   }, [chapter]);
 
   const previous = chapter.catalog[index - 1];

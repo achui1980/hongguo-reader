@@ -1,6 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 
-type Position = {
+export type Position = {
   item_id: string;
   chapter_title: string;
   scroll: number;
@@ -41,8 +41,18 @@ export const defaultReadingSettings: ReadingSettings = {
 };
 
 export async function readShelf() {
-  if (!isTauri()) return { books: [], settings: defaultReadingSettings };
-  return invoke<{ books: ShelfBook[]; settings: ReadingSettings }>("local_shelf");
+  if (!isTauri()) return { books: [], settings: defaultReadingSettings, writable: false };
+  return invoke<{ books: ShelfBook[]; settings: ReadingSettings; writable: boolean }>("local_shelf");
+}
+
+export function savePosition(bookId: string, position: Position) {
+  return invoke<void>("save_local_position", { bookId, position });
+}
+
+export function saveSettings(settings: ReadingSettings) {
+  // Shelf responses also include legacy preferences: send only this command's contract.
+  const { font_size, line_height, text_width, paragraph_gap, night } = settings;
+  return invoke<void>("save_reading_settings", { settings: { font_size, line_height, text_width, paragraph_gap, night } });
 }
 
 export function readChapter(bookId: string, chapterId?: string) {

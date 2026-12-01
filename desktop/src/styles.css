@@ -69,9 +69,14 @@
 .catalog-panel [aria-current="true"] { background: var(--tint); color: var(--forest); }
 .layout-panel { border: 1px solid var(--line); border-radius: 10px; padding: 14px; background: var(--shell); box-shadow: 0 5px 16px rgb(0 0 0 / .12); }
 .layout-panel label { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
+.layout-panel label + label { margin-top: 16px; }
 .layout-panel input { grid-column: 1 / -1; accent-color: var(--forest); }
 .empty-scene > p:not(.eyebrow) { margin: 10px 0 24px; color: var(--soft); }
 .status { display: flex; justify-content: space-between; gap: 8px; padding: 8px 24px; border-top: 1px solid var(--line); }
+.save-error { color: #b24930; }
+:root[data-theme="night"] .save-error { color: #ffb29c; }
+.save-error button { margin-left: 8px; text-decoration: underline; cursor: pointer; }
+.save-error button:focus-visible { outline: 2px solid var(--forest); outline-offset: 3px; }
 
 @media (max-width: 620px) {
   .toolbar, .status { padding-inline: 12px; }
