@@ -62,7 +62,7 @@ export function Bookmarks({ chapter, open, onOpenChange, writable, saves, snapsh
       <Dialog.Content className="catalog-panel bookmarks-panel" aria-describedby={undefined} onCloseAutoFocus={(event) => { if (jumping.current) event.preventDefault(); }}>
         <header><Dialog.Title>书签</Dialog.Title><Dialog.Close asChild><Button aria-label="关闭书签" size="icon" variant="ghost"><X /></Button></Dialog.Close></header>
         <Button disabled={!writable || loading || saving || !chapter.chapter_text} onClick={() => edit(snapshot(), false)}>添加当前位置书签</Button>
-        <p className="bookmark-hint">{saving ? "正在保存；失败时可在底部重试" : "保存到书库副本 · 最多 200 条"}</p>
+        <p className="bookmark-hint">{saving ? "正在保存；失败时可在底部重试" : "保存到当前书库 · 最多 200 条"}</p>
         {error && <p role="alert" className="save-error">{error}</p>}
         {loading ? <p role="status">正在读取书签…</p> : error && !saving ? <Button variant="ghost" onClick={() => setReload((n) => n + 1)}>重新读取书签</Button> : !marks.length ? <p>暂无书签</p> : null}
         <ol>{marks.map((mark, index) => <li key={`${mark.item_id}/${JSON.stringify(mark.text_anchor)}/${index}`}>

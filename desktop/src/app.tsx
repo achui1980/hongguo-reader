@@ -239,8 +239,8 @@ export function App() {
             <Button ref={findButton} aria-label="查找" title="查找 (⌘/Ctrl+F)" size="icon" variant="ghost" aria-pressed={findOpen} onClick={() => {
               if (findOpen) closeFind(); else { setFindOpen(true); setFindFocus((value) => value + 1); }
             }}><Search /></Button>
-            {(chapter.origin ?? request?.origin) !== "hongguo" && <Bookmarks key={chapter.book_id} chapter={chapter} open={bookmarksOpen} onOpenChange={setBookmarksOpen} writable={writable} saves={saves}
-              snapshot={() => reader.current?.capture()} onJump={(position) => { setFindTarget(undefined); setRequest({ bookId: chapter.book_id, origin: "local", chapterId: position.item_id, position }); }} />}
+            <Bookmarks key={chapter.book_id} chapter={chapter} open={bookmarksOpen} onOpenChange={setBookmarksOpen} writable={writable} saves={saves}
+              snapshot={() => reader.current?.capture()} onJump={(position) => { setFindTarget(undefined); setRequest({ bookId: chapter.book_id, origin: chapter.origin ?? request?.origin, chapterId: position.item_id, position }); }} />
             <Dialog.Root open={catalogOpen} onOpenChange={setCatalogOpen}>
               <Dialog.Trigger asChild><Button aria-label="目录" title="目录" size="icon" variant="ghost"><List /></Button></Dialog.Trigger>
               <Dialog.Portal>

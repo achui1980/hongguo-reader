@@ -79,16 +79,17 @@ async function fixture(writable = true) {
           if (window.pauseFind) return new Promise((resolve) => window.findJobs.push(() => resolve(report)));
           return report;
         }
-        if (command === "local_bookmarks") return structuredClone(window.fixture.books[0].bookmarks);
+        if (command === "local_bookmarks") return structuredClone(window.fixture.books.find((item) => item.id === args.bookId)?.bookmarks ?? []);
         if (command === "edit_local_bookmark") {
           if (window.failBookmarkWrites) throw new Error("fixture bookmark disk full");
-          let marks = window.fixture.books[0].bookmarks;
+          const book = window.fixture.books.find((item) => item.id === args.bookId);
+          let marks = book.bookmarks ?? [];
           const same = (mark) => mark.item_id === args.position.item_id && JSON.stringify(mark.text_anchor) === JSON.stringify(args.position.text_anchor);
           if (args.remove) marks = marks.filter((mark) => !same(mark));
           else if (!marks.some(same)) marks.push(args.position);
-          window.fixture.books[0].bookmarks = marks.slice(-200);
+          book.bookmarks = marks.slice(-200);
           localStorage.setItem("fixture", JSON.stringify(window.fixture));
-          return structuredClone(window.fixture.books[0].bookmarks);
+          return structuredClone(book.bookmarks);
         }
         if (command === "local_chapter") {
           const position = window.fixture.books.find((item) => item.id === args.bookId)?.position;
@@ -672,7 +673,7 @@ test("Hongguo search, pagination, detail, online reading, pinning and shelf resu
 
     await page.getByRole("button", { name: "开始阅读" }).click();
     await page.getByRole("heading", { name: "第一章 雾起" }).waitFor();
-    assert.equal(await page.getByRole("button", { name: "书签", exact: true }).count(), 0, "unimplemented online bookmarks must not appear");
+    assert.equal(await page.getByRole("button", { name: "书签", exact: true }).count(), 1);
     await page.keyboard.press("ControlOrMeta+f");
     assert.equal(await page.getByRole("button", { name: "跨章节", exact: true }).count(), 0, "unimplemented online whole-book search must not appear");
     await page.keyboard.press("Escape");
@@ -701,4 +702,49 @@ test("Hongguo search, pagination, detail, online reading, pinning and shelf resu
     assert.equal(await page.evaluate(() => calls.some(({ command }) => command === "save_online_position")), true);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
+});
+
+test("online bookmarks read legacy marks, jump across chapters, isolate books and retry failed deletion", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await page.evaluate(() => {
+      fixture.books.push({ id:"100",title:"渡江录",author:"林舟",pinned:true,origin:"hongguo",position:null,
+        bookmarks:[{item_id:"11",chapter_title:"第二章 归舟",scroll:0,text_anchor:[0,0]}] });
+      localStorage.setItem("fixture", JSON.stringify(fixture));
+    });
+    await page.reload();
+    await page.getByRole("button", {name:"开始阅读《渡江录》"}).click();
+    await page.getByRole("heading", {name:"第一章 雾起"}).waitFor();
+    const workspace = page.locator(".workspace"), panel = page.getByRole("dialog", {name:"书签",exact:true});
+    await workspace.evaluate((element) => {element.scrollTop = 2010;});
+    await page.getByRole("button", {name:"书签",exact:true}).click();
+    await panel.getByRole("button", {name:/跳转书签 1：第二章 归舟/}).waitFor();
+    await panel.getByRole("button", {name:"添加当前位置书签"}).click();
+    await panel.getByRole("button", {name:/跳转书签 2：第一章 雾起/}).waitFor();
+    await panel.getByRole("button", {name:"添加当前位置书签"}).click();
+    await page.waitForFunction(() => [...document.querySelectorAll(".bookmarks-panel button")].find((b) => b.textContent === "添加当前位置书签")?.disabled === false);
+    assert.equal(await page.evaluate(() => fixture.books.find((b) => b.id === "100").bookmarks.length), 2);
+    await panel.getByRole("button", {name:/跳转书签 1：第二章 归舟/}).click();
+    await page.getByRole("heading", {name:"第二章 归舟"}).waitFor();
+    await page.getByRole("button", {name:"书签",exact:true}).click();
+    await panel.getByRole("button", {name:/跳转书签 2：第一章 雾起/}).click();
+    await page.getByRole("heading", {name:"第一章 雾起"}).waitFor();
+    assert.ok(Math.abs(await workspace.evaluate((element) => element.scrollTop) - 2010) < 3);
+    await page.reload();
+    await page.getByRole("button", {name:"继续阅读《渡江录》"}).click();
+    await page.getByRole("heading", {name:"第一章 雾起"}).waitFor();
+    await page.setViewportSize({width:520,height:720});
+    await page.getByRole("button", {name:"书签",exact:true}).click();
+    await panel.getByRole("button", {name:/跳转书签 2/}).waitFor();
+    await page.evaluate(() => {window.failBookmarkWrites = true;});
+    await panel.getByRole("button", {name:"删除书签 1",exact:true}).click();
+    await page.getByRole("alert").first().waitFor();
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => {window.failBookmarkWrites = false;});
+    await page.getByRole("button", {name:"重试",exact:true}).click();
+    await page.waitForFunction(() => fixture.books.find((b) => b.id === "100").bookmarks.length === 1);
+    assert.equal(await page.evaluate(() => fixture.books.find((b) => b.id === "local:test").bookmarks.length), 0);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    assert.deepEqual(errors, []);
+  } finally {await context.close();}
 });

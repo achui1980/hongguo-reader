@@ -16,22 +16,16 @@ fn normalized_anchor(anchor: Option<(usize, f32)>) -> Option<(usize, f32)> {
 }
 
 impl PreviewLibrary {
-    fn bookmarks(&self, id: &str) -> Result<Vec<ReadingPosition>, String> {
+    pub(super) fn bookmarks(&self, id: &str) -> Result<Vec<ReadingPosition>, String> {
         self.library()?
             .books
             .into_iter()
-            .find(|b| {
-                b.book.book_id == id
-                    && matches!(
-                        b.origin,
-                        hongguo_reader_demo::library::BookOrigin::Local { .. }
-                    )
-            })
+            .find(|b| b.book.book_id == id)
             .map(|b| b.bookmarks)
-            .ok_or_else(|| "书库中没有找到这本本地书籍".into())
+            .ok_or_else(|| "书库中没有找到这本书".into())
     }
 
-    fn edit_bookmark(
+    pub(super) fn edit_bookmark(
         &self,
         id: &str,
         position: ReadingPosition,
@@ -41,7 +35,21 @@ impl PreviewLibrary {
         let position = if remove {
             position
         } else {
-            self.validated_position(id, position)?
+            let origin = self
+                .library()?
+                .books
+                .into_iter()
+                .find(|b| b.book.book_id == id)
+                .ok_or("书库中没有找到这本书")?
+                .origin;
+            match origin {
+                hongguo_reader_demo::library::BookOrigin::Local { .. } => {
+                    self.validated_position(id, position)?
+                }
+                hongguo_reader_demo::library::BookOrigin::Hongguo => {
+                    self.validated_online_position(id, position)?
+                }
+            }
         };
         let mut result: Vec<ReadingPosition> = Vec::new();
         self.store

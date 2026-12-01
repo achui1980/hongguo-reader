@@ -553,16 +553,15 @@ impl PreviewLibrary {
         Ok(pinned)
     }
 
-    pub fn save_online_position(
+    fn online_position_snapshot(
         &self,
         book_id: &str,
         mut position: ReadingPosition,
-    ) -> Result<(), String> {
+    ) -> Result<(Book, Option<ListingBook>, ReadingPosition), String> {
         if !position.scroll.is_finite() || position.scroll < 0.0 {
             return Err("无效的滚动位置".into());
         }
-        let store = self.store.as_ref().ok_or("尚未连接预览书库")?;
-        let (book, listing, patch) = {
+        {
             let memory = self
                 .online
                 .memory
@@ -587,13 +586,31 @@ impl PreviewLibrary {
                 .ok_or("找不到章节")?
                 .title
                 .clone();
-            let patch = serde_json::to_value(&position).map_err(|error| error.to_string())?;
-            (
+            Ok((
                 loaded_book.clone(),
                 memory.listings.get(book_id).cloned(),
-                patch,
-            )
-        };
+                position,
+            ))
+        }
+    }
+
+    pub(super) fn validated_online_position(
+        &self,
+        book_id: &str,
+        position: ReadingPosition,
+    ) -> Result<ReadingPosition, String> {
+        self.online_position_snapshot(book_id, position)
+            .map(|(_, _, position)| position)
+    }
+
+    pub fn save_online_position(
+        &self,
+        book_id: &str,
+        position: ReadingPosition,
+    ) -> Result<(), String> {
+        let store = self.store.as_ref().ok_or("尚未连接预览书库")?;
+        let (book, listing, position) = self.online_position_snapshot(book_id, position)?;
+        let patch = serde_json::to_value(&position).map_err(|error| error.to_string())?;
         store.update(|raw| {
             let index = upsert_online_book(raw, &book, listing.as_ref(), None)?;
             let books = ensure_array(raw, "books")?;
@@ -693,6 +710,169 @@ mod tests {
     };
     use serde_json::{Value, json};
     use std::{sync::mpsc, thread};
+
+    #[test]
+    fn online_bookmarks_preserve_legacy_records_and_validate_loaded_text_without_network() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("library.json");
+        let old = json!({"item_id":"gone", "chapter_title":"旧章节", "scroll":0.0,
+            "text_anchor":[0,0.0], "note":"保留旧书签字段"});
+        let original = json!({"reading_stats":{"minutes":42}, "books":[{
+            "book":{"book_id":"100","book_name":"渡江录","author":"林舟"},
+            "origin":{"kind":"hongguo"}, "group":"追更", "pinned":true,
+            "position":{"item_id":"11","chapter_title":"归舟","scroll":12.0,"text_anchor":[0,0.0]},
+            "bookmarks":[old.clone()]
+        }]});
+        std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        let preview = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
+        assert_eq!(preview.bookmarks("100").unwrap()[0].item_id, "gone");
+        let position = ReadingPosition {
+            item_id: "10".into(),
+            chapter_title: "untrusted".into(),
+            scroll: 42.0,
+            text_anchor: Some((3, 0.5)),
+        };
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            preview
+                .edit_bookmark("100", position.clone(), false)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        {
+            let mut memory = preview.online.memory.lock().unwrap();
+            memory.books.insert(
+                "100".into(),
+                (
+                    Book {
+                        book_id: "100".into(),
+                        title: "渡江录".into(),
+                        author: "林舟".into(),
+                    },
+                    vec![ChapterItem {
+                        item_id: "10".into(),
+                        title: "第一章 雾起".into(),
+                        chapter_index: 0,
+                    }],
+                ),
+            );
+            memory.remember_chapter("100".into(), "10".into(), "甲😀乙。".into());
+        }
+        let marks = preview
+            .edit_bookmark("100", position.clone(), false)
+            .unwrap();
+        assert_eq!(marks.len(), 2);
+        assert_eq!(marks[1].chapter_title, "第一章 雾起");
+        let mut duplicate = position.clone();
+        duplicate.scroll = 500.0;
+        assert_eq!(
+            preview
+                .edit_bookmark("100", duplicate, false)
+                .unwrap()
+                .len(),
+            2
+        );
+        for bad in [
+            ReadingPosition {
+                text_anchor: Some((4, 0.0)),
+                ..position.clone()
+            },
+            ReadingPosition {
+                text_anchor: Some((99, 0.0)),
+                ..position.clone()
+            },
+            ReadingPosition {
+                text_anchor: Some((3, 1.1)),
+                ..position.clone()
+            },
+            ReadingPosition {
+                scroll: -1.0,
+                ..position.clone()
+            },
+            ReadingPosition {
+                item_id: "missing".into(),
+                ..position.clone()
+            },
+        ] {
+            let before = std::fs::read(&path).unwrap();
+            assert!(preview.edit_bookmark("100", bad, false).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        let raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["books"][0]["bookmarks"][0], old);
+        assert_eq!(
+            raw["books"][0]["position"],
+            original["books"][0]["position"]
+        );
+        assert_eq!(raw["books"][0]["group"], "追更");
+        assert_eq!(raw["reading_stats"], original["reading_stats"]);
+        // A catalog can remain loaded after its text leaves the bounded cache.
+        {
+            let mut memory = preview.online.memory.lock().unwrap();
+            for index in 0..MAX_CACHED_CHAPTERS {
+                memory.remember_chapter("100".into(), format!("other-{index}"), "其他正文".into());
+            }
+        }
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            preview
+                .edit_bookmark("100", position.clone(), false)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(
+            preview
+                .edit_bookmark("100", position.clone(), true)
+                .unwrap()
+                .len(),
+            1
+        );
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        preview.online.memory.lock().unwrap().remember_chapter(
+            "100".into(),
+            "10".into(),
+            "甲😀乙。".into(),
+        );
+        // The shared 200-mark bound also applies to legacy online books.
+        let mut capped = raw.clone();
+        capped["books"][0]["bookmarks"] = Value::Array(
+            (0..200)
+                .map(|index| {
+                    json!({
+                        "item_id":format!("old-{index}"),"chapter_title":"旧章节","scroll":0.0,
+                        "text_anchor":[0,0.0],"note":index
+                    })
+                })
+                .collect(),
+        );
+        std::fs::write(&path, serde_json::to_vec(&capped).unwrap()).unwrap();
+        let marks = preview
+            .edit_bookmark("100", position.clone(), false)
+            .unwrap();
+        assert_eq!(marks.len(), 200);
+        assert_eq!(marks[0].item_id, "old-1");
+        assert_eq!(marks[199].item_id, "10");
+        let capped: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(capped["books"][0]["bookmarks"][0]["note"], 1);
+        // Restore the small fixture to verify restart/removal separately.
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        drop(preview);
+        let reopened = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
+        assert_eq!(reopened.bookmarks("100").unwrap().len(), 2);
+        // A stale legacy mark remains removable without loading the book or network.
+        let legacy = serde_json::from_value(old).unwrap();
+        assert_eq!(
+            reopened.edit_bookmark("100", legacy, true).unwrap().len(),
+            1
+        );
+        assert!(
+            reopened
+                .edit_bookmark("100", position.clone(), true)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(reopened.bookmarks("missing").is_err());
+    }
 
     fn listing(id: &str, title: &str) -> ListingBook {
         serde_json::from_value(json!({
