@@ -12,6 +12,7 @@
 
 ## 全局约束
 
+- Tauri 界面迁移的后续改动统一提交并推送到 `new-ui` 分支。
 - 原型 A 只决定视觉和布局。功能、操作语义、现有数据格式和已支持平台以现有 egui 应用为准。
 - 新入口独立验证；现有入口与发布链路在对齐完成前可照常使用。
 - 使用经过复制的独立数据目录。现有工作区和已发布版本的行为均作为对照，不能用早于现有工作的干净 `main` 代替工作区基线。
@@ -32,7 +33,9 @@
 
 **文件责任：** 根目录现有 `Cargo.toml` 与 `src/` 为 egui 基线；`desktop/` 放 React/Vite 预览入口和本地 UI 组件；`desktop/src-tauri/` 放 Tauri 开发窗口和配置。第一批不修改 egui 应用状态或既有打包入口。
 
-- [ ] 用 `git status --short --branch` 和 `git diff --stat` 记录工作区里已有的变更。用 `cargo test --locked` 记录 Rust 基线；联网及平台条件影响的测试单独标注。迁移读到的文件若含未提交修改，以其当前内容核对功能，在独立实现目录中完成改动，避免覆盖它们。
-- [ ] 在 `desktop/` 建立 React + TypeScript + Vite 入口，在 `desktop/src-tauri/` 建立 Tauri 2 窗口。开发命令为 `npm --prefix desktop run tauri dev`，静态构建命令为 `npm --prefix desktop run build`。引入 shadcn/ui Button，按 A 的顶部结构显示「发现／收藏／沉浸阅读」和主题切换；使用内置示例内容展示窗口尺寸、焦点和按钮层级。
-- [ ] Tauri 预览使用独立应用标识 `com.qidu.reader.preview`。后续需要书库时通过显式指定的复制目录配置注入，缺少预览目录时显示空书架；不回退到现有 egui 默认目录。
+- [x] 用 `git status --short --branch` 和 `git diff --stat` 记录工作区里已有的变更。用 `cargo test --locked` 记录 Rust 基线；联网及平台条件影响的测试单独标注。迁移读到的文件若含未提交修改，以其当前内容核对功能，在独立实现目录中完成改动，避免覆盖它们。
+- [x] 在 `desktop/` 建立 React + TypeScript + Vite 入口，在 `desktop/src-tauri/` 建立 Tauri 2 窗口。开发命令为 `npm --prefix desktop run tauri dev`，静态构建命令为 `npm --prefix desktop run build`。引入 shadcn/ui Button，按 A 的顶部结构显示「发现／收藏／沉浸阅读」和主题切换；使用内置示例内容展示窗口尺寸、焦点和按钮层级。
+- [x] Tauri 预览使用独立应用标识 `com.qidu.reader.preview`。当前没有书库入口。后续需要书库时通过显式指定的复制目录配置注入，缺少预览目录时显示空书架；不回退到现有 egui 默认目录。
 - [ ] 运行 `npm --prefix desktop run build` 和 `npm --prefix desktop run tauri dev`，在实际窗口检查预览入口、主题切换、窄窗口及键盘焦点；再运行 `cargo test --locked`，对比基线。验收时确认当前目录及 egui 书库没有因预览启动产生写入。
+
+验证记录：macOS 原生窗口已启动并显示示例正文；导航、主题、键盘焦点和 520px 宽度在 Chrome 验证，原生窗口内的交互尚待核对。工作树 `cargo test --locked` 前后均为 189 通过、11 忽略；原工作区一次并行验证有两项本地模拟请求超时，串行重跑为 216 通过、14 忽略。预览启动前后正式 `library.json` 校验值相同。
