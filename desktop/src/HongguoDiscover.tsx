@@ -1,0 +1,172 @@
+import { useEffect, useRef, useState } from "react";
+import { BookOpen } from "lucide-react";
+import { Button } from "./components/ui/button";
+import type { ShelfBook } from "./local-library";
+import { pinOnlineBook, readOnlineBook, searchOnlineBooks, type OnlineBookView, type OnlineCard } from "./online-library";
+
+type Props = {
+  active: boolean;
+  writable: boolean;
+  shelfBooks: ShelfBook[];
+  onRead: (bookId: string, chapterId?: string) => void;
+  onShelfChanged: () => void;
+  onOpenCollection: () => void;
+};
+
+export function HongguoDiscover({ active, writable, shelfBooks, onRead, onShelfChanged, onOpenCollection }: Props) {
+  const [input, setInput] = useState("");
+  const [searched, setSearched] = useState("");
+  const [books, setBooks] = useState<OnlineCard[]>([]);
+  const [offset, setOffset] = useState(0);
+  const [searchId, setSearchId] = useState("");
+  const [hasMore, setHasMore] = useState(false);
+  const [searchState, setSearchState] = useState<{ busy?: boolean; moreBusy?: boolean; error?: string }>({});
+  const [selectedId, setSelectedId] = useState<string>();
+  const [detail, setDetail] = useState<OnlineBookView>();
+  const [detailState, setDetailState] = useState<{ busy?: boolean; error?: string; pinBusy?: boolean }>({});
+  const searchGeneration = useRef(0);
+  const detailGeneration = useRef(0);
+
+  useEffect(() => () => {
+    searchGeneration.current += 1;
+    detailGeneration.current += 1;
+  }, []);
+
+  async function runSearch(raw = input, allowSameQuery = false) {
+    const query = raw.trim();
+    if (!writable || !query || (!allowSameQuery && searchState.busy && query === searched)) return;
+    const version = ++searchGeneration.current;
+    detailGeneration.current += 1;
+    setSelectedId(undefined);
+    setDetail(undefined);
+    setDetailState({});
+    setSearched(query);
+    setBooks([]);
+    setOffset(0);
+    setSearchId("");
+    setHasMore(false);
+    setSearchState({ busy: true });
+    try {
+      const page = await searchOnlineBooks(query, 0, "");
+      if (version !== searchGeneration.current) return;
+      setBooks(page.books);
+      setOffset(page.next_offset);
+      setSearchId(page.search_id);
+      setHasMore(page.has_more);
+      setSearchState({});
+    } catch (error) {
+      if (version === searchGeneration.current) setSearchState({ error: String(error) });
+    }
+  }
+
+  async function loadMore() {
+    if (!writable || !searched || !hasMore || searchState.busy || searchState.moreBusy) return;
+    const version = ++searchGeneration.current;
+    setSearchState({ moreBusy: true });
+    try {
+      const page = await searchOnlineBooks(searched, offset, searchId);
+      if (version !== searchGeneration.current) return;
+      setBooks((current) => [...current, ...page.books.filter((item) => !current.some((book) => book.id === item.id))]);
+      setOffset(page.next_offset);
+      setSearchId(page.search_id);
+      setHasMore(page.has_more);
+      setSearchState({});
+    } catch (error) {
+      if (version === searchGeneration.current) setSearchState({ error: String(error) });
+    }
+  }
+
+  async function openDetail(bookId: string) {
+    const version = ++detailGeneration.current;
+    setSelectedId(bookId);
+    setDetail(undefined);
+    setDetailState({ busy: true });
+    try {
+      const loaded = await readOnlineBook(bookId);
+      if (version !== detailGeneration.current) return;
+      setDetail(loaded);
+      setDetailState({});
+      onShelfChanged();
+    } catch (error) {
+      if (version === detailGeneration.current) setDetailState({ error: String(error) });
+    }
+  }
+
+  async function togglePin() {
+    if (!detail || detailState.pinBusy) return;
+    const version = detailGeneration.current;
+    const target = detail.id;
+    const currentPinned = shelfBooks.find((book) => book.id === target && book.origin === "hongguo")?.pinned ?? detail.pinned;
+    setDetailState({ pinBusy: true });
+    try {
+      const pinned = await pinOnlineBook(target, !currentPinned);
+      if (version === detailGeneration.current) {
+        setDetail((current) => current && current.id === target ? { ...current, pinned } : current);
+        setDetailState({});
+      }
+      onShelfChanged();
+    } catch (error) {
+      if (version === detailGeneration.current) setDetailState({ error: String(error) });
+    }
+  }
+
+  if (!active) return null;
+  const savedDetail = detail ? shelfBooks.find((book) => book.id === detail.id && book.origin === "hongguo") : undefined;
+  const detailPosition = savedDetail?.position ?? detail?.position;
+  const detailPinned = savedDetail?.pinned ?? detail?.pinned ?? false;
+  const sameBusyQuery = Boolean(searchState.busy) && input.trim() === searched;
+
+  return (
+    <section className="empty-scene discover">
+      <p className="eyebrow">红果书源 · 独立副本</p>
+      <h1>发现小说</h1>
+      <div className="shelf-filters">
+        <input aria-label="搜索红果小说" placeholder="输入书名或作者" value={input} disabled={!writable}
+          onChange={(event) => setInput(event.target.value)}
+          onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); void runSearch(); } }} />
+        <Button disabled={!writable || !input.trim() || sameBusyQuery} onClick={() => void runSearch()}>搜索</Button>
+        <Button variant="ghost" onClick={onOpenCollection}><BookOpen aria-hidden="true" />我的收藏</Button>
+      </div>
+      {!writable ? (
+        <p role="status">请设置独立的 <code>QIDU_PREVIEW_LIBRARY_DIR</code> 副本目录（并按现有方式准备红果签名运行配置）后再搜索和在线阅读；预览不会回退到正式书库。</p>
+      ) : selectedId ? (
+        <div className="online-detail">
+          <Button variant="ghost" onClick={() => { detailGeneration.current += 1; setSelectedId(undefined); setDetail(undefined); setDetailState({}); }}>返回搜索结果</Button>
+          {detailState.busy ? <p role="status">正在加载书籍详情与目录…</p> : detailState.error && !detail ? (
+            <div><p role="alert" className="save-error">{detailState.error}</p><Button onClick={() => void openDetail(selectedId)}>重试详情</Button></div>
+          ) : detail && <>
+            <h2>{detail.title}</h2>
+            <p className="discover-meta">{[detail.author, detail.card?.category, detail.card?.status, detail.card?.rating].filter(Boolean).join(" · ")}</p>
+            {detail.card?.description && <p className="discover-abstract">{detail.card.description}</p>}
+            {detailState.error && <p role="alert" className="save-error">{detailState.error}</p>}
+            <div className="shelf-filters">
+              <Button disabled={!detail.catalog.length} onClick={() => onRead(detail.id)}>{detailPosition ? "继续阅读" : "开始阅读"}</Button>
+              <Button variant="ghost" aria-pressed={detailPinned} disabled={Boolean(detailState.pinBusy)} onClick={() => void togglePin()}>{detailPinned ? "已收藏" : "加入收藏"}</Button>
+            </div>
+            <h3>目录（{detail.catalog.length} 章）</h3>
+            <ol className="discover-catalog">{detail.catalog.map((chapter) => (
+              <li key={chapter.id}>
+                <Button variant="ghost" aria-current={detailPosition?.item_id === chapter.id ? "true" : undefined} onClick={() => onRead(detail.id, chapter.id)}>{chapter.title}</Button>
+              </li>
+            ))}</ol>
+          </>}
+        </div>
+      ) : <>
+        {searchState.busy && <p role="status">正在搜索「{searched}」…</p>}
+        {searchState.error && <div><p role="alert" className="save-error">{searchState.error}</p>{searched && <Button onClick={() => void runSearch(searched, true)}>重试搜索</Button>}</div>}
+        {!searchState.busy && !searchState.error && searched && !books.length && <p role="status">没有找到匹配的小说。</p>}
+        {Boolean(books.length) && <ul className="shelf-books discover-books">{books.map((book) => (
+          <li key={book.id}>
+            <div>
+              <h2>{book.title}</h2>
+              <p>{[book.author, book.category, book.status, book.rating].filter(Boolean).join(" · ")}</p>
+              {book.description && <p className="discover-abstract">{book.description}</p>}
+            </div>
+            <Button aria-label={`查看《${book.title}》详情`} onClick={() => void openDetail(book.id)}>详情</Button>
+          </li>
+        ))}</ul>}
+        {hasMore && <Button variant="ghost" disabled={Boolean(searchState.moreBusy)} onClick={() => void loadMore()}>{searchState.moreBusy ? "正在加载…" : "加载更多"}</Button>}
+      </>}
+    </section>
+  );
+}

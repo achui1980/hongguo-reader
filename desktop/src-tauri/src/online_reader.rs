@@ -1,0 +1,1155 @@
+use crate::local_reader::{ChapterEntry, PreviewLibrary, ReaderChapter};
+use hongguo_reader_demo::{
+    bookstore::ListingBook,
+    library::{BookOrigin, ReadingPosition},
+    model::{Book, ChapterItem},
+    worker::{WorkerCommand, WorkerEvent, WorkerHandle, WorkerRequest},
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{Mutex, mpsc::RecvTimeoutError},
+    time::{Duration, Instant},
+};
+
+const WORKER_TIMEOUT: Duration = Duration::from_secs(35);
+const MAX_CACHED_CHAPTERS: usize = 64;
+
+#[derive(Default)]
+pub struct OnlineSession {
+    worker: Mutex<Option<OnlineWorker>>,
+    memory: Mutex<OnlineMemory>,
+}
+
+struct OnlineWorker {
+    worker: WorkerHandle,
+    generation: u64,
+    active_book_id: Option<String>,
+}
+
+#[derive(Default)]
+struct OnlineMemory {
+    listings: HashMap<String, ListingBook>,
+    books: HashMap<String, (Book, Vec<ChapterItem>)>,
+    chapters: VecDeque<(String, String, String)>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct OnlineCard {
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    pub description: String,
+    pub status: String,
+    pub rating: String,
+    pub category: String,
+    pub words: String,
+    pub reads: String,
+}
+
+#[derive(Serialize)]
+pub struct OnlineSearchResponse {
+    pub query: String,
+    pub books: Vec<OnlineCard>,
+    pub next_offset: usize,
+    pub search_id: String,
+    pub has_more: bool,
+}
+
+#[derive(Serialize)]
+pub struct OnlineBookView {
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    pub pinned: bool,
+    pub position: Option<ReadingPosition>,
+    pub catalog: Vec<ChapterEntry>,
+    pub card: Option<OnlineCard>,
+}
+
+impl OnlineWorker {
+    fn start(root: &std::path::Path) -> Self {
+        Self::from_worker(WorkerHandle::start_in_directory(root.to_owned()))
+    }
+
+    fn from_worker(worker: WorkerHandle) -> Self {
+        Self {
+            worker,
+            generation: 0,
+            active_book_id: None,
+        }
+    }
+
+    fn request(&mut self, command: WorkerCommand) -> Result<WorkerEvent, String> {
+        self.generation = self.generation.saturating_add(1);
+        let generation = self.generation;
+        while self.worker.try_recv().is_ok() {}
+        self.worker
+            .enqueue(WorkerRequest {
+                generation,
+                command,
+                retry_target: None,
+            })
+            .map_err(|error| error.to_string())?;
+        let deadline = Instant::now() + WORKER_TIMEOUT;
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(|| {
+                    self.worker.invalidate(generation.saturating_add(1));
+                    "在线请求超时，请重试".to_string()
+                })?;
+            let result = self
+                .worker
+                .recv_timeout(remaining)
+                .map_err(|error| match error {
+                    RecvTimeoutError::Timeout => {
+                        self.worker.invalidate(generation.saturating_add(1));
+                        "在线请求超时，请重试".to_string()
+                    }
+                    RecvTimeoutError::Disconnected => "在线阅读后台不可用".to_string(),
+                })?;
+            if result.generation != generation {
+                continue;
+            }
+            match result.event {
+                WorkerEvent::Progress { .. } => continue,
+                WorkerEvent::Failed { stage, message } => {
+                    return Err(format!("{}: {message}", stage.label()));
+                }
+                event => return Ok(event),
+            }
+        }
+    }
+
+    fn load_book(&mut self, book_id: &str) -> Result<(Book, Vec<ChapterItem>), String> {
+        self.active_book_id = None;
+        match self.request(WorkerCommand::LoadBook {
+            book_id: book_id.into(),
+        })? {
+            WorkerEvent::BookLoaded { book, chapters } => {
+                self.active_book_id = Some(book.book_id.clone());
+                Ok((book, chapters))
+            }
+            _ => Err("在线书籍响应异常".into()),
+        }
+    }
+}
+
+impl OnlineMemory {
+    fn remember_chapter(&mut self, book_id: String, item_id: String, text: String) {
+        self.chapters.retain(|(loaded_book, loaded_item, _)| {
+            !(loaded_book == &book_id && loaded_item == &item_id)
+        });
+        if self.chapters.len() >= MAX_CACHED_CHAPTERS {
+            self.chapters.pop_front();
+        }
+        self.chapters.push_back((book_id, item_id, text));
+    }
+
+    fn chapter_text(&self, book_id: &str, item_id: &str) -> Option<&str> {
+        self.chapters
+            .iter()
+            .find(|(loaded_book, loaded_item, _)| loaded_book == book_id && loaded_item == item_id)
+            .map(|(_, _, text)| text.as_str())
+    }
+}
+
+fn positive_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && value.parse::<u64>().is_ok_and(|id| id > 0)
+}
+
+fn card(listing: &ListingBook) -> OnlineCard {
+    OnlineCard {
+        id: listing.book.book_id.clone(),
+        title: listing.book.title.clone(),
+        author: listing.book.author.clone(),
+        description: listing.description.clone(),
+        status: listing.status_label().into(),
+        rating: listing.rating_label(),
+        category: listing.category.clone(),
+        words: listing.word_number.clone(),
+        reads: listing.read_count.clone(),
+    }
+}
+
+fn ensure_array<'a>(object: &'a mut Value, key: &str) -> Result<&'a mut Vec<Value>, String> {
+    if object[key].is_null() {
+        object[key] = json!([]);
+    }
+    object[key]
+        .as_array_mut()
+        .ok_or_else(|| format!("无效的 {key}"))
+}
+
+fn merge_object(target: &mut Value, patch: Value, label: &str) -> Result<(), String> {
+    if target.is_null() {
+        *target = json!({});
+    }
+    target
+        .as_object_mut()
+        .ok_or_else(|| format!("无效的 {label}"))?
+        .extend(
+            patch
+                .as_object()
+                .ok_or_else(|| format!("无效的 {label}"))?
+                .clone(),
+        );
+    Ok(())
+}
+
+fn upsert_online_book(
+    raw: &mut Value,
+    book: &Book,
+    listing: Option<&ListingBook>,
+    catalog_ids: Option<&[String]>,
+) -> Result<usize, String> {
+    let book_value = serde_json::to_value(book).map_err(|error| error.to_string())?;
+    let listing_value = listing
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let books = ensure_array(raw, "books")?;
+    let index = match books
+        .iter()
+        .position(|saved| saved["book"]["book_id"].as_str() == Some(&book.book_id))
+    {
+        Some(index) => {
+            let kind = books[index]["origin"]["kind"].as_str().unwrap_or("hongguo");
+            if kind != "hongguo" {
+                return Err("书籍来源冲突".into());
+            }
+            merge_object(&mut books[index]["book"], book_value, "book")?;
+            if let Some(listing_value) = listing_value {
+                merge_object(&mut books[index]["listing"], listing_value, "listing")?;
+            }
+            index
+        }
+        None => {
+            books.push(json!({
+                "book": book_value,
+                "origin": {"kind": "hongguo"},
+                "listing": listing_value,
+                "pinned": false,
+                "position": null,
+                "catalog_ids": null,
+                "unread_updates": [],
+                "bookmarks": []
+            }));
+            books.len() - 1
+        }
+    };
+    if let Some(ids) = catalog_ids {
+        let entry = &mut books[index];
+        let known: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        if let Some(previous) = entry["catalog_ids"].as_array().cloned() {
+            let previous: HashSet<&str> = previous.iter().filter_map(Value::as_str).collect();
+            let unread = ensure_array(entry, "unread_updates")?;
+            for id in ids {
+                if !previous.contains(id.as_str())
+                    && !unread.iter().any(|item| item.as_str() == Some(id))
+                {
+                    unread.push(json!(id));
+                }
+            }
+            unread.retain(|item| item.as_str().is_some_and(|id| known.contains(id)));
+        } else if let Some(unread) = entry["unread_updates"].as_array_mut() {
+            unread.retain(|item| item.as_str().is_some_and(|id| known.contains(id)));
+        }
+        entry["catalog_ids"] = json!(ids);
+    }
+    Ok(index)
+}
+
+impl PreviewLibrary {
+    #[cfg(test)]
+    fn with_online_worker(root: &std::path::Path, worker: WorkerHandle) -> Result<Self, String> {
+        let library = Self::open(Some(root), &[])?;
+        *library.online.worker.lock().unwrap() = Some(OnlineWorker::from_worker(worker));
+        Ok(library)
+    }
+
+    fn with_online_worker_lock<T>(
+        &self,
+        action: impl FnOnce(&mut OnlineWorker) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let root = self.root.as_ref().ok_or("尚未连接预览书库")?;
+        if self.store.is_none() {
+            return Err("尚未连接预览书库".into());
+        }
+        let mut guard = self
+            .online
+            .worker
+            .lock()
+            .map_err(|_| "无法访问在线阅读会话")?;
+        let worker = guard.get_or_insert_with(|| OnlineWorker::start(root));
+        action(worker)
+    }
+
+    pub fn online_search(
+        &self,
+        query: &str,
+        offset: usize,
+        search_id: &str,
+    ) -> Result<OnlineSearchResponse, String> {
+        let query = query.trim().to_owned();
+        if query.is_empty() || query.chars().count() > 100 {
+            return Err("请输入 1–100 字的书名或作者。".into());
+        }
+        if offset >= 1000 {
+            return Err("已到达搜索分页上限".into());
+        }
+        let store = self.store.as_ref().ok_or("尚未连接预览书库")?;
+        let command = if offset == 0 {
+            WorkerCommand::Search {
+                query: query.clone(),
+            }
+        } else {
+            WorkerCommand::SearchMore {
+                query: query.clone(),
+                offset,
+                search_id: search_id.into(),
+            }
+        };
+        let event = self.with_online_worker_lock(|worker| worker.request(command))?;
+        match event {
+            WorkerEvent::SearchLoaded {
+                query: returned_query,
+                page,
+            } => {
+                if offset == 0 {
+                    store.update(|raw| {
+                        let history = ensure_array(raw, "search_history")?;
+                        history.retain(|item| item.as_str() != Some(query.as_str()));
+                        history.insert(0, json!(query));
+                        history.truncate(20);
+                        Ok(())
+                    })?;
+                }
+                let more = page.has_more();
+                let next_offset = offset.saturating_add(page.raw_count);
+                let search_id = page.search_id;
+                let mut seen = HashSet::new();
+                let mut books = Vec::new();
+                let mut memory = self
+                    .online
+                    .memory
+                    .lock()
+                    .map_err(|_| "无法访问在线阅读会话")?;
+                for item in page.books {
+                    if seen.insert(item.book.book_id.clone()) {
+                        books.push(card(&item));
+                        memory.listings.insert(item.book.book_id.clone(), item);
+                    }
+                }
+                let has_more = more && !books.is_empty() && next_offset < 1000;
+                Ok(OnlineSearchResponse {
+                    query: returned_query,
+                    books,
+                    next_offset,
+                    search_id,
+                    has_more,
+                })
+            }
+            _ => Err("搜索响应异常".into()),
+        }
+    }
+
+    pub fn online_book(&self, book_id: &str) -> Result<OnlineBookView, String> {
+        if !positive_id(book_id) {
+            return Err("无效的书籍编号".into());
+        }
+        let store = self.store.as_ref().ok_or("尚未连接预览书库")?;
+        let (book, chapters) = self.with_online_worker_lock(|worker| worker.load_book(book_id))?;
+        let fresh_listing = {
+            let mut memory = self
+                .online
+                .memory
+                .lock()
+                .map_err(|_| "无法访问在线阅读会话")?;
+            memory
+                .books
+                .insert(book.book_id.clone(), (book.clone(), chapters.clone()));
+            memory.listings.get(book_id).cloned()
+        };
+        let ids: Vec<String> = chapters.iter().map(|item| item.item_id.clone()).collect();
+        store.update(|raw| {
+            upsert_online_book(raw, &book, fresh_listing.as_ref(), Some(&ids))?;
+            Ok(())
+        })?;
+        let saved = self
+            .library()?
+            .books
+            .into_iter()
+            .find(|saved| {
+                saved.book.book_id == book_id && matches!(saved.origin, BookOrigin::Hongguo)
+            })
+            .ok_or("书库中没有找到这本在线书籍")?;
+        let card = fresh_listing.as_ref().or(saved.listing.as_ref()).map(card);
+        Ok(OnlineBookView {
+            id: book.book_id,
+            title: book.title,
+            author: book.author,
+            pinned: saved.pinned,
+            position: saved.position,
+            catalog: chapters
+                .into_iter()
+                .map(|chapter| ChapterEntry {
+                    id: chapter.item_id,
+                    title: chapter.title,
+                })
+                .collect(),
+            card,
+        })
+    }
+
+    pub fn online_chapter(
+        &self,
+        book_id: &str,
+        chapter_id: Option<&str>,
+    ) -> Result<ReaderChapter, String> {
+        if !positive_id(book_id) {
+            return Err("无效的书籍编号".into());
+        }
+        let store = self.store.as_ref().ok_or("尚未连接预览书库")?;
+        let cached_book = self
+            .online
+            .memory
+            .lock()
+            .map_err(|_| "无法访问在线阅读会话")?
+            .books
+            .get(book_id)
+            .cloned();
+        let (book, chapters, target_id, plaintext) = self.with_online_worker_lock(|worker| {
+            let (book, chapters) = match cached_book {
+                Some(entry) if worker.active_book_id.as_deref() == Some(book_id) => entry,
+                _ => worker.load_book(book_id)?,
+            };
+            let saved = self.library()?.books.into_iter().find(|saved| {
+                saved.book.book_id == book_id && matches!(saved.origin, BookOrigin::Hongguo)
+            });
+            let saved_id = saved
+                .as_ref()
+                .and_then(|saved| saved.position.as_ref())
+                .map(|position| position.item_id.as_str());
+            let target = match chapter_id {
+                Some(id) => chapters
+                    .iter()
+                    .find(|chapter| chapter.item_id == id)
+                    .ok_or("找不到可阅读的章节")?,
+                None => saved_id
+                    .and_then(|id| chapters.iter().find(|chapter| chapter.item_id == id))
+                    .or_else(|| chapters.first())
+                    .ok_or("找不到可阅读的章节")?,
+            };
+            let target_id = target.item_id.clone();
+            let plaintext = match worker.request(WorkerCommand::LoadChapter {
+                book_id: book_id.into(),
+                item_id: target_id.clone(),
+            })? {
+                WorkerEvent::ChapterLoaded { chapter, plaintext }
+                    if chapter.item_id == target_id =>
+                {
+                    plaintext
+                }
+                _ => return Err("章节响应异常".into()),
+            };
+            Ok((book, chapters, target_id, plaintext))
+        })?;
+
+        let fresh_listing = {
+            let mut memory = self
+                .online
+                .memory
+                .lock()
+                .map_err(|_| "无法访问在线阅读会话")?;
+            memory
+                .books
+                .insert(book.book_id.clone(), (book.clone(), chapters.clone()));
+            memory.remember_chapter(book.book_id.clone(), target_id.clone(), plaintext.clone());
+            memory.listings.get(book_id).cloned()
+        };
+        let ids: Vec<String> = chapters.iter().map(|item| item.item_id.clone()).collect();
+        store.update(|raw| {
+            upsert_online_book(raw, &book, fresh_listing.as_ref(), Some(&ids))?;
+            Ok(())
+        })?;
+        let saved = self.library()?.books.into_iter().find(|saved| {
+            saved.book.book_id == book_id && matches!(saved.origin, BookOrigin::Hongguo)
+        });
+        let position = saved
+            .and_then(|saved| saved.position)
+            .filter(|position| position.item_id == target_id);
+        Ok(ReaderChapter {
+            book_id: book.book_id,
+            book_title: book.title,
+            chapter_id: target_id,
+            chapter_text: plaintext,
+            catalog: chapters
+                .into_iter()
+                .map(|entry| ChapterEntry {
+                    id: entry.item_id,
+                    title: entry.title,
+                })
+                .collect(),
+            position,
+            origin: "hongguo",
+        })
+    }
+
+    pub fn online_pin(&self, book_id: &str, pinned: bool) -> Result<bool, String> {
+        if !positive_id(book_id) {
+            return Err("无效的书籍编号".into());
+        }
+        let store = self.store.as_ref().ok_or("尚未连接预览书库")?;
+        let (loaded, listing) = {
+            let memory = self
+                .online
+                .memory
+                .lock()
+                .map_err(|_| "无法访问在线阅读会话")?;
+            (
+                memory.books.get(book_id).map(|(book, _)| book.clone()),
+                memory.listings.get(book_id).cloned(),
+            )
+        };
+        store.update(|raw| {
+            let index = if let Some(existing) = ensure_array(raw, "books")?
+                .iter()
+                .position(|saved| saved["book"]["book_id"].as_str() == Some(book_id))
+            {
+                let kind = raw["books"][existing]["origin"]["kind"]
+                    .as_str()
+                    .unwrap_or("hongguo");
+                if kind != "hongguo" {
+                    return Err("书籍来源冲突".into());
+                }
+                existing
+            } else if let Some(book) = loaded
+                .as_ref()
+                .or_else(|| listing.as_ref().map(|item| &item.book))
+            {
+                upsert_online_book(raw, book, listing.as_ref(), None)?
+            } else {
+                return Err("请先打开书籍详情后再收藏".into());
+            };
+            raw["books"][index]["pinned"] = json!(pinned);
+            Ok(())
+        })?;
+        Ok(pinned)
+    }
+
+    pub fn save_online_position(
+        &self,
+        book_id: &str,
+        mut position: ReadingPosition,
+    ) -> Result<(), String> {
+        if !position.scroll.is_finite() || position.scroll < 0.0 {
+            return Err("无效的滚动位置".into());
+        }
+        let store = self.store.as_ref().ok_or("尚未连接预览书库")?;
+        let (book, listing, patch) = {
+            let memory = self
+                .online
+                .memory
+                .lock()
+                .map_err(|_| "无法访问在线阅读会话")?;
+            let (loaded_book, chapters) =
+                memory.books.get(book_id).ok_or("尚未加载这本在线书籍")?;
+            let text = memory
+                .chapter_text(book_id, &position.item_id)
+                .ok_or("章节尚未加载，无法校验阅读位置")?;
+            if let Some((offset, fraction)) = position.text_anchor {
+                if !text.is_char_boundary(offset)
+                    || !fraction.is_finite()
+                    || !(0.0..=1.0).contains(&fraction)
+                {
+                    return Err("无效的正文位置".into());
+                }
+            }
+            position.chapter_title = chapters
+                .iter()
+                .find(|chapter| chapter.item_id == position.item_id)
+                .ok_or("找不到章节")?
+                .title
+                .clone();
+            let patch = serde_json::to_value(&position).map_err(|error| error.to_string())?;
+            (
+                loaded_book.clone(),
+                memory.listings.get(book_id).cloned(),
+                patch,
+            )
+        };
+        store.update(|raw| {
+            let index = upsert_online_book(raw, &book, listing.as_ref(), None)?;
+            let books = ensure_array(raw, "books")?;
+            let mut entry = books.remove(index);
+            if entry["position"].is_null() {
+                entry["position"] = json!({});
+            }
+            entry["position"]
+                .as_object_mut()
+                .ok_or("无效的阅读位置")?
+                .extend(patch.as_object().unwrap().clone());
+            if let Some(unread) = entry["unread_updates"].as_array_mut() {
+                unread.retain(|item| item.as_str() != Some(&position.item_id));
+            }
+            books.insert(0, entry);
+            Ok(())
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn online_search(
+    state: tauri::State<'_, Result<std::sync::Arc<PreviewLibrary>, String>>,
+    query: String,
+    offset: Option<usize>,
+    search_id: Option<String>,
+) -> Result<OnlineSearchResponse, String> {
+    let library = state.inner().clone()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        library.online_search(
+            &query,
+            offset.unwrap_or(0),
+            search_id.as_deref().unwrap_or(""),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn online_book(
+    state: tauri::State<'_, Result<std::sync::Arc<PreviewLibrary>, String>>,
+    book_id: String,
+) -> Result<OnlineBookView, String> {
+    let library = state.inner().clone()?;
+    tauri::async_runtime::spawn_blocking(move || library.online_book(&book_id))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn online_chapter(
+    state: tauri::State<'_, Result<std::sync::Arc<PreviewLibrary>, String>>,
+    book_id: String,
+    chapter_id: Option<String>,
+) -> Result<ReaderChapter, String> {
+    let library = state.inner().clone()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        library.online_chapter(&book_id, chapter_id.as_deref())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn online_pin(
+    state: tauri::State<'_, Result<std::sync::Arc<PreviewLibrary>, String>>,
+    book_id: String,
+    pinned: bool,
+) -> Result<bool, String> {
+    let library = state.inner().clone()?;
+    tauri::async_runtime::spawn_blocking(move || library.online_pin(&book_id, pinned))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_online_position(
+    state: tauri::State<'_, Result<std::sync::Arc<PreviewLibrary>, String>>,
+    book_id: String,
+    position: ReadingPosition,
+) -> Result<(), String> {
+    let library = state.inner().clone()?;
+    tauri::async_runtime::spawn_blocking(move || library.save_online_position(&book_id, position))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hongguo_reader_demo::{
+        bookstore::ListingBook,
+        model::{Book, ChapterItem},
+        search::SearchPage,
+        worker::{Stage, WorkerCommand, WorkerError, WorkerEvent, WorkerRequest, WorkerResult},
+    };
+    use serde_json::{Value, json};
+    use std::{sync::mpsc, thread};
+
+    fn listing(id: &str, title: &str) -> ListingBook {
+        serde_json::from_value(json!({
+            "book_id": id,
+            "book_name": title,
+            "author": "林舟",
+            "abstract": "山雨欲来",
+            "word_number": "320000",
+            "creation_status": "1",
+            "score": "9.1",
+            "category": "悬疑",
+            "read_count": "12000",
+            "thumb_url": "https://example.invalid/cover.jpg",
+            "genre_type": "0"
+        }))
+        .unwrap()
+    }
+
+    fn search_page(books: Vec<ListingBook>, raw_count: usize, id: &str, more: u8) -> SearchPage {
+        let items: Vec<Value> = (0..raw_count)
+            .map(|index| {
+                books
+                    .get(index)
+                    .map(|book| serde_json::to_value(book).unwrap())
+                    .unwrap_or_else(|| json!({"genre_type": "1"}))
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "search_result": items,
+            "has_more": more,
+            "search_id": id
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn search_detail_read_pin_and_resume_preserve_unknown_fields_and_shelf() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("library.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "reading_stats": {"minutes": 18},
+                "books": [{
+                    "book": {"book_id": "100", "book_name": "旧书名", "author": "旧作者"},
+                    "origin": {"kind": "hongguo"},
+                    "pinned": false,
+                    "position": null,
+                    "group": "追更",
+                    "unread_updates": ["10", "11"]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (commands, rx) = mpsc::sync_channel::<WorkerRequest>(4);
+        let (tx, events) = mpsc::sync_channel(4);
+        let server = thread::spawn(move || {
+            while let Ok(request) = rx.recv() {
+                let g = request.generation;
+                match request.command {
+                    WorkerCommand::Search { query } => {
+                        assert_eq!(query, "山雨");
+                        let _ = tx.send(WorkerResult {
+                            generation: g.saturating_sub(1),
+                            event: WorkerEvent::Failed {
+                                stage: Stage::Search,
+                                message: WorkerError::Unavailable,
+                            },
+                        });
+                        let _ = tx.send(WorkerResult {
+                            generation: g,
+                            event: WorkerEvent::Progress {
+                                stage: Stage::Search,
+                            },
+                        });
+                        tx.send(WorkerResult {
+                            generation: g,
+                            event: WorkerEvent::SearchLoaded {
+                                query,
+                                page: search_page(vec![listing("100", "渡江录")], 3, "sid-1", 1),
+                            },
+                        })
+                        .unwrap();
+                    }
+                    WorkerCommand::SearchMore {
+                        query,
+                        offset,
+                        search_id,
+                    } => {
+                        assert_eq!(
+                            (query.as_str(), offset, search_id.as_str()),
+                            ("山雨", 3, "sid-1")
+                        );
+                        tx.send(WorkerResult {
+                            generation: g,
+                            event: WorkerEvent::SearchLoaded {
+                                query,
+                                page: search_page(vec![listing("200", "远岸")], 1, "sid-2", 0),
+                            },
+                        })
+                        .unwrap();
+                    }
+                    WorkerCommand::LoadBook { book_id } => {
+                        assert_eq!(book_id, "100");
+                        tx.send(WorkerResult {
+                            generation: g,
+                            event: WorkerEvent::BookLoaded {
+                                book: Book {
+                                    book_id,
+                                    title: "渡江录".into(),
+                                    author: "林舟".into(),
+                                },
+                                chapters: vec![
+                                    ChapterItem {
+                                        item_id: "10".into(),
+                                        title: "第一章 雾起".into(),
+                                        chapter_index: 0,
+                                    },
+                                    ChapterItem {
+                                        item_id: "11".into(),
+                                        title: "第二章 归舟".into(),
+                                        chapter_index: 1,
+                                    },
+                                ],
+                            },
+                        })
+                        .unwrap();
+                    }
+                    WorkerCommand::LoadChapter { book_id, item_id } => {
+                        assert_eq!(book_id, "100");
+                        let (title, text) = if item_id == "10" {
+                            ("第一章 雾起", "江上甲😀乙。")
+                        } else {
+                            ("第二章 归舟", "灯火未灭。")
+                        };
+                        tx.send(WorkerResult {
+                            generation: g,
+                            event: WorkerEvent::ChapterLoaded {
+                                chapter: ChapterItem {
+                                    item_id,
+                                    title: title.into(),
+                                    chapter_index: 0,
+                                },
+                                plaintext: text.into(),
+                            },
+                        })
+                        .unwrap();
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            }
+        });
+
+        let preview = PreviewLibrary::with_online_worker(
+            directory.path(),
+            WorkerHandle::from_channels(commands, events),
+        )
+        .unwrap();
+        let first = preview.online_search("  山雨 ", 0, "").unwrap();
+        assert_eq!(first.books.len(), 1);
+        assert_eq!(first.books[0].title, "渡江录");
+        assert_eq!(first.books[0].status, "连载中");
+        assert_eq!(first.books[0].rating, "9.1 分");
+        assert_eq!(first.next_offset, 3);
+        assert_eq!(first.search_id, "sid-1");
+        assert!(first.has_more);
+        let second = preview
+            .online_search("山雨", first.next_offset, &first.search_id)
+            .unwrap();
+        assert_eq!(second.books[0].id, "200");
+        assert!(!second.has_more);
+
+        let detail = preview.online_book("100").unwrap();
+        assert_eq!(detail.catalog.len(), 2);
+        assert_eq!(detail.card.unwrap().description, "山雨欲来");
+        assert!(!detail.pinned);
+        assert!(preview.online_pin("100", true).unwrap());
+
+        let opened = preview.online_chapter("100", None).unwrap();
+        assert_eq!(opened.origin, "hongguo");
+        assert_eq!(opened.chapter_id, "10");
+        assert_eq!(opened.chapter_text, "江上甲😀乙。");
+        assert!(
+            preview
+                .save_online_position(
+                    "100",
+                    ReadingPosition {
+                        item_id: "10".into(),
+                        chapter_title: "ignored".into(),
+                        scroll: 0.0,
+                        text_anchor: Some((7, 0.0)),
+                    }
+                )
+                .is_err()
+        );
+        preview
+            .save_online_position(
+                "100",
+                ReadingPosition {
+                    item_id: "10".into(),
+                    chapter_title: "ignored".into(),
+                    scroll: 12.0,
+                    text_anchor: Some((6, 0.25)),
+                },
+            )
+            .unwrap();
+
+        let shelf = preview.shelf().unwrap();
+        assert_eq!(shelf.books[0].id, "100");
+        assert_eq!(shelf.books[0].origin, "hongguo");
+        assert!(shelf.books[0].pinned);
+        assert_eq!(
+            shelf.books[0].position.as_ref().unwrap().chapter_title,
+            "第一章 雾起"
+        );
+        let resumed = preview.online_chapter("100", None).unwrap();
+        assert_eq!(resumed.chapter_id, "10");
+        assert_eq!(resumed.position.unwrap().text_anchor, Some((6, 0.25)));
+
+        let raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["reading_stats"], json!({"minutes": 18}));
+        assert_eq!(raw["books"][0]["group"], "追更");
+        assert_eq!(raw["books"][0]["unread_updates"], json!(["11"]));
+        assert_eq!(raw["search_history"], json!(["山雨"]));
+        drop(preview);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_disconnected_preview_invalid_queries_and_worker_failures_without_writing() {
+        assert!(
+            PreviewLibrary::open(None, &[])
+                .unwrap()
+                .online_search("山雨", 0, "")
+                .is_err()
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("library.json");
+        let (commands, rx) = mpsc::sync_channel::<WorkerRequest>(2);
+        let (tx, events) = mpsc::sync_channel(2);
+        let server = thread::spawn(move || {
+            if let Ok(request) = rx.recv() {
+                tx.send(WorkerResult {
+                    generation: request.generation,
+                    event: WorkerEvent::Failed {
+                        stage: Stage::Detail,
+                        message: WorkerError::Config,
+                    },
+                })
+                .unwrap();
+            }
+        });
+        let preview = PreviewLibrary::with_online_worker(
+            directory.path(),
+            WorkerHandle::from_channels(commands, events),
+        )
+        .unwrap();
+        assert!(preview.online_search("   ", 0, "").is_err());
+        assert!(preview.online_book("not-numeric").is_err());
+        let error = preview.online_book("100").err().unwrap();
+        assert!(error.contains("Loading book"));
+        assert!(!path.exists());
+        drop(preview);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn position_saves_survive_other_details_and_concurrent_search_while_preserving_nested_fields() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("library.json");
+        let initial = serde_json::to_vec(&json!({
+            "books": [{
+                "book": {"book_id": "100", "book_name": "渡江录", "author": "林舟", "book_extra": 7},
+                "origin": {"kind": "hongguo"},
+                "listing": {
+                    "book_id": "100",
+                    "book_name": "渡江录",
+                    "author": "林舟",
+                    "abstract": "山雨欲来",
+                    "genre_type": "0",
+                    "listing_extra": "keep"
+                },
+                "pinned": true,
+                "position": {"item_id": "stale-99", "chapter_title": "旧章节", "scroll": 50.0},
+                "catalog_ids": ["10", "11"],
+                "unread_updates": []
+            }]
+        }))
+        .unwrap();
+        std::fs::write(&path, &initial).unwrap();
+
+        let (commands, rx) = mpsc::sync_channel::<WorkerRequest>(4);
+        let (tx, events) = mpsc::sync_channel(4);
+        let (search_entered_tx, search_entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_search_tx, release_search_rx) = mpsc::sync_channel::<()>(1);
+        let server = thread::spawn(move || {
+            while let Ok(request) = rx.recv() {
+                let g = request.generation;
+                match request.command {
+                    WorkerCommand::Search { query } if query == "离线失败" => {
+                        tx.send(WorkerResult {
+                            generation: g,
+                            event: WorkerEvent::Failed {
+                                stage: Stage::Search,
+                                message: WorkerError::Unavailable,
+                            },
+                        })
+                        .unwrap();
+                    }
+                    WorkerCommand::Search { query } if query == "慢查询" => {
+                        let _ = search_entered_tx.send(());
+                        let _ = release_search_rx.recv();
+                        let _ = tx.send(WorkerResult {
+                            generation: g,
+                            event: WorkerEvent::SearchLoaded {
+                                query,
+                                page: search_page(vec![], 0, "sid-slow", 0),
+                            },
+                        });
+                    }
+                    WorkerCommand::LoadBook { book_id } => {
+                        let title = if book_id == "100" {
+                            "渡江录"
+                        } else {
+                            "远岸"
+                        };
+                        tx.send(WorkerResult {
+                            generation: g,
+                            event: WorkerEvent::BookLoaded {
+                                book: Book {
+                                    book_id: book_id.clone(),
+                                    title: title.into(),
+                                    author: "林舟".into(),
+                                },
+                                chapters: vec![
+                                    ChapterItem {
+                                        item_id: "10".into(),
+                                        title: "第一章 雾起".into(),
+                                        chapter_index: 0,
+                                    },
+                                    ChapterItem {
+                                        item_id: "11".into(),
+                                        title: "第二章 归舟".into(),
+                                        chapter_index: 1,
+                                    },
+                                ],
+                            },
+                        })
+                        .unwrap();
+                    }
+                    WorkerCommand::LoadChapter { book_id, item_id } => {
+                        assert_eq!((book_id.as_str(), item_id.as_str()), ("100", "10"));
+                        tx.send(WorkerResult {
+                            generation: g,
+                            event: WorkerEvent::ChapterLoaded {
+                                chapter: ChapterItem {
+                                    item_id,
+                                    title: "第一章 雾起".into(),
+                                    chapter_index: 0,
+                                },
+                                plaintext: "江上甲😀乙。".into(),
+                            },
+                        })
+                        .unwrap();
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            }
+        });
+
+        let preview = std::sync::Arc::new(
+            PreviewLibrary::with_online_worker(
+                directory.path(),
+                WorkerHandle::from_channels(commands, events),
+            )
+            .unwrap(),
+        );
+        assert!(preview.online_search("离线失败", 0, "").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), initial);
+        assert!(!directory.path().join("preview-backups").exists());
+
+        let fallback = preview.online_chapter("100", None).unwrap();
+        assert_eq!(fallback.chapter_id, "10");
+        assert!(fallback.position.is_none());
+        assert_eq!(fallback.catalog.len(), 2);
+        assert!(!directory.path().join("preview-backups").exists());
+
+        let other = preview.online_book("200").unwrap();
+        assert_eq!(other.title, "远岸");
+
+        let slow_preview = std::sync::Arc::clone(&preview);
+        let slow_search = thread::spawn(move || slow_preview.online_search("慢查询", 0, ""));
+        search_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+
+        let started = Instant::now();
+        preview
+            .save_online_position(
+                "100",
+                ReadingPosition {
+                    item_id: "10".into(),
+                    chapter_title: "ignored".into(),
+                    scroll: 16.0,
+                    text_anchor: Some((6, 0.5)),
+                },
+            )
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        release_search_tx.send(()).unwrap();
+        slow_search.join().unwrap().unwrap();
+
+        let raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["books"][0]["book"]["book_id"], "100");
+        assert_eq!(raw["books"][0]["book"]["book_extra"], 7);
+        assert_eq!(raw["books"][0]["listing"]["listing_extra"], "keep");
+        assert_eq!(raw["books"][0]["position"]["item_id"], "10");
+        drop(preview);
+        server.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires copied runtime assets in QIDU_PREVIEW_LIBRARY_DIR and performs live Hongguo requests"]
+    fn live_preview_searches_loads_reads_pins_and_resumes_in_copied_root() {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("QIDU_PREVIEW_LIBRARY_DIR").expect("QIDU_PREVIEW_LIBRARY_DIR"),
+        );
+        let mut active: Vec<_> = hongguo_reader_demo::library::data_root()
+            .into_iter()
+            .collect();
+        if let Some(home) = std::env::var_os("HOME") {
+            active.push(
+                std::path::PathBuf::from(home)
+                    .join("Library/Application Support/hongguo-reader-demo"),
+            );
+        }
+        let preview = PreviewLibrary::open(Some(&root), &active).unwrap();
+        let search = preview.online_search("修仙", 0, "").unwrap();
+        assert!(!search.books.is_empty());
+        let target = &search.books[0].id;
+        let detail = preview.online_book(target).unwrap();
+        assert!(!detail.catalog.is_empty());
+        let chapter = preview.online_chapter(target, None).unwrap();
+        assert_eq!(chapter.origin, "hongguo");
+        assert!(chapter.chapter_text.chars().count() > 20);
+        assert!(preview.online_pin(target, true).unwrap());
+        preview
+            .save_online_position(
+                target,
+                ReadingPosition {
+                    item_id: chapter.chapter_id.clone(),
+                    chapter_title: String::new(),
+                    scroll: 24.0,
+                    text_anchor: Some((0, 0.0)),
+                },
+            )
+            .unwrap();
+        drop(preview);
+
+        let reopened = PreviewLibrary::open(Some(&root), &active).unwrap();
+        let shelf = reopened.shelf().unwrap();
+        assert_eq!(shelf.books[0].id, *target);
+        assert_eq!(shelf.books[0].origin, "hongguo");
+        assert!(shelf.books[0].pinned);
+        let resumed = reopened.online_chapter(target, None).unwrap();
+        assert_eq!(resumed.chapter_id, chapter.chapter_id);
+        assert_eq!(resumed.position.unwrap().text_anchor, Some((0, 0.0)));
+    }
+}

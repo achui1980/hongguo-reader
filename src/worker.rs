@@ -204,6 +204,30 @@ impl WorkerHandle {
             Some(path),
         )
     }
+    /// Headless worker rooted explicitly here, never in the environment's data directory.
+    /// Runtime configuration and resource acquisition remain on the worker thread.
+    pub fn start_in_directory(root: PathBuf) -> Self {
+        Self::spawn_with_resources(
+            move || {
+                let valid_dir = root.is_absolute() && root.is_dir();
+                let config = if valid_dir {
+                    RuntimeConfig::from_sources(root.clone(), |key| std::env::var_os(key))
+                } else {
+                    Err(WorkerError::Config)
+                };
+                let cache = valid_dir.then(|| root.join("reader-cache.sqlite"));
+                (
+                    LiveBackend {
+                        config,
+                        session: None,
+                        registration_attempted: false,
+                    },
+                    cache,
+                )
+            },
+            || {},
+        )
+    }
     fn spawn<B: Backend + Send + 'static>(
         factory: impl FnOnce() -> B + Send + 'static,
         repaint: impl Fn() + Send + 'static,
@@ -215,6 +239,12 @@ impl WorkerHandle {
         repaint: impl Fn() + Send + 'static,
         cache_path: Option<PathBuf>,
     ) -> Self {
+        Self::spawn_with_resources(move || (factory(), cache_path), repaint)
+    }
+    fn spawn_with_resources<B: Backend + Send + 'static>(
+        factory: impl FnOnce() -> (B, Option<PathBuf>) + Send + 'static,
+        repaint: impl Fn() + Send + 'static,
+    ) -> Self {
         let (commands, rx) = mpsc::sync_channel::<WorkerRequest>(8);
         let (preloads, preload_rx) = mpsc::sync_channel::<(u64, String, String)>(1);
         let (downloads, download_rx) = mpsc::sync_channel::<DownloadChapter>(1);
@@ -224,7 +254,7 @@ impl WorkerHandle {
         let thread = thread::Builder::new()
             .name("reader-worker".into())
             .spawn(move || {
-                let mut backend = factory();
+                let (mut backend, cache_path) = factory();
                 let mut disk = cache_path.as_deref().and_then(ReaderCache::open);
                 let mut book: Option<Book> = None;
                 let mut chapters: Vec<ChapterItem> = Vec::new();
@@ -470,6 +500,13 @@ impl WorkerHandle {
     }
     pub fn try_recv(&self) -> Result<WorkerResult, mpsc::TryRecvError> {
         self.events.try_recv()
+    }
+    /// Wait for and consume one result without polling or requiring a repaint callback.
+    pub fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<WorkerResult, mpsc::RecvTimeoutError> {
+        self.events.recv_timeout(timeout)
     }
     pub fn invalidate(&self, generation: u64) {
         self.latest.store(generation, Ordering::Release);
@@ -1022,6 +1059,167 @@ fn decode(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn blocking_receive_consumes_results_and_preserves_channel_errors() {
+        let (commands, _requests) = mpsc::sync_channel(1);
+        let (results, events) = mpsc::sync_channel(1);
+        let worker = WorkerHandle::from_channels(commands, events);
+        assert!(matches!(
+            worker.recv_timeout(Duration::from_millis(1)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(
+            results
+                .send(WorkerResult {
+                    generation: 7,
+                    event: WorkerEvent::CacheCleared,
+                })
+                .is_ok()
+        );
+        let result = worker.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(result.generation, 7);
+        assert!(matches!(result.event, WorkerEvent::CacheCleared));
+        assert!(matches!(worker.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(results);
+        assert!(matches!(
+            worker.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn explicit_runtime_root_ignores_environment_data_directory_and_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("runtime.json"), b"not json").unwrap();
+        let jar = dir.path().join("isolated-signer.jar");
+        std::fs::write(
+            dir.path().join("runtime.json"),
+            serde_json::to_vec(&serde_json::json!({"HG_SIGNER_JAR": jar})).unwrap(),
+        )
+        .unwrap();
+        let config = RuntimeConfig::from_sources(dir.path().to_owned(), |key| {
+            matches!(key, "HG_READER_DATA_DIR" | "HOME")
+                .then(|| other.path().as_os_str().to_owned())
+        })
+        .unwrap();
+        assert_eq!(config.root, dir.path());
+        assert_eq!(config.signer.args[1], jar.as_os_str());
+    }
+
+    #[test]
+    fn directory_worker_reuses_original_cache_filename_without_runtime_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("runtime.json"), b"not json").unwrap();
+        let book = Book {
+            book_id: "100".into(),
+            title: "Isolated cache".into(),
+            author: "Synthetic".into(),
+        };
+        let chapters = vec![ChapterItem {
+            item_id: "10".into(),
+            title: "First".into(),
+            chapter_index: 0,
+        }];
+        {
+            let mut cache = ReaderCache::open(&dir.path().join("reader-cache.sqlite")).unwrap();
+            cache.put_book(&book, &chapters);
+            cache.put_chapter("100", "10", "Isolated text");
+        }
+        let worker = WorkerHandle::start_in_directory(dir.path().to_owned());
+        worker
+            .enqueue(WorkerRequest {
+                generation: 1,
+                command: WorkerCommand::LoadBook {
+                    book_id: "100".into(),
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            worker.recv_timeout(Duration::from_secs(3)).unwrap().event,
+            WorkerEvent::BookLoaded { book, chapters }
+                if book.title == "Isolated cache" && chapters[0].item_id == "10"
+        ));
+        worker
+            .enqueue(WorkerRequest {
+                generation: 2,
+                command: WorkerCommand::LoadChapter {
+                    book_id: "100".into(),
+                    item_id: "10".into(),
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            worker.recv_timeout(Duration::from_secs(3)).unwrap().event,
+            WorkerEvent::ChapterLoaded { plaintext, .. } if plaintext == "Isolated text"
+        ));
+    }
+
+    #[test]
+    fn directory_worker_invalid_root_reports_config_without_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("not-a-directory");
+        std::fs::write(&root, b"synthetic sentinel").unwrap();
+        let worker = WorkerHandle::start_in_directory(root.clone());
+        worker
+            .enqueue(WorkerRequest {
+                generation: 1,
+                command: WorkerCommand::Search {
+                    query: "synthetic".into(),
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            worker.recv_timeout(Duration::from_secs(3)).unwrap().event,
+            WorkerEvent::Progress {
+                stage: Stage::Search
+            }
+        ));
+        assert!(matches!(
+            worker.recv_timeout(Duration::from_secs(3)).unwrap().event,
+            WorkerEvent::Failed {
+                stage: Stage::Startup,
+                message: WorkerError::Config
+            }
+        ));
+        let missing = dir.path().join("missing-directory");
+        let missing_worker = WorkerHandle::start_in_directory(missing.clone());
+        missing_worker
+            .enqueue(WorkerRequest {
+                generation: 1,
+                command: WorkerCommand::Search {
+                    query: "synthetic".into(),
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            missing_worker
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .event,
+            WorkerEvent::Progress {
+                stage: Stage::Search
+            }
+        ));
+        assert!(matches!(
+            missing_worker
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .event,
+            WorkerEvent::Failed {
+                stage: Stage::Startup,
+                message: WorkerError::Config
+            }
+        ));
+        drop(missing_worker);
+        assert!(!missing.exists());
+        assert_eq!(std::fs::read(root).unwrap(), b"synthetic sentinel");
+    }
+
     #[test]
     fn online_reading_survives_worker_restart_offline() {
         struct Source(bool);

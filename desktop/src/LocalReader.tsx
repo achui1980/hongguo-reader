@@ -1,6 +1,6 @@
 import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { Button } from "./components/ui/button";
-import type { LocalChapter, Position, ReadingSettings } from "./local-library";
+import type { BookSource, LocalChapter, Position, ReadingSettings } from "./local-library";
 import { utf16Offset, visiblePosition } from "./reading-position";
 import { rangeForBytes } from "./reader-range";
 import type { TextMatch } from "./text-find";
@@ -11,7 +11,7 @@ type Props = {
   chapter: LocalChapter;
   settings: ReadingSettings;
   onSelect: (id: string) => void;
-  onPosition: (bookId: string, position: Position) => void;
+  onPosition: (bookId: string, position: Position, origin?: BookSource) => void;
   initialMatch?: TextMatch;
   ref?: Ref<ReaderHandle>;
 };
@@ -36,7 +36,7 @@ export function LocalReader({ chapter, settings, onSelect, onPosition, initialMa
       item_id: chapter.chapter_id, chapter_title: title,
       ...visiblePosition(body, viewport, layout.current.font_size * layout.current.line_height),
     };
-    report.current(chapter.book_id, position);
+    report.current(chapter.book_id, position, chapter.origin);
     return position;
   }
   useImperativeHandle(ref, () => ({ capture, locate: (match) => { scrollToMatch.current = Boolean(match); setActiveMatch(match ? { ...match } : undefined); } }));

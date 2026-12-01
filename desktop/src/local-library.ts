@@ -7,12 +7,15 @@ export type Position = {
   text_anchor: [number, number] | null;
 };
 
+export type BookSource = "local" | "hongguo";
+
 export type ShelfBook = {
   id: string;
   title: string;
   author: string;
   pinned: boolean;
   position: Position | null;
+  origin?: BookSource;
 };
 
 export type ReadingSettings = {
@@ -30,6 +33,7 @@ export type LocalChapter = {
   chapter_text: string;
   catalog: { id: string; title: string }[];
   position: Position | null;
+  origin?: BookSource;
 };
 
 export const defaultReadingSettings: ReadingSettings = {

@@ -189,10 +189,11 @@ use std::{
 };
 
 pub struct PreviewLibrary {
-    root: Option<PathBuf>,
+    pub(super) root: Option<PathBuf>,
     parsed: Mutex<Option<(String, ParsedBook)>>,
     pub(super) store: Option<crate::preview_store::PreviewStore>,
     pub(super) find_generation: std::sync::atomic::AtomicU64,
+    pub(super) online: crate::online_reader::OnlineSession,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -207,34 +208,36 @@ pub struct ReadingPreferences {
 
 #[derive(Serialize)]
 pub struct ShelfBook {
-    id: String,
-    title: String,
-    author: String,
-    pinned: bool,
-    position: Option<ReadingPosition>,
+    pub(super) id: String,
+    pub(super) title: String,
+    pub(super) author: String,
+    pub(super) pinned: bool,
+    pub(super) position: Option<ReadingPosition>,
+    pub(super) origin: &'static str,
 }
 
 #[derive(Serialize)]
 pub struct Shelf {
-    books: Vec<ShelfBook>,
-    settings: Settings,
-    writable: bool,
+    pub(super) books: Vec<ShelfBook>,
+    pub(super) settings: Settings,
+    pub(super) writable: bool,
 }
 
-#[derive(Serialize)]
-struct ChapterEntry {
-    id: String,
-    title: String,
+#[derive(Clone, Serialize)]
+pub struct ChapterEntry {
+    pub(super) id: String,
+    pub(super) title: String,
 }
 
 #[derive(Serialize)]
 pub struct ReaderChapter {
-    book_id: String,
-    book_title: String,
-    chapter_id: String,
-    chapter_text: String,
-    catalog: Vec<ChapterEntry>,
-    position: Option<ReadingPosition>,
+    pub(super) book_id: String,
+    pub(super) book_title: String,
+    pub(super) chapter_id: String,
+    pub(super) chapter_text: String,
+    pub(super) catalog: Vec<ChapterEntry>,
+    pub(super) position: Option<ReadingPosition>,
+    pub(super) origin: &'static str,
 }
 
 impl PreviewLibrary {
@@ -347,6 +350,7 @@ impl PreviewLibrary {
             parsed: Mutex::default(),
             store,
             find_generation: std::sync::atomic::AtomicU64::new(0),
+            online: crate::online_reader::OnlineSession::default(),
         })
     }
 
@@ -358,18 +362,21 @@ impl PreviewLibrary {
         }
     }
 
-    fn shelf(&self) -> Result<Shelf, String> {
+    pub(super) fn shelf(&self) -> Result<Shelf, String> {
         let library = self.library()?;
         let books = library
             .books
             .into_iter()
-            .filter(|saved| matches!(saved.origin, BookOrigin::Local { .. }))
             .map(|saved| ShelfBook {
                 id: saved.book.book_id,
                 title: saved.book.title,
                 author: saved.book.author,
                 pinned: saved.pinned,
                 position: saved.position,
+                origin: match saved.origin {
+                    BookOrigin::Hongguo => "hongguo",
+                    BookOrigin::Local { .. } => "local",
+                },
             })
             .collect();
         Ok(Shelf {
@@ -436,6 +443,7 @@ impl PreviewLibrary {
                     })
                     .collect(),
                 position,
+                origin: "local",
             })
         })
     }

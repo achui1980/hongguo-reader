@@ -21,7 +21,7 @@ async function fixture(writable = true) {
   page.on("pageerror", (error) => errors.push(error.message));
   await page.addInitScript(({ writable }) => {
     const text = Array.from({ length: 100 }, (_, i) => `第${i}段 甲😀乙。渡口的风吹来，一页页文字仍有自己的重量。`.repeat(3)).join("\n\n");
-    const initial = { books: [{ id: "local:test", title: "测试手记", author: "本地", pinned: true, position: null }], settings: { font_size: 22, line_height: 1.8, text_width: 720, paragraph_gap: 12, night: false, preload_ahead: 3 }, writable };
+    const initial = { books: [{ id: "local:test", title: "测试手记", author: "本地", pinned: true, position: null, origin: "local" }], settings: { font_size: 22, line_height: 1.8, text_width: 720, paragraph_gap: 12, night: false, preload_ahead: 3 }, writable };
     window.fixture = JSON.parse(localStorage.getItem("fixture") || "null") || initial;
     window.calls = [];
     window.fixture.books[0].bookmarks ??= [];
@@ -31,6 +31,10 @@ async function fixture(writable = true) {
     window.changedText = false;
     window.pauseFind = false;
     window.findJobs = [];
+    window.failOnlineSearch = false;
+    window.failOnlineBook = false;
+    window.pauseOnlineSearch = false;
+    window.onlineSearchJobs = [];
     window.pauseWrites = false;
     window.blockedWrites = [];
     window.releaseWrites = () => { window.pauseWrites = false; window.blockedWrites.splice(0).forEach((resolve) => resolve()); };
@@ -81,14 +85,54 @@ async function fixture(writable = true) {
           return structuredClone(window.fixture.books[0].bookmarks);
         }
         if (command === "local_chapter") {
-          const position = window.fixture.books[0].position;
+          const position = window.fixture.books.find((item) => item.id === args.bookId)?.position;
           const id = args.chapterId || position?.item_id || "local-chapter:0";
-          return { book_id: "local:test", book_title: "测试手记", chapter_id: id, chapter_text: window.changedText ? text.replaceAll("第20段", "第XX段") : text, catalog: [{ id: "local-chapter:0", title: "第一章 起点" }, { id: "local-chapter:1", title: "第二章 渡口" }], position: position?.item_id === id ? position : null };
+          return { book_id: "local:test", book_title: "测试手记", chapter_id: id, chapter_text: window.changedText ? text.replaceAll("第20段", "第XX段") : text, catalog: [{ id: "local-chapter:0", title: "第一章 起点" }, { id: "local-chapter:1", title: "第二章 渡口" }], position: position?.item_id === id ? position : null, origin: "local" };
+        }
+        if (command === "online_search") {
+          if (!writable) throw new Error("尚未连接预览书库");
+          if (window.failOnlineSearch) throw new Error("fixture online search failed");
+          const query = args.query.trim();
+          const page = query === "无结果"
+            ? { query, books: [], next_offset: 0, search_id: "", has_more: false }
+            : args.offset
+              ? { query, books: [{ id: "200", title: "远岸夜航", author: "林舟", description: "第二页小说", status: "完结", rating: "8.8 分", category: "悬疑", words: "180000", reads: "8000" }], next_offset: 4, search_id: "sid-2", has_more: false }
+              : { query, books: [{ id: "100", title: "渡江录", author: "林舟", description: "山雨欲来风满楼", status: "连载中", rating: "9.1 分", category: "悬疑", words: "320000", reads: "12000" }], next_offset: 3, search_id: "sid-1", has_more: true };
+          if (window.pauseOnlineSearch) return new Promise((resolve) => window.onlineSearchJobs.push(() => resolve(page)));
+          return page;
+        }
+        if (command === "online_book") {
+          if (window.failOnlineBook) throw new Error("fixture online book failed");
+          let book = window.fixture.books.find((item) => item.id === args.bookId);
+          if (!book) {
+            book = { id: args.bookId, title: "渡江录", author: "林舟", pinned: false, position: null, origin: "hongguo" };
+            window.fixture.books.push(book);
+            localStorage.setItem("fixture", JSON.stringify(window.fixture));
+          }
+          return { id: book.id, title: book.title, author: book.author, pinned: book.pinned, position: structuredClone(book.position), catalog: [{ id: "10", title: "第一章 雾起" }, { id: "11", title: "第二章 归舟" }], card: { id: book.id, title: book.title, author: book.author, description: "山雨欲来风满楼", status: "连载中", rating: "9.1 分", category: "悬疑", words: "320000", reads: "12000" } };
+        }
+        if (command === "online_pin") {
+          const book = window.fixture.books.find((item) => item.id === args.bookId);
+          book.pinned = args.pinned;
+          localStorage.setItem("fixture", JSON.stringify(window.fixture));
+          return book.pinned;
+        }
+        if (command === "online_chapter") {
+          const book = window.fixture.books.find((item) => item.id === args.bookId) || { position: null };
+          const id = args.chapterId || book.position?.item_id || "10";
+          return { book_id: args.bookId, book_title: "渡江录", chapter_id: id, chapter_text: text, catalog: [{ id: "10", title: "第一章 雾起" }, { id: "11", title: "第二章 归舟" }], position: book.position?.item_id === id ? structuredClone(book.position) : null, origin: "hongguo" };
         }
         if (command.startsWith("save_")) {
           if (window.pauseWrites) await new Promise((resolve) => window.blockedWrites.push(resolve));
           if (window.failWrites) throw new Error("fixture disk full");
-          if (command === "save_local_position") window.fixture.books[0].position = args.position;
+          if (command === "save_local_position" || command === "save_online_position") {
+            const index = window.fixture.books.findIndex((item) => item.id === args.bookId);
+            if (index >= 0) {
+              const [book] = window.fixture.books.splice(index, 1);
+              book.position = args.position;
+              window.fixture.books.unshift(book);
+            }
+          }
           else Object.assign(window.fixture.settings, args.settings);
           localStorage.setItem("fixture", JSON.stringify(window.fixture));
           return;
@@ -413,6 +457,86 @@ test("bookmarks retain actual positions, jump within/across chapters, delete and
     await page.waitForFunction(() => fixture.books[0].bookmarks.length === 0);
     await page.getByRole("button", { name: "书签", exact: true }).click();
     await panel.getByText("暂无书签", { exact: true }).waitFor();
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("Hongguo search, pagination, detail, online reading, pinning and shelf resume handle errors and stale replies", async () => {
+  const disconnected = await fixture(false);
+  try {
+    await disconnected.page.getByRole("button", { name: "发现", exact: true }).click();
+    await disconnected.page.getByText(/QIDU_PREVIEW_LIBRARY_DIR/).waitFor();
+    assert.equal(await disconnected.page.getByRole("button", { name: "搜索", exact: true }).isDisabled(), true);
+    assert.deepEqual(disconnected.errors, []);
+  } finally { await disconnected.context.close(); }
+
+  const { context, page, errors } = await fixture();
+  try {
+    await page.getByRole("button", { name: "发现", exact: true }).click();
+    const input = page.getByRole("textbox", { name: "搜索红果小说" });
+    await page.evaluate(() => { window.failOnlineSearch = true; });
+    await input.fill("山雨");
+    await input.press("Enter");
+    await page.getByRole("alert").waitFor();
+    await page.evaluate(() => { window.failOnlineSearch = false; window.pauseOnlineSearch = true; });
+    await page.getByRole("button", { name: "重试搜索" }).click();
+    await page.waitForFunction(() => onlineSearchJobs.length === 1);
+    await page.evaluate(() => { window.pauseOnlineSearch = false; });
+    await input.fill("无结果");
+    await input.press("Enter");
+    await page.getByText("没有找到匹配的小说。", { exact: true }).waitFor();
+    await page.evaluate(() => onlineSearchJobs.shift()?.());
+    assert.equal(await page.getByText("渡江录").count(), 0, "stale search response must not overwrite newer query");
+
+    await input.fill("渡江");
+    await input.press("Enter");
+    await page.getByRole("heading", { name: "渡江录" }).waitFor();
+    await page.getByRole("button", { name: "加载更多" }).click();
+    await page.getByRole("heading", { name: "远岸夜航" }).waitFor();
+
+    await page.evaluate(() => { window.failOnlineBook = true; });
+    await page.getByRole("button", { name: "查看《渡江录》详情" }).click();
+    await page.getByRole("alert").waitFor();
+    await page.evaluate(() => { window.failOnlineBook = false; });
+    await page.getByRole("button", { name: "重试详情" }).click();
+    await page.getByText("第一章 雾起").waitFor();
+
+    // Toggling night mode during the 350ms settings debounce window must not be clobbered by onShelfChanged.
+    await page.getByRole("button", { name: "夜间模式", exact: true }).click();
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "night");
+    await page.getByRole("button", { name: "加入收藏" }).click();
+    await page.getByRole("button", { name: "已收藏" }).waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "night", "shelf refresh must not clobber debounced theme/settings");
+
+    await page.getByRole("button", { name: "开始阅读" }).click();
+    await page.getByRole("heading", { name: "第一章 雾起" }).waitFor();
+    assert.equal(await page.getByRole("button", { name: "书签", exact: true }).count(), 0, "unimplemented online bookmarks must not appear");
+    await page.keyboard.press("ControlOrMeta+f");
+    assert.equal(await page.getByRole("button", { name: "跨章节", exact: true }).count(), 0, "unimplemented online whole-book search must not appear");
+    await page.keyboard.press("Escape");
+
+    // Returning to Discover preserves the open detail/search context instead of wiping it.
+    await page.getByRole("button", { name: "发现", exact: true }).click();
+    await page.getByRole("button", { name: "返回搜索结果" }).waitFor();
+    await page.getByRole("button", { name: "沉浸阅读", exact: true }).click();
+    await page.getByRole("heading", { name: "第一章 雾起" }).waitFor();
+
+    const workspace = page.locator(".workspace");
+    await workspace.evaluate((element) => { element.scrollTop = 1950; });
+    await page.setViewportSize({ width: 520, height: 720 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await page.getByRole("button", { name: "收藏", exact: true }).click();
+    await page.getByRole("textbox", { name: "查找书架书籍" }).waitFor();
+    await page.getByRole("heading", { name: "渡江录" }).waitFor();
+    await page.getByRole("button", { name: /阅读《测试手记》/ }).click();
+    await page.getByRole("heading", { name: "第一章 起点" }).waitFor();
+    await page.getByRole("button", { name: "收藏", exact: true }).click();
+    await page.getByRole("button", { name: "继续阅读《渡江录》" }).click();
+    await page.getByRole("heading", { name: "第一章 雾起" }).waitFor();
+    assert.ok(Math.abs(await workspace.evaluate((element) => element.scrollTop) - 1950) < 4);
+    const misrouted = await page.evaluate(() => calls.filter(({ command, args }) => (command === "save_online_position" && args.bookId !== "100") || (command === "save_local_position" && args.bookId === "100")));
+    assert.deepEqual(misrouted, []);
+    assert.equal(await page.evaluate(() => calls.some(({ command }) => command === "save_online_position")), true);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

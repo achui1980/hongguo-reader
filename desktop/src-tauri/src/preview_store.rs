@@ -60,7 +60,11 @@ impl PreviewStore {
         serde_json::from_slice::<hongguo_reader_demo::library::Library>(&original)
             .map_err(|e| format!("预览书库格式错误，未覆盖原文件：{e}"))?;
         let mut document: Value = serde_json::from_slice(&original).map_err(|e| e.to_string())?;
+        let before = document.clone();
         change(&mut document)?;
+        if document == before && (path.exists() || document == serde_json::json!({})) {
+            return Ok(());
+        }
         let bytes = serde_json::to_vec(&document).map_err(|e| e.to_string())?;
         if bytes.len() > MAX_BYTES {
             return Err("预览书库超过 4 MiB，未保存".into());

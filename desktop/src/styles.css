@@ -71,6 +71,14 @@
 .shelf-books li { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 0; border-top: 1px solid var(--line); }
 .shelf-books h2 { font: 700 20px var(--reading-serif); overflow-wrap: anywhere; }
 .shelf-books p { color: var(--soft); font-size: 13px; }
+.discover code { padding: 1px 5px; border-radius: 4px; background: var(--tint); }
+.discover-abstract { margin-top: 6px; color: var(--soft); font-size: 13px; overflow-wrap: anywhere; }
+.online-detail h2 { margin-top: 12px; font: 700 26px var(--reading-serif); overflow-wrap: anywhere; }
+.online-detail h3 { margin-block: 18px 8px; font-weight: 700; }
+.discover-meta { margin-top: 4px; color: var(--soft); font-size: 13px; }
+.discover-catalog li { border-top: 1px solid var(--line); }
+.discover-catalog li button { width: 100%; justify-content: start; white-space: normal; text-align: left; height: auto; min-height: 36px; }
+.discover-catalog [aria-current="true"] { background: var(--tint); color: var(--forest); }
 .catalog-overlay { position: fixed; inset: 0; background: rgb(0 0 0 / .24); }
 .catalog-panel { position: fixed; inset: 0 auto 0 0; width: min(320px, 85vw); display: flex; flex-direction: column; padding: 18px; background: var(--shell); border-right: 1px solid var(--line); }
 .catalog-panel header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }

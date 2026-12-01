@@ -7,6 +7,7 @@ import { findMatches, stepMatch, type TextMatch } from "./text-find";
 type Props = {
   bookId: string;
   chapter?: LocalChapter;
+  allowBookSearch?: boolean;
   open: boolean;
   focusKey: number;
   jumpError?: string;
@@ -15,7 +16,7 @@ type Props = {
   onJump: (hit: FindHit, query: string) => void;
 };
 
-export function ReaderFind({ bookId, chapter, open, focusKey, jumpError, onClose, onLocate, onJump }: Props) {
+export function ReaderFind({ bookId, chapter, allowBookSearch = true, open, focusKey, jumpError, onClose, onLocate, onJump }: Props) {
   const [query, setQuery] = useState("");
   const [across, setAcross] = useState(false);
   const [selected, setSelected] = useState(-1);
@@ -36,6 +37,7 @@ export function ReaderFind({ bookId, chapter, open, focusKey, jumpError, onClose
     else { setQuery(""); setSelected(-1); invalidate(); }
   }, [open, focusKey]);
   useEffect(() => { setSelected(-1); }, [chapter?.chapter_id, query]);
+  useEffect(() => { if (!allowBookSearch && across) { invalidate(); setAcross(false); } }, [allowBookSearch, across]);
   useEffect(() => () => {
     generation.current += 1;
     if (pending.current) void cancelBookFind().catch(() => {});
@@ -66,7 +68,7 @@ export function ReaderFind({ bookId, chapter, open, focusKey, jumpError, onClose
     <div className="find-controls">
       <div className="find-modes">
         <Button variant="ghost" aria-pressed={!across} onClick={() => { invalidate(); setAcross(false); onLocate(undefined); }}>章内查找</Button>
-        <Button variant="ghost" aria-pressed={across} onClick={() => { invalidate(); setAcross(true); onLocate(undefined); }}>跨章节</Button>
+        {allowBookSearch && <Button variant="ghost" aria-pressed={across} onClick={() => { invalidate(); setAcross(true); onLocate(undefined); }}>跨章节</Button>}
       </div>
       <input ref={input} aria-label="查找正文" placeholder="查找正文…" value={query} onChange={(event) => {
         setQuery(event.target.value); setSelected(-1); invalidate(); onLocate(undefined);
