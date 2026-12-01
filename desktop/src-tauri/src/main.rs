@@ -3,8 +3,28 @@
     windows_subsystem = "windows"
 )]
 
+mod local_reader;
+
 fn main() {
+    use tauri::Manager;
+
     tauri::Builder::default()
+        .setup(|app| {
+            let root = std::env::var_os("QIDU_PREVIEW_LIBRARY_DIR").map(std::path::PathBuf::from);
+            let mut active: Vec<_> = hongguo_reader_demo::library::data_root()
+                .into_iter()
+                .collect();
+            if let Ok(home) = app.path().home_dir() {
+                active.push(home.join("Library/Application Support/hongguo-reader-demo"));
+            }
+            let library = local_reader::PreviewLibrary::open(root.as_deref(), &active);
+            app.manage(library.map(std::sync::Arc::new));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            local_reader::local_shelf,
+            local_reader::local_chapter
+        ])
         .run(tauri::generate_context!())
         .expect("could not start the Qidu desktop preview");
 }

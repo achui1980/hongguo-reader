@@ -53,6 +53,23 @@
 .chapter-text { font: 21px/1.94 var(--reading-serif); letter-spacing: .035em; }
 .chapter-text p { text-indent: 2em; }
 .chapter-text p + p { margin-top: .75em; }
+.local-text p { white-space: pre-wrap; overflow-wrap: anywhere; text-indent: 0; }
+.chapter-controls { display: flex; justify-content: space-between; margin-top: 40px; padding-top: 18px; border-top: 1px solid var(--line); }
+.shelf-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 22px; }
+.shelf-filters input { padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; min-width: 0; flex: 1 1 180px; }
+.shelf-books li { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 0; border-top: 1px solid var(--line); }
+.shelf-books h2 { font: 700 20px var(--reading-serif); overflow-wrap: anywhere; }
+.shelf-books p { color: var(--soft); font-size: 13px; }
+.catalog-overlay { position: fixed; inset: 0; background: rgb(0 0 0 / .24); }
+.catalog-panel { position: fixed; inset: 0 auto 0 0; width: min(320px, 85vw); display: flex; flex-direction: column; padding: 18px; background: var(--shell); border-right: 1px solid var(--line); }
+.catalog-panel header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+.catalog-panel h2 { font: 700 22px var(--reading-serif); }
+.catalog-panel ol { overflow: auto; }
+.catalog-panel li button { width: 100%; justify-content: start; white-space: normal; text-align: left; height: auto; min-height: 36px; }
+.catalog-panel [aria-current="true"] { background: var(--tint); color: var(--forest); }
+.layout-panel { border: 1px solid var(--line); border-radius: 10px; padding: 14px; background: var(--shell); box-shadow: 0 5px 16px rgb(0 0 0 / .12); }
+.layout-panel label { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
+.layout-panel input { grid-column: 1 / -1; accent-color: var(--forest); }
 .empty-scene > p:not(.eyebrow) { margin: 10px 0 24px; color: var(--soft); }
 .status { display: flex; justify-content: space-between; gap: 8px; padding: 8px 24px; border-top: 1px solid var(--line); }
 
@@ -60,6 +77,12 @@
   .toolbar, .status { padding-inline: 12px; }
   .toolbar { gap: 5px; }
   .chapter, .empty-scene { padding-inline: 20px; }
+}
+
+@media (max-width: 460px) {
+  .brand { display: none; }
+  .toolbar { grid-template-columns: 1fr auto; }
+  .toolbar [data-slot="button"] { padding-inline: 8px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
