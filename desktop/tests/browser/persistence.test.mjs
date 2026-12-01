@@ -66,16 +66,17 @@ async function fixture(writable = true) {
           if (window.failFind) throw new Error("fixture search failed");
           const query = args.query.trim(), hits = [];
           const currentText = window.changedText ? text.replaceAll("第20段", "第XX段") : text;
-          for (let chapter = 0; chapter < 2; chapter++) {
+          const online = args.bookId === "100";
+          for (let chapter = 0; chapter < (online ? 1 : 2); chapter++) {
             let cursor = 0;
             for (;;) {
               const start = currentText.indexOf(query, cursor);
               if (start < 0 || !query) break;
-              hits.push({ chapter_id: `local-chapter:${chapter}`, chapter_title: chapter ? "第二章 渡口" : "第一章 起点", start: new TextEncoder().encode(currentText.slice(0, start)).length, end: new TextEncoder().encode(currentText.slice(0, start + query.length)).length, excerpt: query });
+              hits.push({ chapter_id: online ? "11" : `local-chapter:${chapter}`, chapter_title: online ? "第二章 归舟" : chapter ? "第二章 渡口" : "第一章 起点", start: new TextEncoder().encode(currentText.slice(0, start)).length, end: new TextEncoder().encode(currentText.slice(0, start + query.length)).length, excerpt: query });
               cursor = start + query.length;
             }
           }
-          const report = { total: 2, scanned: 2, truncated: hits.length > 200, hits: hits.slice(0, 200) };
+          const report = { total: 2, scanned: online ? 1 : 2, truncated: hits.length > 200, hits: hits.slice(0, 200) };
           if (window.pauseFind) return new Promise((resolve) => window.findJobs.push(() => resolve(report)));
           return report;
         }
@@ -141,7 +142,7 @@ async function fixture(writable = true) {
         if (command === "online_chapter") {
           const book = window.fixture.books.find((item) => item.id === args.bookId) || { position: null };
           const id = args.chapterId || book.position?.item_id || "10";
-          return { book_id: args.bookId, book_title: "渡江录", chapter_id: id, chapter_text: text, catalog: [{ id: "10", title: "第一章 雾起" }, { id: "11", title: "第二章 归舟" }], position: book.position?.item_id === id ? structuredClone(book.position) : null, origin: "hongguo" };
+          return { book_id: args.bookId, book_title: "渡江录", chapter_id: id, chapter_text: window.changedText ? text.replaceAll("第20段", "第XX段") : text, catalog: [{ id: "10", title: "第一章 雾起" }, { id: "11", title: "第二章 归舟" }], position: book.position?.item_id === id ? structuredClone(book.position) : null, origin: "hongguo" };
         }
         if (command.startsWith("save_")) {
           if (window.pauseWrites) await new Promise((resolve) => window.blockedWrites.push(resolve));
@@ -675,7 +676,7 @@ test("Hongguo search, pagination, detail, online reading, pinning and shelf resu
     await page.getByRole("heading", { name: "第一章 雾起" }).waitFor();
     assert.equal(await page.getByRole("button", { name: "书签", exact: true }).count(), 1);
     await page.keyboard.press("ControlOrMeta+f");
-    assert.equal(await page.getByRole("button", { name: "跨章节", exact: true }).count(), 0, "unimplemented online whole-book search must not appear");
+    assert.equal(await page.getByRole("button", { name: "已缓存章节", exact: true }).count(), 1);
     await page.keyboard.press("Escape");
 
     // Returning to Discover preserves the open detail/search context instead of wiping it.
@@ -746,5 +747,33 @@ test("online bookmarks read legacy marks, jump across chapters, isolate books an
     assert.equal(await page.evaluate(() => fixture.books.find((b) => b.id === "local:test").bookmarks.length), 0);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     assert.deepEqual(errors, []);
+  } finally {await context.close();}
+});
+
+test("Hongguo cached find exposes partial coverage and validates online result jumps", async () => {
+  const {context,page,errors} = await fixture();
+  try {
+    await page.evaluate(() => { fixture.books.push({id:"100",title:"渡江录",author:"林舟",pinned:true,origin:"hongguo",position:null}); localStorage.setItem("fixture",JSON.stringify(fixture)); });
+    await page.reload();
+    await page.getByRole("button",{name:"开始阅读《渡江录》"}).click();
+    await page.getByRole("heading",{name:"第一章 雾起"}).waitFor();
+    await page.keyboard.press("ControlOrMeta+f");
+    await page.getByRole("button",{name:"已缓存章节",exact:true}).click();
+    const panel=page.getByRole("region",{name:"正文查找"});
+    assert.match(await panel.innerText(),/不.*下载/);
+    await panel.getByRole("textbox",{name:"查找正文"}).fill("第20段");
+    await panel.getByRole("button",{name:"搜索",exact:true}).click();
+    await page.getByText("已搜索 1/2 章（仅本地可用正文）",{exact:true}).waitFor();
+    await panel.getByRole("button",{name:/第二章 归舟 · 第20段/}).first().click();
+    await page.getByRole("heading",{name:"第二章 归舟"}).waitFor();
+    await page.locator("[data-find-highlight]").first().waitFor();
+    assert.equal(await page.evaluate(() => calls.filter(c=>["online_search","online_browse","local_chapter"].includes(c.command)).length),0);
+    await page.evaluate(() => {window.changedText=true;});
+    await panel.getByRole("button",{name:/第二章 归舟 · 第20段/}).first().click();
+    await page.getByRole("alert").filter({hasText:"章节正文已变化"}).waitFor();
+    assert.equal(await page.locator("[data-find-highlight]").count(),0);
+    await page.setViewportSize({width:520,height:720});
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),true);
+    assert.deepEqual(errors,[]);
   } finally {await context.close();}
 });

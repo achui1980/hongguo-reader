@@ -3,6 +3,60 @@ use hongguo_reader_demo::local_books::ParsedBook;
 use serde::Serialize;
 use std::sync::atomic::Ordering;
 
+pub(super) fn scan_cached(
+    path: &std::path::Path,
+    id: &str,
+    catalog: &[hongguo_reader_demo::model::ChapterItem],
+    query: &str,
+    cancelled: impl Fn() -> bool,
+) -> Result<FindReport, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("请输入要查找的文字".into());
+    }
+    let mut report = FindReport {
+        total: catalog.len(),
+        scanned: 0,
+        hits: Vec::new(),
+        truncated: false,
+    };
+    if cancelled() {
+        return Err("搜索已取消".into());
+    }
+    if !path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(report);
+    }
+    // Never use ReaderCache::open/get here: those create tables and update LRU timestamps.
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| e.to_string())?;
+    let mut body = db.prepare_cached("SELECT COALESCE((SELECT payload FROM offline_v1 WHERE book=?1 AND item=?2), (SELECT payload FROM reading_v1 WHERE book=?1 AND item=?2))").map_err(|e| e.to_string())?;
+    for chapter in catalog {
+        if cancelled() {
+            return Err("搜索已取消".into());
+        }
+        let payload: Option<Vec<u8>> = body
+            .query_row((id, &chapter.item_id), |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        if let Some(payload) = payload {
+            let text = String::from_utf8(payload).map_err(|e| e.to_string())?;
+            report.scanned += 1;
+            append_matches(
+                &mut report,
+                &chapter.item_id,
+                &chapter.title,
+                &text,
+                query,
+                &cancelled,
+            )?;
+        }
+    }
+    if cancelled() {
+        return Err("搜索已取消".into());
+    }
+    Ok(report)
+}
+
 #[derive(Serialize)]
 pub struct FindHit {
     chapter_id: String,
@@ -40,45 +94,14 @@ fn scan(
             return Err("搜索已取消".into());
         }
         report.scanned += 1;
-        for (start, matched) in chapter.text.match_indices(query) {
-            if cancelled() {
-                return Err("搜索已取消".into());
-            }
-            if report.hits.len() == 200 {
-                report.truncated = true;
-                break;
-            }
-            let end = start + matched.len();
-            let left = chapter.text[..start]
-                .char_indices()
-                .rev()
-                .nth(23)
-                .map_or(0, |(i, _)| i);
-            let right = chapter.text[end..]
-                .char_indices()
-                .nth(24)
-                .map_or(chapter.text.len(), |(i, _)| end + i);
-            let excerpt = format!(
-                "{}{}{}",
-                if left > 0 { "…" } else { "" },
-                chapter.text[left..right]
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                if right < chapter.text.len() {
-                    "…"
-                } else {
-                    ""
-                }
-            );
-            report.hits.push(FindHit {
-                chapter_id: chapter.item_id.clone(),
-                chapter_title: chapter.title.clone(),
-                start,
-                end,
-                excerpt,
-            });
-        }
+        append_matches(
+            &mut report,
+            &chapter.item_id,
+            &chapter.title,
+            &chapter.text,
+            query,
+            &cancelled,
+        )?;
     }
     if cancelled() {
         return Err("搜索已取消".into());
@@ -86,8 +109,83 @@ fn scan(
     Ok(report)
 }
 
+fn append_matches(
+    report: &mut FindReport,
+    id: &str,
+    title: &str,
+    text: &str,
+    query: &str,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(), String> {
+    for (start, matched) in text.match_indices(query) {
+        if cancelled() {
+            return Err("搜索已取消".into());
+        }
+        if report.hits.len() == 200 {
+            report.truncated = true;
+            break;
+        }
+        let end = start + matched.len();
+        let left = text[..start]
+            .char_indices()
+            .rev()
+            .nth(23)
+            .map_or(0, |(i, _)| i);
+        let right = text[end..]
+            .char_indices()
+            .nth(24)
+            .map_or(text.len(), |(i, _)| end + i);
+        let excerpt = format!(
+            "{}{}{}",
+            if left > 0 { "…" } else { "" },
+            text[left..right]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+            if right < text.len() { "…" } else { "" }
+        );
+        report.hits.push(FindHit {
+            chapter_id: id.to_owned(),
+            chapter_title: title.to_owned(),
+            start,
+            end,
+            excerpt,
+        });
+    }
+    Ok(())
+}
+
 impl PreviewLibrary {
-    fn find(&self, id: &str, query: &str, generation: u64) -> Result<FindReport, String> {
+    fn find_cached(&self, id: &str, query: &str, generation: u64) -> Result<FindReport, String> {
+        let catalog = self.online_find_catalog(id)?;
+        let root = self.root.as_ref().ok_or("未连接书库")?;
+        scan_cached(
+            &root.join("reader-cache.sqlite"),
+            id,
+            &catalog,
+            query,
+            || self.find_generation.load(Ordering::Relaxed) != generation,
+        )
+    }
+
+    pub(super) fn find(
+        &self,
+        id: &str,
+        query: &str,
+        generation: u64,
+    ) -> Result<FindReport, String> {
+        let library = self.library()?;
+        let saved = library
+            .books
+            .iter()
+            .find(|saved| saved.book.book_id == id)
+            .ok_or("书籍不在书库中")?;
+        if matches!(
+            saved.origin,
+            hongguo_reader_demo::library::BookOrigin::Hongguo
+        ) {
+            return self.find_cached(id, query, generation);
+        }
         self.with_local_book(id, |_, book| {
             scan(book, query, || {
                 self.find_generation.load(Ordering::Relaxed) != generation
@@ -129,6 +227,62 @@ pub fn cancel_local_find(
 mod tests {
     use super::*;
     use hongguo_reader_demo::{library::LocalFormat, local_books::LocalChapter};
+
+    #[test]
+    fn cached_find_reads_offline_first_in_catalog_order_without_writes_or_network() {
+        use hongguo_reader_demo::model::ChapterItem;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reader-cache.sqlite");
+        let catalog: Vec<_> = (0..4)
+            .map(|i| ChapterItem {
+                item_id: i.to_string(),
+                title: format!("第{i}章"),
+                chapter_index: i,
+            })
+            .collect();
+        assert_eq!(
+            scan_cached(&path, "book", &catalog, "星光", || false)
+                .unwrap()
+                .scanned,
+            0
+        );
+        assert!(!path.exists());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE reading_v1(book TEXT,item TEXT,payload BLOB,touched INTEGER); CREATE TABLE offline_v1(book TEXT,item TEXT,payload BLOB);
+            INSERT INTO reading_v1 VALUES ('book','0',CAST('过期星光' AS BLOB),7),('book','1',CAST('甲😀星光' AS BLOB),8),('other','2',CAST('星光' AS BLOB),9),('book','orphan',CAST('星光' AS BLOB),10);
+            INSERT INTO offline_v1 VALUES ('book','0',CAST('下载星光' AS BLOB)),('book','3',CAST('星光星光' AS BLOB));").unwrap();
+        drop(db);
+        let bytes = std::fs::read(&path).unwrap();
+        let report = scan_cached(&path, "book", &catalog, " 星光 ", || false).unwrap();
+        assert_eq!(
+            (report.total, report.scanned, report.truncated),
+            (4, 3, false)
+        );
+        assert_eq!(
+            report
+                .hits
+                .iter()
+                .map(|h| (h.chapter_id.as_str(), h.start, h.end))
+                .collect::<Vec<_>>(),
+            vec![("0", 6, 12), ("1", 7, 13), ("3", 0, 6), ("3", 6, 12)]
+        );
+        assert_eq!(report.hits[0].excerpt, "下载星光");
+        assert!(scan_cached(&path, "book", &catalog, "星光", || true).is_err());
+        assert!(scan_cached(&path, "book", &catalog, " ", || false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "UPDATE offline_v1 SET payload=?1 WHERE item='3'",
+            ["星光".repeat(205).as_bytes()],
+        )
+        .unwrap();
+        drop(db);
+        let report = scan_cached(&path, "book", &catalog, "星光", || false).unwrap();
+        assert_eq!(report.hits.len(), 200);
+        assert!(report.truncated);
+        std::fs::write(&path, b"not sqlite").unwrap();
+        assert!(scan_cached(&path, "book", &catalog, "星光", || false).is_err());
+    }
 
     fn book() -> ParsedBook {
         ParsedBook {

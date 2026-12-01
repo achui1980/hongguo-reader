@@ -274,7 +274,7 @@ export function App() {
           </Button>
         </div>
       </div>
-      {scene === "reader" && request && <ReaderFind key={request.bookId} bookId={request.bookId} chapter={chapter} allowBookSearch={request.origin !== "hongguo"} open={findOpen} focusKey={findFocus} onClose={closeFind}
+      {scene === "reader" && request && <ReaderFind key={request.bookId} bookId={request.bookId} chapter={chapter} cachedOnly={request.origin === "hongguo"} open={findOpen} focusKey={findFocus} onClose={closeFind}
         jumpError={result?.request === request ? result.findError : undefined}
         onLocate={(match) => { if (!match) setFindTarget(undefined); reader.current?.locate(match); }} onJump={(hit, query) => {
           reader.current?.capture();

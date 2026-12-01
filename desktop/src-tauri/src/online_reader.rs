@@ -71,6 +71,19 @@ pub struct OnlineBookView {
     pub card: Option<OnlineCard>,
 }
 
+impl PreviewLibrary {
+    pub(super) fn online_find_catalog(&self, id: &str) -> Result<Vec<ChapterItem>, String> {
+        self.online
+            .memory
+            .lock()
+            .map_err(|e| e.to_string())?
+            .books
+            .get(id)
+            .map(|(_, catalog)| catalog.clone())
+            .ok_or_else(|| "请先打开这本红果书籍的目录".into())
+    }
+}
+
 impl OnlineWorker {
     fn start(root: &std::path::Path) -> Self {
         Self::from_worker(WorkerHandle::start_in_directory(root.to_owned()))
@@ -710,6 +723,58 @@ mod tests {
     };
     use serde_json::{Value, json};
     use std::{sync::mpsc, thread};
+
+    #[test]
+    fn online_find_routes_to_read_only_cache_without_starting_worker_or_saving_progress() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("library.json");
+        let original = json!({"reading_stats":{"minutes":42},"books":[{"book":{"book_id":"100","book_name":"渡江录","author":"林舟"},"origin":{"kind":"hongguo"},"pinned":true,"position":{"item_id":"10","chapter_title":"雾起","scroll":12.0}}]});
+        let bytes = serde_json::to_vec(&original).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let preview = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
+        assert!(
+            preview.find("100", "星光", 0).is_err(),
+            "need the loaded catalog, never fetch one for search"
+        );
+        preview.online.memory.lock().unwrap().books.insert(
+            "100".into(),
+            (
+                Book {
+                    book_id: "100".into(),
+                    title: "渡江录".into(),
+                    author: "林舟".into(),
+                },
+                vec![ChapterItem {
+                    item_id: "10".into(),
+                    title: "雾起".into(),
+                    chapter_index: 0,
+                }],
+            ),
+        );
+        assert!(
+            preview.find("100", "星光", 0).is_ok(),
+            "missing cache is an empty report, not a download"
+        );
+        let cache = directory.path().join("reader-cache.sqlite");
+        assert!(!cache.exists());
+        let db = rusqlite::Connection::open(&cache).unwrap();
+        db.execute_batch("CREATE TABLE reading_v1(book TEXT,item TEXT,payload BLOB,touched INTEGER); CREATE TABLE offline_v1(book TEXT,item TEXT,payload BLOB); INSERT INTO reading_v1 VALUES ('100','10',CAST('甲😀星光' AS BLOB),19);").unwrap();
+        drop(db);
+        let before = std::fs::read(&cache).unwrap();
+        let report = serde_json::to_value(preview.find("100", "星光", 0).unwrap()).unwrap();
+        assert_eq!(report["hits"][0]["start"], 7);
+        assert_eq!(report["scanned"], 1);
+        assert_eq!(report["total"], 1);
+        assert!(preview.find("unknown", "星光", 0).is_err());
+        preview
+            .find_generation
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(preview.find("100", "星光", 0).is_err());
+        assert!(preview.online.worker.lock().unwrap().is_none());
+        assert_eq!(std::fs::read(&cache).unwrap(), before);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(!directory.path().join("preview-backups").exists());
+    }
 
     #[test]
     fn online_bookmarks_preserve_legacy_records_and_validate_loaded_text_without_network() {

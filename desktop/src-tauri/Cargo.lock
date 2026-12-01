@@ -4449,6 +4449,7 @@ name = "qidu-desktop-preview"
 version = "0.1.0"
 dependencies = [
  "hongguo-reader-demo",
+ "rusqlite",
  "serde",
  "serde_json",
  "tauri",
