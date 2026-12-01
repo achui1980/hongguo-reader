@@ -72,6 +72,18 @@
 .shelf-books h2 { font: 700 20px var(--reading-serif); overflow-wrap: anywhere; }
 .shelf-books p { color: var(--soft); font-size: 13px; }
 .discover code { padding: 1px 5px; border-radius: 4px; background: var(--tint); }
+.discovery-tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--line); padding-block: 12px; margin-bottom: 18px; position: sticky; top: 0; z-index: 1; background: var(--paper); }
+.discovery-tabs [aria-pressed="true"] { background: var(--tint); color: var(--forest); }
+.discovery-filters { display: flex; flex-wrap: wrap; gap: 14px; margin-block: 18px; }
+.discovery-filters label { display: grid; gap: 5px; flex: 1 1 130px; min-width: 0; color: var(--soft); font-size: 12px; }
+.discovery-filters select { width: 100%; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); color: var(--ink); }
+.discovery-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.trend-group { margin-block: 24px; }
+.trend-group h2 { font: 700 22px var(--reading-serif); margin-bottom: 8px; }
+.trend-group li { border-top: 1px solid var(--line); }
+.trend-group button { width: 100%; height: auto; min-height: 44px; justify-content: start; white-space: normal; text-align: left; }
+.trend-group small { margin-left: auto; color: var(--soft); }
+.trend-rank { min-width: 24px; color: var(--forest); font-variant-numeric: tabular-nums; }
 .discover-abstract { margin-top: 6px; color: var(--soft); font-size: 13px; overflow-wrap: anywhere; }
 .online-detail h2 { margin-top: 12px; font: 700 26px var(--reading-serif); overflow-wrap: anywhere; }
 .online-detail h3 { margin-block: 18px 8px; font-weight: 700; }

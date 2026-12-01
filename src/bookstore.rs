@@ -143,8 +143,17 @@ impl BrowsePage {
 #[derive(Default)]
 pub struct AllBrowse {
     state: Option<(bool, bool, u64, Vec<BrowseQuery>)>,
+    last_continuation: Option<(BrowseQuery, BrowsePage)>,
 }
 impl AllBrowse {
+    /// Recover the last committed continuation when delivery was interrupted.
+    pub fn replay(&self, query: &BrowseQuery) -> Option<BrowsePage> {
+        self.last_continuation
+            .as_ref()
+            .and_then(|(previous, page)| {
+                (query.offset > 0 && query == previous).then(|| page.clone())
+            })
+    }
     pub fn requests(&self, query: &BrowseQuery) -> Result<Vec<BrowseQuery>, ApiError> {
         if query.category_id != 0 {
             return Err(ApiError::InvalidRequest);
@@ -209,11 +218,13 @@ impl AllBrowse {
             .ok_or(ApiError::InvalidRequest)?;
         let has_more = !next.is_empty();
         self.state = Some((query.completed, query.hot, offset, next));
-        Ok(BrowsePage {
+        let page = BrowsePage {
             books,
             offset,
             has_more,
-        })
+        };
+        self.last_continuation = (query.offset > 0).then(|| (query.clone(), page.clone()));
+        Ok(page)
     }
 }
 #[derive(Default)]

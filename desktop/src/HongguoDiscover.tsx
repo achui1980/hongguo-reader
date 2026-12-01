@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { BookOpen } from "lucide-react";
 import { Button } from "./components/ui/button";
+import { HongguoBrowse } from "./HongguoBrowse";
+import { HongguoTrends } from "./HongguoTrends";
 import type { ShelfBook } from "./local-library";
 import { pinOnlineBook, readOnlineBook, searchOnlineBooks, type OnlineBookView, type OnlineCard } from "./online-library";
 
@@ -14,6 +16,7 @@ type Props = {
 };
 
 export function HongguoDiscover({ active, writable, shelfBooks, onRead, onShelfChanged, onOpenCollection }: Props) {
+  const [mode, setMode] = useState<"search" | "browse" | "trends">("search");
   const [input, setInput] = useState("");
   const [searched, setSearched] = useState("");
   const [books, setBooks] = useState<OnlineCard[]>([]);
@@ -26,6 +29,24 @@ export function HongguoDiscover({ active, writable, shelfBooks, onRead, onShelfC
   const [detailState, setDetailState] = useState<{ busy?: boolean; error?: string; pinBusy?: boolean }>({});
   const searchGeneration = useRef(0);
   const detailGeneration = useRef(0);
+  const section = useRef<HTMLElement>(null);
+  const scrollPositions = useRef(new Map<string, number>());
+  const scrollKey = selectedId ? `detail:${selectedId}` : mode;
+
+  function rememberScroll() {
+    const workspace = section.current?.closest<HTMLElement>(".workspace");
+    if (active && workspace) scrollPositions.current.set(scrollKey, workspace.scrollTop);
+  }
+
+  useLayoutEffect(() => {
+    if (!active) return;
+    const workspace = section.current?.closest<HTMLElement>(".workspace");
+    if (!workspace) return;
+    workspace.scrollTop = scrollPositions.current.get(scrollKey) ?? 0;
+    const remember = () => scrollPositions.current.set(scrollKey, workspace.scrollTop);
+    workspace.addEventListener("scroll", remember, { passive: true });
+    return () => workspace.removeEventListener("scroll", remember);
+  }, [active, scrollKey, detail?.id]);
 
   useEffect(() => () => {
     searchGeneration.current += 1;
@@ -35,6 +56,11 @@ export function HongguoDiscover({ active, writable, shelfBooks, onRead, onShelfC
   async function runSearch(raw = input, allowSameQuery = false) {
     const query = raw.trim();
     if (!writable || !query || (!allowSameQuery && searchState.busy && query === searched)) return;
+    rememberScroll();
+    scrollPositions.current.set("search", 0);
+    if (mode === "search" && !selectedId) section.current?.closest<HTMLElement>(".workspace")?.scrollTo(0, 0);
+    setMode("search");
+    setInput(raw);
     const version = ++searchGeneration.current;
     detailGeneration.current += 1;
     setSelectedId(undefined);
@@ -77,6 +103,7 @@ export function HongguoDiscover({ active, writable, shelfBooks, onRead, onShelfC
   }
 
   async function openDetail(bookId: string) {
+    rememberScroll();
     const version = ++detailGeneration.current;
     setSelectedId(bookId);
     setDetail(undefined);
@@ -110,28 +137,29 @@ export function HongguoDiscover({ active, writable, shelfBooks, onRead, onShelfC
     }
   }
 
-  if (!active) return null;
   const savedDetail = detail ? shelfBooks.find((book) => book.id === detail.id && book.origin === "hongguo") : undefined;
   const detailPosition = savedDetail?.position ?? detail?.position;
   const detailPinned = savedDetail?.pinned ?? detail?.pinned ?? false;
   const sameBusyQuery = Boolean(searchState.busy) && input.trim() === searched;
 
   return (
-    <section className="empty-scene discover">
+    <section ref={section} className="empty-scene discover" hidden={!active}>
       <p className="eyebrow">红果书源 · 独立副本</p>
       <h1>发现小说</h1>
+      <nav className="discovery-tabs" aria-label="红果发现入口">{([ ["browse", "书城"], ["trends", "热搜"], ["search", "小说搜索"] ] as const).map(([id, label]) => <Button key={id} variant="ghost" aria-pressed={mode === id} onClick={() => { rememberScroll(); setMode(id); detailGeneration.current += 1; setSelectedId(undefined); setDetail(undefined); setDetailState({}); }}>{label}</Button>)}</nav>
+      {mode === "search" && <>
       <div className="shelf-filters">
         <input aria-label="搜索红果小说" placeholder="输入书名或作者" value={input} disabled={!writable}
           onChange={(event) => setInput(event.target.value)}
           onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); void runSearch(); } }} />
         <Button disabled={!writable || !input.trim() || sameBusyQuery} onClick={() => void runSearch()}>搜索</Button>
         <Button variant="ghost" onClick={onOpenCollection}><BookOpen aria-hidden="true" />我的收藏</Button>
-      </div>
+      </div></>}
       {!writable ? (
         <p role="status">请设置独立的 <code>QIDU_PREVIEW_LIBRARY_DIR</code> 副本目录（并按现有方式准备红果签名运行配置）后再搜索和在线阅读；预览不会回退到正式书库。</p>
       ) : selectedId ? (
         <div className="online-detail">
-          <Button variant="ghost" onClick={() => { detailGeneration.current += 1; setSelectedId(undefined); setDetail(undefined); setDetailState({}); }}>返回搜索结果</Button>
+          <Button variant="ghost" onClick={() => { rememberScroll(); detailGeneration.current += 1; setSelectedId(undefined); setDetail(undefined); setDetailState({}); }}>{mode === "browse" ? "返回书城" : "返回搜索结果"}</Button>
           {detailState.busy ? <p role="status">正在加载书籍详情与目录…</p> : detailState.error && !detail ? (
             <div><p role="alert" className="save-error">{detailState.error}</p><Button onClick={() => void openDetail(selectedId)}>重试详情</Button></div>
           ) : detail && <>
@@ -151,7 +179,7 @@ export function HongguoDiscover({ active, writable, shelfBooks, onRead, onShelfC
             ))}</ol>
           </>}
         </div>
-      ) : <>
+      ) : mode === "search" && <>
         {searchState.busy && <p role="status">正在搜索「{searched}」…</p>}
         {searchState.error && <div><p role="alert" className="save-error">{searchState.error}</p>{searched && <Button onClick={() => void runSearch(searched, true)}>重试搜索</Button>}</div>}
         {!searchState.busy && !searchState.error && searched && !books.length && <p role="status">没有找到匹配的小说。</p>}
@@ -167,6 +195,8 @@ export function HongguoDiscover({ active, writable, shelfBooks, onRead, onShelfC
         ))}</ul>}
         {hasMore && <Button variant="ghost" disabled={Boolean(searchState.moreBusy)} onClick={() => void loadMore()}>{searchState.moreBusy ? "正在加载…" : "加载更多"}</Button>}
       </>}
+      <HongguoBrowse active={active && mode === "browse" && !selectedId && writable} writable={writable} onDetail={(id) => void openDetail(id)} />
+      <HongguoTrends active={active && mode === "trends" && !selectedId && writable} writable={writable} onSearch={(keyword) => void runSearch(keyword)} />
     </section>
   );
 }

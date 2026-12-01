@@ -887,6 +887,9 @@ impl Backend for LiveBackend {
         progress: &dyn Fn(WorkerEvent),
     ) -> Outcome<BrowsePage> {
         if query.category_id == 0 {
+            if let Some(page) = self.session(progress)?.all_browse.replay(query) {
+                return Ok(page);
+            }
             let requests = self
                 .session(progress)?
                 .all_browse

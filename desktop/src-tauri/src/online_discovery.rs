@@ -1,0 +1,452 @@
+use super::*;
+use hongguo_reader_demo::bookstore::{BrowseQuery, CATEGORIES};
+use serde::Deserialize;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoveryQuery {
+    category_id: u64,
+    completed: bool,
+    hot: bool,
+    offset: u64,
+}
+
+#[derive(Serialize)]
+pub struct DiscoveryPage {
+    query: DiscoveryQuery,
+    books: Vec<OnlineCard>,
+    next_offset: u64,
+    has_more: bool,
+}
+
+#[derive(Serialize)]
+pub struct TrendGroup {
+    title: String,
+    entries: Vec<TrendKeyword>,
+}
+
+#[derive(Serialize)]
+pub struct TrendKeyword {
+    keyword: String,
+    heat: String,
+}
+
+#[derive(Serialize)]
+pub struct DiscoveryCategory {
+    id: u64,
+    label: &'static str,
+}
+
+#[tauri::command]
+pub fn online_discovery_options() -> Vec<DiscoveryCategory> {
+    std::iter::once((0, "全部"))
+        .chain(CATEGORIES.iter().copied())
+        .map(|(id, label)| DiscoveryCategory { id, label })
+        .collect()
+}
+
+impl PreviewLibrary {
+    pub fn online_browse(&self, input: DiscoveryQuery) -> Result<DiscoveryPage, String> {
+        let query = BrowseQuery {
+            category_id: input.category_id,
+            completed: input.completed,
+            hot: input.hot,
+            offset: input.offset,
+        };
+        query.validate().map_err(|_| "无效的书城分类")?;
+        if query.offset >= 10_000 {
+            return Err("已到达书城分页上限".into());
+        }
+        let event = self.with_online_worker_lock(|worker| {
+            worker.request(WorkerCommand::Browse {
+                query: query.clone(),
+            })
+        })?;
+        let WorkerEvent::BrowseLoaded {
+            query: returned,
+            page,
+        } = event
+        else {
+            return Err("书城响应异常".into());
+        };
+        if returned != query {
+            return Err("书城筛选条件已变化，请重新加载".into());
+        }
+        page.validate(&query).map_err(|_| "无效的书城分页响应")?;
+        let mut memory = self
+            .online
+            .memory
+            .lock()
+            .map_err(|_| "无法访问在线阅读会话")?;
+        let mut seen = HashSet::new();
+        let mut books = Vec::new();
+        for item in page.books {
+            if seen.insert(item.book.book_id.clone()) {
+                books.push(card(&item));
+                memory.listings.insert(item.book.book_id.clone(), item);
+            }
+        }
+        Ok(DiscoveryPage {
+            query: input,
+            books,
+            next_offset: page.offset,
+            has_more: page.has_more && page.offset < 10_000,
+        })
+    }
+
+    pub fn online_trends(&self) -> Result<Vec<TrendGroup>, String> {
+        let event =
+            self.with_online_worker_lock(|worker| worker.request(WorkerCommand::LoadTrends))?;
+        let WorkerEvent::TrendsLoaded { cells } = event else {
+            return Err("热搜响应异常".into());
+        };
+        Ok(cells
+            .into_iter()
+            .map(|cell| TrendGroup {
+                title: cell.title,
+                entries: cell
+                    .entries
+                    .into_iter()
+                    .map(|entry| TrendKeyword {
+                        keyword: entry.keyword,
+                        heat: entry.heat,
+                    })
+                    .collect(),
+            })
+            .collect())
+    }
+}
+
+#[tauri::command]
+pub async fn online_browse(
+    state: tauri::State<'_, Result<std::sync::Arc<PreviewLibrary>, String>>,
+    query: DiscoveryQuery,
+) -> Result<DiscoveryPage, String> {
+    let library = state.inner().clone()?;
+    tauri::async_runtime::spawn_blocking(move || library.online_browse(query))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn online_trends(
+    state: tauri::State<'_, Result<std::sync::Arc<PreviewLibrary>, String>>,
+) -> Result<Vec<TrendGroup>, String> {
+    let library = state.inner().clone()?;
+    tauri::async_runtime::spawn_blocking(move || library.online_trends())
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hongguo_reader_demo::{
+        bookstore::BrowsePage,
+        worker::{Stage, WorkerError, WorkerResult},
+    };
+    use std::{sync::mpsc, thread};
+
+    fn query(offset: u64) -> DiscoveryQuery {
+        DiscoveryQuery {
+            category_id: 10,
+            completed: true,
+            hot: false,
+            offset,
+        }
+    }
+
+    fn listing(id: &str) -> ListingBook {
+        serde_json::from_value(json!({"book_id":id,"book_name":"雾中渡口","author":"林舟","genre_type":"0","abstract":"分类介绍"})).unwrap()
+    }
+
+    #[test]
+    fn browse_keeps_filters_and_server_tokens_deduplicates_and_does_not_write_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.json");
+        let original = br#"{"books":[],"custom":{"keep":true}}"#;
+        std::fs::write(&path, original).unwrap();
+        let (commands, requests) = mpsc::sync_channel::<WorkerRequest>(4);
+        let (results, events) = mpsc::sync_channel(4);
+        let server = thread::spawn(move || {
+            while let Ok(request) = requests.recv_timeout(Duration::from_secs(3)) {
+                let WorkerCommand::Browse { query } = request.command else {
+                    panic!("expected browse")
+                };
+                assert_eq!(
+                    (query.category_id, query.completed, query.hot),
+                    (10, true, false)
+                );
+                let event = match query.offset {
+                    0 => WorkerEvent::BrowseLoaded {
+                        query,
+                        page: BrowsePage {
+                            books: vec![listing("100"), listing("100")],
+                            offset: 8,
+                            has_more: true,
+                        },
+                    },
+                    8 => WorkerEvent::BrowseLoaded {
+                        query,
+                        page: BrowsePage {
+                            books: vec![listing("200")],
+                            offset: 16,
+                            has_more: false,
+                        },
+                    },
+                    16 => WorkerEvent::Failed {
+                        stage: Stage::Browse,
+                        message: WorkerError::Unavailable,
+                    },
+                    _ => panic!("unexpected offset"),
+                };
+                results
+                    .send(WorkerResult {
+                        generation: request.generation,
+                        event,
+                    })
+                    .unwrap();
+            }
+        });
+        let library = PreviewLibrary::with_online_worker(
+            dir.path(),
+            WorkerHandle::from_channels(commands, events),
+        )
+        .unwrap();
+        let first = library.online_browse(query(0)).unwrap();
+        assert_eq!(first.books.len(), 1);
+        assert_eq!((first.next_offset, first.has_more), (8, true));
+        assert_eq!(first.query, query(0));
+        assert_eq!(first.books[0].description, "分类介绍");
+        assert_eq!(
+            library.online.memory.lock().unwrap().listings["100"].description,
+            "分类介绍"
+        );
+        let second = library.online_browse(query(8)).unwrap();
+        assert_eq!(second.books[0].id, "200");
+        assert!(!second.has_more);
+        assert!(library.online_browse(query(16)).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), original);
+        assert!(!dir.path().join("preview-backups").exists());
+        drop(library);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn discovery_rejects_bad_queries_and_invalid_response_without_remembering_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        let (commands, requests) = mpsc::sync_channel::<WorkerRequest>(4);
+        let (results, events) = mpsc::sync_channel(4);
+        let library = PreviewLibrary::with_online_worker(
+            dir.path(),
+            WorkerHandle::from_channels(commands, events),
+        )
+        .unwrap();
+        assert!(
+            library
+                .online_browse(DiscoveryQuery {
+                    category_id: 999,
+                    ..query(0)
+                })
+                .is_err()
+        );
+        assert!(
+            library
+                .online_browse(DiscoveryQuery {
+                    offset: u64::MAX,
+                    ..query(0)
+                })
+                .is_err()
+        );
+        assert!(matches!(
+            requests.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        let server = thread::spawn(move || {
+            for bad_query in [false, true] {
+                let request = requests.recv_timeout(Duration::from_secs(3)).unwrap();
+                let WorkerCommand::Browse { mut query } = request.command else {
+                    panic!("browse")
+                };
+                if bad_query {
+                    query.hot = !query.hot;
+                }
+                results
+                    .send(WorkerResult {
+                        generation: request.generation,
+                        event: WorkerEvent::BrowseLoaded {
+                            query,
+                            page: BrowsePage {
+                                books: vec![listing("100")],
+                                offset: 0,
+                                has_more: true,
+                            },
+                        },
+                    })
+                    .unwrap();
+            }
+        });
+        assert!(library.online_browse(query(0)).is_err());
+        assert!(library.online_browse(query(0)).is_err());
+        assert!(library.online.memory.lock().unwrap().listings.is_empty());
+        let absent = PreviewLibrary::open(None, &[]).unwrap();
+        assert!(absent.online_browse(query(0)).is_err());
+        assert!(absent.online_trends().is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn trends_preserve_group_and_keyword_order_heat_and_empty_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let (commands, requests) = mpsc::sync_channel::<WorkerRequest>(4);
+        let (results, events) = mpsc::sync_channel(4);
+        let server = thread::spawn(move || {
+            for first in [true, false] {
+                let request = requests.recv_timeout(Duration::from_secs(3)).unwrap();
+                assert!(matches!(request.command, WorkerCommand::LoadTrends));
+                let cells = if first {
+                    serde_json::from_value(json!([
+                    {"cell_name":"男生热搜","search_tag_data":[{"tag_title":"修仙","tag_attached":"9万"},{"tag_title":"渡江","tag_attached":"8万"}]},
+                    {"cell_name":"女生热搜","search_tag_data":[]}
+                ])).unwrap()
+                } else {
+                    Vec::new()
+                };
+                results
+                    .send(WorkerResult {
+                        generation: request.generation,
+                        event: WorkerEvent::TrendsLoaded { cells },
+                    })
+                    .unwrap();
+            }
+        });
+        let library = PreviewLibrary::with_online_worker(
+            dir.path(),
+            WorkerHandle::from_channels(commands, events),
+        )
+        .unwrap();
+        let groups = library.online_trends().unwrap();
+        assert_eq!(groups[0].title, "男生热搜");
+        assert_eq!(groups[0].entries[0].keyword, "修仙");
+        assert_eq!(groups[0].entries[1].heat, "8万");
+        assert_eq!(groups[1].title, "女生热搜");
+        assert!(library.online_trends().unwrap().is_empty());
+        assert!(!dir.path().join("library.json").exists());
+        drop(library);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn timed_out_aggregate_continuation_can_retry_the_same_token_after_backend_commit() {
+        use hongguo_reader_demo::bookstore::AllBrowse;
+        let initial = BrowseQuery::default();
+        let mut all = AllBrowse::default();
+        let pages = all
+            .requests(&initial)
+            .unwrap()
+            .iter()
+            .map(|_| BrowsePage {
+                books: vec![listing("100")],
+                offset: 8,
+                has_more: true,
+            })
+            .collect();
+        all.apply(&initial, pages).unwrap();
+        let query = BrowseQuery {
+            offset: 1,
+            ..initial
+        };
+        let (commands, requests) = mpsc::sync_channel::<WorkerRequest>(4);
+        let (results, events) = mpsc::sync_channel(4);
+        let (release, wait) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let first = requests.recv_timeout(Duration::from_secs(3)).unwrap();
+            let WorkerCommand::Browse { query: first_query } = first.command else {
+                panic!("browse")
+            };
+            wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            let pages = all
+                .requests(&first_query)
+                .unwrap()
+                .iter()
+                .map(|_| BrowsePage {
+                    books: vec![listing("200")],
+                    offset: 16,
+                    has_more: true,
+                })
+                .collect();
+            let _discarded = all.apply(&first_query, pages).unwrap();
+            // Emulate production's invalidated-generation drop after successful work.
+            let retry = requests.recv_timeout(Duration::from_secs(3)).unwrap();
+            let WorkerCommand::Browse { query } = retry.command else {
+                panic!("browse")
+            };
+            let page = all
+                .replay(&query)
+                .expect("must replay before issuing more category requests");
+            results
+                .send(WorkerResult {
+                    generation: retry.generation,
+                    event: WorkerEvent::BrowseLoaded { query, page },
+                })
+                .unwrap();
+        });
+        let mut worker = OnlineWorker::from_worker(WorkerHandle::from_channels(commands, events));
+        assert!(
+            matches!(worker.request_with_timeout(WorkerCommand::Browse { query: query.clone() }, Duration::from_millis(5)), Err(error) if error.contains("超时"))
+        );
+        release.send(()).unwrap();
+        let event = worker
+            .request_with_timeout(WorkerCommand::Browse { query }, Duration::from_secs(3))
+            .unwrap();
+        let WorkerEvent::BrowseLoaded { page, .. } = event else {
+            panic!("browse response")
+        };
+        assert_eq!(page.books[0].book.book_id, "200");
+        assert_eq!(page.offset, 2);
+        server.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires copied runtime assets and performs live Hongguo discovery requests"]
+    fn live_discovery_browses_pages_and_trends_without_writing_library() {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("QIDU_PREVIEW_LIBRARY_DIR").expect("copied preview directory"),
+        );
+        let mut active: Vec<_> = hongguo_reader_demo::library::data_root()
+            .into_iter()
+            .collect();
+        if let Some(home) = std::env::var_os("HOME") {
+            active.push(
+                std::path::PathBuf::from(home)
+                    .join("Library/Application Support/hongguo-reader-demo"),
+            );
+        }
+        let library = PreviewLibrary::open(Some(&root), &active).unwrap();
+        let before = std::fs::read(root.join("library.json")).ok();
+        let first = library
+            .online_browse(DiscoveryQuery {
+                category_id: 10,
+                completed: false,
+                hot: true,
+                offset: 0,
+            })
+            .unwrap();
+        assert!(!first.books.is_empty());
+        if first.has_more {
+            let second = library
+                .online_browse(DiscoveryQuery {
+                    category_id: 10,
+                    completed: false,
+                    hot: true,
+                    offset: first.next_offset,
+                })
+                .unwrap();
+            assert!(second.next_offset >= first.next_offset);
+        }
+        let trends = library.online_trends().unwrap();
+        assert!(trends.iter().any(|group| !group.entries.is_empty()));
+        assert_eq!(std::fs::read(root.join("library.json")).ok(), before);
+        assert!(!root.join("preview-backups").exists());
+    }
+}

@@ -215,7 +215,7 @@ export function App() {
   }, [night]);
 
   useLayoutEffect(() => {
-    if (scene !== "reader" && workspaceRef.current) workspaceRef.current.scrollTop = 0;
+    if (scene === "collection" && workspaceRef.current) workspaceRef.current.scrollTop = 0;
   }, [scene]);
 
   return (

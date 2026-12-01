@@ -151,3 +151,51 @@ fn default_all_hot_aggregates_category_cursors_transactionally() {
     .unwrap();
     assert!(all.requests(&next).is_err());
 }
+
+#[test]
+fn lost_aggregate_continuation_can_be_replayed_without_skipping_the_committed_page() {
+    let first = BrowseQuery::default();
+    let mut all = AllBrowse::default();
+    let pages = all
+        .requests(&first)
+        .unwrap()
+        .iter()
+        .map(|_| page(8, true, &["123"]))
+        .collect();
+    all.apply(&first, pages).unwrap();
+    let second = BrowseQuery {
+        offset: 1,
+        ..first.clone()
+    };
+    let pages = all
+        .requests(&second)
+        .unwrap()
+        .iter()
+        .map(|_| page(16, true, &["456"]))
+        .collect();
+    all.apply(&second, pages).unwrap();
+    // The consumer timed out and discarded this response after the producer committed.
+    let recovered = all
+        .replay(&second)
+        .expect("retry must recover the lost batch");
+    assert_eq!(recovered.books[0].book.book_id, "456");
+    assert_eq!(recovered.offset, 2);
+    assert!(recovered.has_more);
+    assert_eq!(all.replay(&second).unwrap().offset, 2);
+    let next = BrowseQuery {
+        offset: 2,
+        ..first.clone()
+    };
+    assert!(all.requests(&next).unwrap().iter().all(|q| q.offset == 16));
+    assert!(
+        all.replay(&BrowseQuery {
+            completed: true,
+            ..second
+        })
+        .is_none()
+    );
+    assert!(
+        all.replay(&first).is_none(),
+        "a first-page request must refresh rather than replay"
+    );
+}

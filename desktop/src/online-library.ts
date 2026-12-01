@@ -50,3 +50,18 @@ export function pinOnlineBook(bookId: string, pinned: boolean) {
 export function saveOnlinePosition(bookId: string, position: Position) {
   return invoke<void>("save_online_position", { bookId, position });
 }
+
+export type DiscoveryQuery = { category_id: number; completed: boolean; hot: boolean; offset: number };
+export type DiscoveryPage = { query: DiscoveryQuery; books: OnlineCard[]; next_offset: number; has_more: boolean };
+export type DiscoveryCategory = { id: number; label: string };
+export type TrendGroup = { title: string; entries: { keyword: string; heat: string }[] };
+
+export function discoveryOptions() {
+  return invoke<DiscoveryCategory[]>("online_discovery_options");
+}
+export function browseOnlineBooks(query: DiscoveryQuery) {
+  return invoke<DiscoveryPage>("online_browse", { query });
+}
+export function readOnlineTrends() {
+  return invoke<TrendGroup[]>("online_trends");
+}

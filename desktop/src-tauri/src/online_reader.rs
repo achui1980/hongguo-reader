@@ -13,6 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "online_discovery.rs"]
+pub mod discovery;
+
 const WORKER_TIMEOUT: Duration = Duration::from_secs(35);
 const MAX_CACHED_CHAPTERS: usize = 64;
 
@@ -82,6 +85,14 @@ impl OnlineWorker {
     }
 
     fn request(&mut self, command: WorkerCommand) -> Result<WorkerEvent, String> {
+        self.request_with_timeout(command, WORKER_TIMEOUT)
+    }
+
+    fn request_with_timeout(
+        &mut self,
+        command: WorkerCommand,
+        timeout: Duration,
+    ) -> Result<WorkerEvent, String> {
         self.generation = self.generation.saturating_add(1);
         let generation = self.generation;
         while self.worker.try_recv().is_ok() {}
@@ -92,7 +103,7 @@ impl OnlineWorker {
                 retry_target: None,
             })
             .map_err(|error| error.to_string())?;
-        let deadline = Instant::now() + WORKER_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
