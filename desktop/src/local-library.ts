@@ -58,3 +58,11 @@ export function saveSettings(settings: ReadingSettings) {
 export function readChapter(bookId: string, chapterId?: string) {
   return invoke<LocalChapter>("local_chapter", { bookId, chapterId });
 }
+
+export function readBookmarks(bookId: string) {
+  return invoke<Position[]>("local_bookmarks", { bookId });
+}
+
+export function editBookmark(bookId: string, position: Position, remove: boolean) {
+  return invoke<Position[]>("edit_local_bookmark", { bookId, position, remove });
+}

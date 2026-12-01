@@ -24,6 +24,8 @@ async function fixture(writable = true) {
     const initial = { books: [{ id: "local:test", title: "测试手记", author: "本地", pinned: true, position: null }], settings: { font_size: 22, line_height: 1.8, text_width: 720, paragraph_gap: 12, night: false, preload_ahead: 3 }, writable };
     window.fixture = JSON.parse(localStorage.getItem("fixture") || "null") || initial;
     window.calls = [];
+    window.fixture.books[0].bookmarks ??= [];
+    window.failBookmarkWrites = false;
     window.failWrites = false;
     window.pauseWrites = false;
     window.blockedWrites = [];
@@ -45,6 +47,17 @@ async function fixture(writable = true) {
         if (command === "plugin:event|unlisten") return;
         if (command === "plugin:window|destroy") { window.destroyed = true; return; }
         if (command === "local_shelf") return structuredClone(window.fixture);
+        if (command === "local_bookmarks") return structuredClone(window.fixture.books[0].bookmarks);
+        if (command === "edit_local_bookmark") {
+          if (window.failBookmarkWrites) throw new Error("fixture bookmark disk full");
+          let marks = window.fixture.books[0].bookmarks;
+          const same = (mark) => mark.item_id === args.position.item_id && JSON.stringify(mark.text_anchor) === JSON.stringify(args.position.text_anchor);
+          if (args.remove) marks = marks.filter((mark) => !same(mark));
+          else if (!marks.some(same)) marks.push(args.position);
+          window.fixture.books[0].bookmarks = marks.slice(-200);
+          localStorage.setItem("fixture", JSON.stringify(window.fixture));
+          return structuredClone(window.fixture.books[0].bookmarks);
+        }
         if (command === "local_chapter") {
           const position = window.fixture.books[0].position;
           const id = args.chapterId || position?.item_id || "local-chapter:0";
@@ -177,6 +190,64 @@ test("a disconnected preview changes appearance without issuing any save", async
     assert.equal(await page.locator("html").getAttribute("data-theme"), "night");
     await page.evaluate(() => window.triggerClose());
     assert.equal(await page.evaluate(() => calls.some(({ command }) => command.startsWith("save_"))), false);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("bookmarks retain actual positions, jump within/across chapters, delete and retry failed writes", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await openBook(page);
+    const workspace = page.locator(".workspace");
+    await workspace.evaluate((element) => { element.scrollTop = 2010; });
+    await page.getByRole("button", { name: "书签", exact: true }).click();
+    const panel = page.getByRole("dialog", { name: "书签", exact: true });
+    await panel.getByText("暂无书签", { exact: true }).waitFor();
+    await panel.getByRole("button", { name: "添加当前位置书签" }).click();
+    await page.waitForFunction(() => fixture.books[0].bookmarks.length === 1);
+    const anchor = await page.evaluate(() => structuredClone(fixture.books[0].bookmarks[0]));
+    assert.ok(anchor.text_anchor[0] > 100);
+    await panel.getByRole("button", { name: "添加当前位置书签" }).click();
+    await panel.getByRole("button", { name: "添加当前位置书签" }).waitFor({ state: "visible" });
+    await page.keyboard.press("Escape");
+    assert.equal(await page.evaluate(() => fixture.books[0].bookmarks.length), 1);
+    await workspace.evaluate((element) => { element.scrollTop = 3500; });
+    await page.getByRole("button", { name: "书签", exact: true }).click();
+    await panel.getByRole("button", { name: /跳转书签 1/ }).click();
+    await page.getByRole("heading", { name: "第一章 起点" }).waitFor();
+    assert.ok(Math.abs(await workspace.evaluate((element) => element.scrollTop) - 2010) < 2);
+
+    await page.keyboard.press("ArrowRight");
+    await page.getByRole("heading", { name: "第二章 渡口" }).waitFor();
+    await page.getByRole("button", { name: "书签", exact: true }).click();
+    await panel.getByRole("button", { name: /跳转书签 1/ }).click();
+    await page.getByRole("heading", { name: "第一章 起点" }).waitFor();
+    assert.ok(Math.abs(await workspace.evaluate((element) => element.scrollTop) - 2010) < 2);
+
+    // A bookmark is a one-shot destination, not a permanent resume override.
+    await workspace.evaluate((element) => { element.scrollTop = 3200; });
+    await page.getByRole("button", { name: "收藏", exact: true }).click();
+    await page.getByRole("button", { name: "沉浸阅读", exact: true }).click();
+    await page.getByRole("heading", { name: "第一章 起点" }).waitFor();
+    const newProgress = await workspace.evaluate((element) => element.scrollTop);
+    assert.ok(Math.abs(newProgress - 3200) < 2, `returning to reader must resume new progress, not the last bookmark: ${newProgress}; ${JSON.stringify(await page.evaluate(() => calls.slice(-8)))}`);
+
+    await page.reload();
+    await openBook(page);
+    await page.setViewportSize({ width: 520, height: 720 });
+    await page.getByRole("button", { name: "书签", exact: true }).click();
+    await panel.getByRole("button", { name: /跳转书签 1/ }).waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await page.evaluate(() => { window.failBookmarkWrites = true; });
+    await panel.getByRole("button", { name: "删除书签 1", exact: true }).click();
+    await page.getByRole("alert").first().waitFor();
+    assert.equal(await page.evaluate(() => fixture.books[0].bookmarks.length), 1);
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => { window.failBookmarkWrites = false; });
+    await page.getByRole("button", { name: "重试", exact: true }).click();
+    await page.waitForFunction(() => fixture.books[0].bookmarks.length === 0);
+    await page.getByRole("button", { name: "书签", exact: true }).click();
+    await panel.getByText("暂无书签", { exact: true }).waitFor();
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

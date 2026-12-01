@@ -67,6 +67,11 @@
 .catalog-panel ol { overflow: auto; }
 .catalog-panel li button { width: 100%; justify-content: start; white-space: normal; text-align: left; height: auto; min-height: 36px; }
 .catalog-panel [aria-current="true"] { background: var(--tint); color: var(--forest); }
+.bookmark-hint { color: var(--soft); font-size: 12px; margin-block: 12px; }
+.bookmarks-panel li { display: flex; align-items: center; gap: 6px; border-top: 1px solid var(--line); padding-block: 8px; }
+.bookmarks-panel li button:first-child { flex: 1; min-width: 0; align-items: start; flex-direction: column; }
+.bookmarks-panel li button:first-child span { color: var(--soft); font-size: 12px; }
+.bookmarks-panel li button:last-child { width: 36px; flex-shrink: 0; }
 .layout-panel { border: 1px solid var(--line); border-radius: 10px; padding: 14px; background: var(--shell); box-shadow: 0 5px 16px rgb(0 0 0 / .12); }
 .layout-panel label { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
 .layout-panel label + label { margin-top: 16px; }

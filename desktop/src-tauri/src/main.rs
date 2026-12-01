@@ -3,6 +3,7 @@
     windows_subsystem = "windows"
 )]
 
+mod bookmarks;
 mod local_reader;
 mod preview_store;
 
@@ -26,7 +27,9 @@ fn main() {
             local_reader::local_shelf,
             local_reader::local_chapter,
             local_reader::save_local_position,
-            local_reader::save_reading_settings
+            local_reader::save_reading_settings,
+            bookmarks::local_bookmarks,
+            bookmarks::edit_local_bookmark
         ])
         .run(tauri::generate_context!())
         .expect("could not start the Qidu desktop preview");

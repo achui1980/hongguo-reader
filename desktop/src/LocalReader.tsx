@@ -8,7 +8,7 @@ type Props = {
   settings: ReadingSettings;
   onSelect: (id: string) => void;
   onPosition: (bookId: string, position: Position) => void;
-  ref?: Ref<{ capture: () => void }>;
+  ref?: Ref<{ capture: () => Position | undefined }>;
 };
 
 export function LocalReader({ chapter, settings, onSelect, onPosition, ref }: Props) {
@@ -24,10 +24,12 @@ export function LocalReader({ chapter, settings, onSelect, onPosition, ref }: Pr
     const body = text.current;
     const viewport = body?.closest(".workspace");
     if (!body || !viewport) return;
-    report.current(chapter.book_id, {
+    const position: Position = {
       item_id: chapter.chapter_id, chapter_title: title,
       ...visiblePosition(body, viewport, layout.current.font_size * layout.current.line_height),
-    });
+    };
+    report.current(chapter.book_id, position);
+    return position;
   }
   useImperativeHandle(ref, () => ({ capture }));
 
@@ -62,7 +64,11 @@ export function LocalReader({ chapter, settings, onSelect, onPosition, ref }: Pr
       const range = document.createRange();
       if (content) {
         range.setStart(content, offset);
-        range.collapse(true);
+        // A collapsed range at a wrapped-line boundary can point to the previous
+        // line. Measure the same next glyph that visiblePosition used to capture.
+        const character = content.nodeType === Node.TEXT_NODE ? Array.from(paragraph.textContent.slice(offset))[0] : undefined;
+        if (character) range.setEnd(content, offset + character.length);
+        else range.collapse(true);
       }
       const top = (range.getClientRects()[0] ?? paragraph.getBoundingClientRect()).top;
       const { font_size, line_height } = layout.current;

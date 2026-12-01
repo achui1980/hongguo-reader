@@ -17,6 +17,21 @@ QIDU_PREVIEW_LIBRARY_DIR="/绝对路径/预览书库副本" npm --prefix desktop
 
 打开「收藏」，可在收藏和阅读历史中查找已经导入的 TXT、EPUB 或 MOBI，并从副本记录的章节和位置继续阅读。目录、左右方向键和章末按钮可切章。
 
+阅读时点击顶部「书签」图标，可添加当前位置、跳转和删除书签；列表沿用旧书库的章节及 UTF-8 字节位置。同章节同锚点不重复，最多保留 200 条，超限移除最早一条。书签写入失败时保留操作，可关闭面板后使用底部「重试」，不要把未保存状态当作已保存。
+
+## 无需 npm 常驻的启动方式（macOS）
+
+从仓库根目录构建内嵌前端资源的可执行文件，并复制到独立位置：
+
+```sh
+npm --prefix desktop run tauri build -- --debug --no-bundle
+mkdir -p desktop/src-tauri/target/standalone
+cp desktop/src-tauri/target/debug/qidu-desktop-preview desktop/src-tauri/target/standalone/qidu-desktop-preview
+QIDU_PREVIEW_LIBRARY_DIR="/绝对路径/预览书库副本" ./desktop/src-tauri/target/standalone/qidu-desktop-preview
+```
+
+运行这份独立产物不需要 Node.js、Rust 或 Vite 服务；构建仍需开发工具。不要直接把 `target/debug/` 下的可执行文件当作稳定入口：后续 `tauri dev` 或普通 Cargo 构建可能将它替换成依赖端口 1420 的开发产物，导致脱离开发服务器时白屏。`standalone/` 下的副本只在手动更新时更换。未指定书库目录时仍可打开示例界面。
+
 ## 自动保存与数据隔离
 
 - 连接副本后，滚动、切章和离开阅读时保存进度；字号、行距、正文宽度、段落间距和夜间模式也会保存。状态栏显示保存状态，失败时保留待保存内容并提供「重试」。正常关闭窗口时暂时锁定操作并等待保存完成，保存失败则恢复操作、保持窗口打开。强制结束进程或系统异常不能保证最后一次保存完成。

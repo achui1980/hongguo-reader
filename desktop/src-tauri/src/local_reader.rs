@@ -191,7 +191,7 @@ use std::{
 pub struct PreviewLibrary {
     root: Option<PathBuf>,
     parsed: Mutex<Option<(String, ParsedBook)>>,
-    store: Option<crate::preview_store::PreviewStore>,
+    pub(super) store: Option<crate::preview_store::PreviewStore>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -237,7 +237,11 @@ pub struct ReaderChapter {
 }
 
 impl PreviewLibrary {
-    fn save_position(&self, id: &str, mut position: ReadingPosition) -> Result<(), String> {
+    pub(super) fn validated_position(
+        &self,
+        id: &str,
+        mut position: ReadingPosition,
+    ) -> Result<ReadingPosition, String> {
         let chapter = self.read(id, Some(&position.item_id))?;
         if !position.scroll.is_finite() || position.scroll < 0.0 {
             return Err("无效的滚动位置".into());
@@ -257,6 +261,11 @@ impl PreviewLibrary {
             .ok_or("找不到章节")?
             .title
             .clone();
+        Ok(position)
+    }
+
+    fn save_position(&self, id: &str, position: ReadingPosition) -> Result<(), String> {
+        let position = self.validated_position(id, position)?;
         let patch = serde_json::to_value(&position).map_err(|e| e.to_string())?;
         self.store
             .as_ref()
@@ -339,7 +348,7 @@ impl PreviewLibrary {
         })
     }
 
-    fn library(&self) -> Result<Library, String> {
+    pub(super) fn library(&self) -> Result<Library, String> {
         match &self.root {
             Some(root) => Library::open(root.join("library.json"))
                 .map_err(|error| format!("无法读取预览书库：{error}")),

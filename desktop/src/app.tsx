@@ -5,6 +5,7 @@ import { BookOpen, List, Moon, Sun, Type, X } from "lucide-react";
 import { Dialog, Popover } from "radix-ui";
 import { Button } from "./components/ui/button";
 import { LocalReader } from "./LocalReader";
+import { Bookmarks } from "./Bookmarks";
 import { defaultReadingSettings, readChapter, readShelf, savePosition, saveSettings, type LocalChapter, type Position, type ReadingSettings, type ShelfBook } from "./local-library";
 import { SaveQueue, type SaveState } from "./persistence";
 
@@ -25,13 +26,14 @@ export function App() {
   const [shelfState, setShelfState] = useState<{ loading: boolean; error?: string }>({ loading: true });
   const [filter, setFilter] = useState("");
   const [collection, setCollection] = useState<"pinned" | "history">("pinned");
-  const [request, setRequest] = useState<{ bookId: string; chapterId?: string }>();
+  const [request, setRequest] = useState<{ bookId: string; chapterId?: string; position?: Position }>();
   const [result, setResult] = useState<{ request: typeof request; chapter?: LocalChapter; error?: string }>();
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [layoutOpen, setLayoutOpen] = useState(false);
+  const [bookmarksOpen, setBookmarksOpen] = useState(false);
   const shelfRequest = useRef(0);
   const [saves] = useState(() => new SaveQueue(setSaveState));
-  const reader = useRef<{ capture: () => void }>(null);
+  const reader = useRef<{ capture: () => Position | undefined }>(null);
   const pendingSettings = useRef<ReadingSettings | undefined>(undefined);
   const settingsTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
@@ -130,7 +132,7 @@ export function App() {
     if (!request) return;
     let current = true;
     saves.flush().then(() => readChapter(request.bookId, request.chapterId)).then(
-      (chapter) => { if (current) setResult({ request, chapter }); },
+      (chapter) => { if (current) setResult({ request, chapter: request.position ? { ...chapter, position: request.position } : chapter }); },
       (error: unknown) => { if (current) setResult({ request, error: String(error) }); },
     );
     return () => { current = false; };
@@ -146,7 +148,7 @@ export function App() {
   }
 
   useEffect(() => {
-    if (!reading || catalogOpen || layoutOpen) return;
+    if (!reading || catalogOpen || layoutOpen || bookmarksOpen) return;
     function onKey(event: KeyboardEvent) {
       if (document.body.inert) return;
       if (!chapter || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -161,7 +163,7 @@ export function App() {
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [reading, chapter, catalogOpen, layoutOpen]);
+  }, [reading, chapter, catalogOpen, layoutOpen, bookmarksOpen]);
 
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = night ? "night" : "paper";
@@ -174,7 +176,7 @@ export function App() {
         <nav className="scene-navigation" aria-label="主导航">
           {scenes.map(([id, label]) => (
             <Button key={id} variant="ghost" aria-pressed={scene === id} onClick={() => {
-              if (id === "reader" && scene !== "reader" && request) setRequest({ ...request });
+              if (id === "reader" && scene !== "reader" && request) setRequest({ bookId: request.bookId, chapterId: request.chapterId });
               setScene(id);
             }}>
               {label}
@@ -183,6 +185,8 @@ export function App() {
         </nav>
         <div className="actions">
           {reading && <>
+            <Bookmarks key={chapter.book_id} chapter={chapter} open={bookmarksOpen} onOpenChange={setBookmarksOpen} writable={writable} saves={saves}
+              snapshot={() => reader.current?.capture()} onJump={(position) => setRequest({ bookId: chapter.book_id, chapterId: position.item_id, position })} />
             <Dialog.Root open={catalogOpen} onOpenChange={setCatalogOpen}>
               <Dialog.Trigger asChild><Button aria-label="目录" title="目录" size="icon" variant="ghost"><List /></Button></Dialog.Trigger>
               <Dialog.Portal>
@@ -262,7 +266,7 @@ export function App() {
         )}
       </main>
       <footer className="status"><span>栖读 · 桌面开发预览</span>
-        {saveState.error ? <span role="alert" className="save-error" title={saveState.error}>保存失败，进度尚未落盘 <button onClick={() => { flushSettings(); void saves.retry().catch(() => {}); }}>重试</button></span>
+        {saveState.error ? <span role="alert" className="save-error" title={saveState.error}>保存失败，更改尚未落盘 <button onClick={() => { flushSettings(); void saves.retry().catch(() => {}); }}>重试</button></span>
           : <span role="status">{writable ? saveState.pending ? "正在保存到副本…" : "已连接副本 · 更改自动保存" : "未连接书库 · 设置仅当前会话"}</span>}
       </footer>
     </div>
