@@ -167,11 +167,26 @@ async function fixture(writable = true) {
 }
 
 async function openBook(page) {
-  await page.getByRole("button", { name: "收藏", exact: true }).click();
+  await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "收藏", exact: true }).click();
   try { await page.getByRole("button", { name: /开始阅读|继续阅读/ }).click(); }
   catch (error) { console.error(await page.locator("body").innerText(), await page.evaluate(() => calls)); throw error; }
   await page.getByRole("heading", { name: /第一章 起点|第二章 渡口/ }).waitFor();
 }
+
+test("normal startup opens the existing shelf and discovery needs no preview-directory instructions", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await page.getByRole("heading", { name: "我的收藏", exact: true }).waitFor({ timeout: 3000 });
+    assert.equal(await page.getByRole("button", { name: /开始阅读|继续阅读/ }).count(), 1);
+    await page.getByRole("button", { name: "发现", exact: true }).click();
+    assert.doesNotMatch(await page.locator("body").innerText(), /QIDU_PREVIEW_LIBRARY_DIR|独立副本/);
+    await page.getByRole("textbox", { name: "搜索红果小说" }).fill("小说");
+    assert.equal(await page.getByRole("button", { name: "搜索", exact: true }).isDisabled(), false);
+    await page.getByRole("button", { name: "书城", exact: true }).click();
+    await page.getByRole("heading", { name: "书城首卷", exact: true }).waitFor();
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
 
 test("bookstore filters, exact-page retry, stale replies and detail return preserve discovery context", async () => {
   const { context, page, errors } = await fixture();
@@ -612,7 +627,7 @@ test("Hongguo search, pagination, detail, online reading, pinning and shelf resu
   const disconnected = await fixture(false);
   try {
     await disconnected.page.getByRole("button", { name: "发现", exact: true }).click();
-    await disconnected.page.getByText(/QIDU_PREVIEW_LIBRARY_DIR/).waitFor();
+    await disconnected.page.getByText(/书库未连接/).waitFor();
     assert.equal(await disconnected.page.getByRole("button", { name: "搜索", exact: true }).isDisabled(), true);
     assert.deepEqual(disconnected.errors, []);
   } finally { await disconnected.context.close(); }

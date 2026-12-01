@@ -9,13 +9,14 @@ import { pinOnlineBook, readOnlineBook, searchOnlineBooks, type OnlineBookView, 
 type Props = {
   active: boolean;
   writable: boolean;
+  libraryError?: string;
   shelfBooks: ShelfBook[];
   onRead: (bookId: string, chapterId?: string) => void;
   onShelfChanged: () => void;
   onOpenCollection: () => void;
 };
 
-export function HongguoDiscover({ active, writable, shelfBooks, onRead, onShelfChanged, onOpenCollection }: Props) {
+export function HongguoDiscover({ active, writable, libraryError, shelfBooks, onRead, onShelfChanged, onOpenCollection }: Props) {
   const [mode, setMode] = useState<"search" | "browse" | "trends">("search");
   const [input, setInput] = useState("");
   const [searched, setSearched] = useState("");
@@ -144,7 +145,7 @@ export function HongguoDiscover({ active, writable, shelfBooks, onRead, onShelfC
 
   return (
     <section ref={section} className="empty-scene discover" hidden={!active}>
-      <p className="eyebrow">红果书源 · 独立副本</p>
+      <p className="eyebrow">红果书源</p>
       <h1>发现小说</h1>
       <nav className="discovery-tabs" aria-label="红果发现入口">{([ ["browse", "书城"], ["trends", "热搜"], ["search", "小说搜索"] ] as const).map(([id, label]) => <Button key={id} variant="ghost" aria-pressed={mode === id} onClick={() => { rememberScroll(); setMode(id); detailGeneration.current += 1; setSelectedId(undefined); setDetail(undefined); setDetailState({}); }}>{label}</Button>)}</nav>
       {mode === "search" && <>
@@ -156,7 +157,7 @@ export function HongguoDiscover({ active, writable, shelfBooks, onRead, onShelfC
         <Button variant="ghost" onClick={onOpenCollection}><BookOpen aria-hidden="true" />我的收藏</Button>
       </div></>}
       {!writable ? (
-        <p role="status">请设置独立的 <code>QIDU_PREVIEW_LIBRARY_DIR</code> 副本目录（并按现有方式准备红果签名运行配置）后再搜索和在线阅读；预览不会回退到正式书库。</p>
+        <p role={libraryError ? "alert" : "status"}>{libraryError ?? "书库未连接。请检查本地书库后重新启动应用。"}</p>
       ) : selectedId ? (
         <div className="online-detail">
           <Button variant="ghost" onClick={() => { rememberScroll(); detailGeneration.current += 1; setSelectedId(undefined); setDetail(undefined); setDetailState({}); }}>{mode === "browse" ? "返回书城" : "返回搜索结果"}</Button>

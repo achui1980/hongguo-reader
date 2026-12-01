@@ -21,7 +21,7 @@ const scenes = [
 type Scene = (typeof scenes)[number][0];
 
 export function App() {
-  const [scene, setScene] = useState<Scene>("reader");
+  const [scene, setScene] = useState<Scene>("collection");
   const [night, setNight] = useState(false);
   const [writable, setWritable] = useState(false);
   const [saveState, setSaveState] = useState<SaveState>({ pending: false });
@@ -306,7 +306,7 @@ export function App() {
           </article>
         ) : scene === "collection" ? (
           <section className="empty-scene shelf">
-            <p className="eyebrow">书架 · 独立副本</p>
+            <p className="eyebrow">我的书架</p>
             <h1>我的收藏</h1>
             <div className="shelf-filters">
               <Button variant="ghost" aria-pressed={collection === "pinned"} onClick={() => setCollection("pinned")}>收藏</Button>
@@ -319,12 +319,12 @@ export function App() {
               onOpen={(book) => { setFindTarget(undefined); setRequest({ bookId: book.id, origin: book.origin ?? "local" }); setScene("reader"); }} />}
           </section>
         ) : null}
-        <HongguoDiscover active={scene === "discover"} writable={writable} shelfBooks={books} onOpenCollection={() => setScene("collection")} onShelfChanged={() => void loadShelf(false)}
+        <HongguoDiscover active={scene === "discover"} writable={writable} libraryError={shelfState.error} shelfBooks={books} onOpenCollection={() => setScene("collection")} onShelfChanged={() => void loadShelf(false)}
           onRead={(bookId, chapterId) => { setFindTarget(undefined); setRequest({ bookId, origin: "hongguo", chapterId }); setScene("reader"); }} />
       </main>
       <footer className="status"><span>栖读 · 桌面开发预览</span>
         {saveState.error ? <span role="alert" className="save-error" title={saveState.error}>保存失败，更改尚未落盘 <button onClick={() => { flushSettings(); void saves.retry().catch(() => {}); }}>重试</button></span>
-          : <span role="status">{writable ? saveState.pending ? "正在保存到副本…" : "已连接副本 · 更改自动保存" : "未连接书库 · 设置仅当前会话"}</span>}
+          : <span role="status">{writable ? saveState.pending ? "正在保存…" : "已连接书库 · 更改自动保存" : "未连接书库 · 设置仅当前会话"}</span>}
       </footer>
     </div>
   );

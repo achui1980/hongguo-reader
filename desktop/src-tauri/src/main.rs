@@ -8,20 +8,23 @@ mod find;
 mod local_reader;
 mod online_reader;
 mod preview_store;
+mod startup;
 
 fn main() {
     use tauri::Manager;
 
     tauri::Builder::default()
         .setup(|app| {
-            let root = std::env::var_os("QIDU_PREVIEW_LIBRARY_DIR").map(std::path::PathBuf::from);
-            let mut active: Vec<_> = hongguo_reader_demo::library::data_root()
-                .into_iter()
-                .collect();
-            if let Ok(home) = app.path().home_dir() {
-                active.push(home.join("Library/Application Support/hongguo-reader-demo"));
-            }
-            let library = local_reader::PreviewLibrary::open(root.as_deref(), &active);
+            let library = startup::open(
+                std::env::var_os("QIDU_PREVIEW_LIBRARY_DIR").map(std::path::PathBuf::from),
+                hongguo_reader_demo::library::data_root(),
+                &app.path()
+                    .home_dir()
+                    .ok()
+                    .map(|home| home.join("Library/Application Support/hongguo-reader-demo"))
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+            );
             app.manage(library.map(std::sync::Arc::new));
             Ok(())
         })
