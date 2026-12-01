@@ -58,7 +58,7 @@ impl Voice {
 use std::{
     ffi::OsString,
     fs::File,
-    io::{self, Seek, Write},
+    io::{self, BufRead, BufReader, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -203,12 +203,28 @@ fn synthesize(
     voice: Voice,
     interrupted: impl Fn() -> bool,
 ) -> Result<File, String> {
+    if let Some(audio) = synthesize_once(cli, text, voice, &interrupted)? {
+        return Ok(audio);
+    }
+    synthesize_once(cli, text, voice, &interrupted)?
+        .ok_or_else(|| "Edge TTS 重试后仍未返回音频，请稍后重试。".into())
+}
+
+/// A provider-reported NoAudioReceived can be retried with the original input.
+#[cfg(any(target_os = "macos", windows, all(test, unix)))]
+fn synthesize_once(
+    cli: &Path,
+    text: &str,
+    voice: Voice,
+    interrupted: impl Fn() -> bool,
+) -> Result<Option<File>, String> {
     if interrupted() {
         return Err("语音合成已取消".into());
     }
     let temp_error = |_| "无法创建朗读临时文件".to_owned();
     let dir = tempfile::tempdir().map_err(temp_error)?;
     let output = dir.path().join("speech.mp3");
+    let diagnostics = dir.path().join("stderr");
     let mut input = tempfile::tempfile().map_err(temp_error)?;
     input.write_all(text.as_bytes()).map_err(temp_error)?;
     input.rewind().map_err(temp_error)?;
@@ -226,7 +242,7 @@ fn synthesize(
         .env("PYTHONIOENCODING", "utf-8")
         .stdin(Stdio::from(input))
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::from(File::create(&diagnostics).map_err(temp_error)?));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -245,7 +261,20 @@ fn synthesize(
         } else {
             match child.try_wait() {
                 Ok(Some(status)) if status.success() => break,
-                Ok(Some(_)) => return Err("Edge TTS 合成失败，请检查网络和 edge-tts 版本。".into()),
+                Ok(Some(_)) => {
+                    // A file lets the child write diagnostics without blocking on a pipe.
+                    let no_audio = File::open(&diagnostics).is_ok_and(|file| {
+                        BufReader::new(file)
+                            .split(b'\n')
+                            .map_while(Result::ok)
+                            .any(|line| line.starts_with(b"edge_tts.exceptions.NoAudioReceived:"))
+                    });
+                    return if no_audio {
+                        Ok(None)
+                    } else {
+                        Err("Edge TTS 合成失败，请检查网络和 edge-tts 版本。".into())
+                    };
+                }
                 Ok(None) => {
                     thread::sleep(Duration::from_millis(25));
                     continue;
@@ -264,7 +293,7 @@ fn synthesize(
         return Err("Edge TTS 生成的音频为空".into());
     }
     audio.rewind().map_err(temp_error)?;
-    Ok(audio)
+    Ok(Some(audio))
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
@@ -789,6 +818,58 @@ mod tests {
         let mut bytes = Vec::new();
         audio.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, "你好，世界。".as_bytes());
+    }
+
+    #[test]
+    fn provider_retries_no_audio_with_the_same_text_and_voice() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("fake-edge-tts");
+        fs::write(
+            &cli,
+            r#"#!/bin/sh
+[ "$2" = zh-CN-XiaoxiaoNeural ] || exit 2
+if [ ! -f "$0.first" ]; then
+    cat > "$0.first"
+    echo 'edge_tts.exceptions.NoAudioReceived: No audio was received.' >&2
+    exit 1
+fi
+cat > "$7"
+cmp -s "$0.first" "$7"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let text = "秦然笑了笑，“我当时就在这里。”";
+        let mut audio = synthesize(&cli, text, Voice::Xiaoxiao, || false).unwrap();
+        let mut bytes = Vec::new();
+        audio.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, text.as_bytes());
+    }
+
+    #[test]
+    fn provider_reports_persistent_no_audio_after_two_attempts() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("fake-edge-tts");
+        fs::write(
+            &cli,
+            r#"#!/bin/sh
+echo attempt >> "$0.attempts"
+echo 'edge_tts.exceptions.NoAudioReceived: No audio was received.' >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let error = synthesize(&cli, "你好。", Voice::Xiaoxiao, || false).unwrap_err();
+        assert!(error.contains("重试后仍未返回音频"));
+        let attempts = fs::read_to_string(dir.path().join("fake-edge-tts.attempts")).unwrap();
+        assert_eq!(attempts.lines().count(), 2);
     }
 
     #[test]
