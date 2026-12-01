@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { BookOpen, List, Moon, Sun, Type, X } from "lucide-react";
+import { BookOpen, List, Moon, Search, Sun, Type, X } from "lucide-react";
 import { Dialog, Popover } from "radix-ui";
 import { Button } from "./components/ui/button";
-import { LocalReader } from "./LocalReader";
+import { LocalReader, type ReaderHandle } from "./LocalReader";
+import { ReaderFind } from "./ReaderFind";
+import { matchStillValid, type TextMatch } from "./text-find";
 import { Bookmarks } from "./Bookmarks";
 import { defaultReadingSettings, readChapter, readShelf, savePosition, saveSettings, type LocalChapter, type Position, type ReadingSettings, type ShelfBook } from "./local-library";
 import { SaveQueue, type SaveState } from "./persistence";
@@ -26,14 +28,18 @@ export function App() {
   const [shelfState, setShelfState] = useState<{ loading: boolean; error?: string }>({ loading: true });
   const [filter, setFilter] = useState("");
   const [collection, setCollection] = useState<"pinned" | "history">("pinned");
-  const [request, setRequest] = useState<{ bookId: string; chapterId?: string; position?: Position }>();
-  const [result, setResult] = useState<{ request: typeof request; chapter?: LocalChapter; error?: string }>();
+  const [request, setRequest] = useState<{ bookId: string; chapterId?: string; position?: Position; find?: TextMatch & { query: string } }>();
+  const [result, setResult] = useState<{ request: typeof request; chapter?: LocalChapter; error?: string; findError?: string }>();
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [layoutOpen, setLayoutOpen] = useState(false);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findFocus, setFindFocus] = useState(0);
+  const [findTarget, setFindTarget] = useState<{ bookId: string; chapterId: string; match: TextMatch }>();
+  const findButton = useRef<HTMLButtonElement>(null);
   const shelfRequest = useRef(0);
   const [saves] = useState(() => new SaveQueue(setSaveState));
-  const reader = useRef<{ capture: () => Position | undefined }>(null);
+  const reader = useRef<ReaderHandle>(null);
   const pendingSettings = useRef<ReadingSettings | undefined>(undefined);
   const settingsTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
@@ -132,7 +138,11 @@ export function App() {
     if (!request) return;
     let current = true;
     saves.flush().then(() => readChapter(request.bookId, request.chapterId)).then(
-      (chapter) => { if (current) setResult({ request, chapter: request.position ? { ...chapter, position: request.position } : chapter }); },
+      (chapter) => {
+        if (!current) return;
+        const invalid = request.find && !matchStillValid(chapter.chapter_text, request.find, request.find.query);
+        setResult({ request, chapter: request.position && !invalid ? { ...chapter, position: request.position } : chapter, findError: invalid ? "章节正文已变化，请重新查找。" : undefined });
+      },
       (error: unknown) => { if (current) setResult({ request, error: String(error) }); },
     );
     return () => { current = false; };
@@ -142,7 +152,32 @@ export function App() {
   const chapterError = result?.request === request ? result?.error : undefined;
   const reading = scene === "reader" && chapter;
 
+  function closeFind() { setFindOpen(false); setFindTarget(undefined); reader.current?.locate(undefined); findButton.current?.focus(); }
+
+  useEffect(() => {
+    if (!findOpen || scene !== "reader" || catalogOpen || layoutOpen || bookmarksOpen) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented && !document.body.inert) {
+        event.preventDefault(); closeFind();
+      }
+    };
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, [findOpen, scene, catalogOpen, layoutOpen, bookmarksOpen]);
+
+  useEffect(() => {
+    if (!reading || catalogOpen || layoutOpen || bookmarksOpen) return;
+    const find = (event: KeyboardEvent) => {
+      if (!document.body.inert && !event.defaultPrevented && !event.altKey && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
+        event.preventDefault(); setFindOpen(true); setFindFocus((value) => value + 1);
+      }
+    };
+    window.addEventListener("keydown", find);
+    return () => window.removeEventListener("keydown", find);
+  }, [reading, catalogOpen, layoutOpen, bookmarksOpen]);
+
   function selectChapter(chapterId: string) {
+    setFindTarget(undefined);
     if (chapter && chapter.chapter_id !== chapterId) setRequest({ bookId: chapter.book_id, chapterId });
     setCatalogOpen(false);
   }
@@ -158,6 +193,7 @@ export function App() {
       const entry = chapter.catalog[index + (event.key === "ArrowLeft" ? -1 : 1)];
       if (entry) {
         event.preventDefault();
+        setFindTarget(undefined);
         setRequest({ bookId: chapter.book_id, chapterId: entry.id });
       }
     }
@@ -171,13 +207,15 @@ export function App() {
 
   return (
     <div className="desktop">
-      <header className="toolbar">
+      <header>
+      <div className="toolbar">
         <div className="brand"><BookOpen aria-hidden="true" />栖读</div>
         <nav className="scene-navigation" aria-label="主导航">
           {scenes.map(([id, label]) => (
             <Button key={id} variant="ghost" aria-pressed={scene === id} onClick={() => {
               if (id === "reader" && scene !== "reader" && request) setRequest({ bookId: request.bookId, chapterId: request.chapterId });
               setScene(id);
+              if (id !== "reader") { setFindOpen(false); setFindTarget(undefined); }
             }}>
               {label}
             </Button>
@@ -185,8 +223,11 @@ export function App() {
         </nav>
         <div className="actions">
           {reading && <>
+            <Button ref={findButton} aria-label="查找" title="查找 (⌘/Ctrl+F)" size="icon" variant="ghost" aria-pressed={findOpen} onClick={() => {
+              if (findOpen) closeFind(); else { setFindOpen(true); setFindFocus((value) => value + 1); }
+            }}><Search /></Button>
             <Bookmarks key={chapter.book_id} chapter={chapter} open={bookmarksOpen} onOpenChange={setBookmarksOpen} writable={writable} saves={saves}
-              snapshot={() => reader.current?.capture()} onJump={(position) => setRequest({ bookId: chapter.book_id, chapterId: position.item_id, position })} />
+              snapshot={() => reader.current?.capture()} onJump={(position) => { setFindTarget(undefined); setRequest({ bookId: chapter.book_id, chapterId: position.item_id, position }); }} />
             <Dialog.Root open={catalogOpen} onOpenChange={setCatalogOpen}>
               <Dialog.Trigger asChild><Button aria-label="目录" title="目录" size="icon" variant="ghost"><List /></Button></Dialog.Trigger>
               <Dialog.Portal>
@@ -219,10 +260,18 @@ export function App() {
             {night ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
           </Button>
         </div>
+      </div>
+      {scene === "reader" && request && <ReaderFind key={request.bookId} bookId={request.bookId} chapter={chapter} open={findOpen} focusKey={findFocus} onClose={closeFind}
+        jumpError={result?.request === request ? result.findError : undefined}
+        onLocate={(match) => { if (!match) setFindTarget(undefined); reader.current?.locate(match); }} onJump={(hit, query) => {
+          reader.current?.capture();
+          setFindTarget({ bookId: request.bookId, chapterId: hit.chapter_id, match: { start: hit.start, end: hit.end } });
+          setRequest({ bookId: request.bookId, chapterId: hit.chapter_id, find: { start: hit.start, end: hit.end, query }, position: { item_id: hit.chapter_id, chapter_title: hit.chapter_title, text_anchor: [hit.start, 0], scroll: 0 } });
+        }} />}
       </header>
 
       <main className="workspace" key={scene}>
-        {reading ? <LocalReader key={`${chapter.book_id}/${chapter.chapter_id}`} ref={reader} chapter={chapter} settings={settings} onSelect={selectChapter} onPosition={onPosition} /> : scene === "reader" && request ? (
+        {reading ? <LocalReader key={`${chapter.book_id}/${chapter.chapter_id}`} ref={reader} chapter={chapter} settings={settings} initialMatch={findOpen && !result?.findError && findTarget?.bookId === chapter.book_id && findTarget.chapterId === chapter.chapter_id ? findTarget.match : undefined} onSelect={selectChapter} onPosition={onPosition} /> : scene === "reader" && request ? (
           <section className="empty-scene" aria-busy={!chapterError}>
             <h1>{chapterError ? "章节加载失败" : "正在读取章节"}</h1>
             {chapterError && <><p role="alert">{chapterError}</p><Button onClick={() => setRequest({ ...request })}>重试</Button></>}

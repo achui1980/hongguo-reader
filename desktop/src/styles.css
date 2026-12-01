@@ -43,6 +43,17 @@
 .brand svg { width: 18px; height: 18px; }
 .scene-navigation { display: flex; align-items: center; gap: 3px; }
 .actions { display: flex; justify-content: flex-end; }
+.reader-find { border-bottom: 1px solid var(--line); padding: 10px 24px; max-height: 42dvh; overflow: auto; }
+.find-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.find-modes { display: flex; }
+.find-modes [aria-pressed="true"] { background: var(--tint); color: var(--forest); }
+.find-controls input { flex: 1 1 160px; min-width: 80px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; }
+.find-summary { color: var(--soft); font-size: 12px; margin-top: 6px; }
+.find-results { max-height: 160px; overflow: auto; margin-top: 8px; }
+.find-results button { height: auto; min-height: 36px; white-space: normal; text-align: left; justify-content: start; width: 100%; }
+.chapter { position: relative; }
+.find-highlight-layer { position: absolute; inset: 0; pointer-events: none; }
+.find-highlight-layer span { position: absolute; background: rgb(230 173 45 / .32); outline: 1px solid rgb(187 119 11 / .7); border-radius: 2px; }
 .workspace { overflow: auto; scrollbar-width: thin; background: var(--paper); }
 .chapter, .empty-scene { max-width: 720px; margin-inline: auto; padding: clamp(32px, 7vh, 68px) 28px 42px; }
 .chapter-heading { margin-bottom: 30px; text-align: center; }

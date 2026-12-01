@@ -1,20 +1,28 @@
-import { useImperativeHandle, useLayoutEffect, useRef, type Ref } from "react";
+import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { Button } from "./components/ui/button";
 import type { LocalChapter, Position, ReadingSettings } from "./local-library";
 import { utf16Offset, visiblePosition } from "./reading-position";
+import { rangeForBytes } from "./reader-range";
+import type { TextMatch } from "./text-find";
+
+export type ReaderHandle = { capture: () => Position | undefined; locate: (match: TextMatch | undefined) => void };
 
 type Props = {
   chapter: LocalChapter;
   settings: ReadingSettings;
   onSelect: (id: string) => void;
   onPosition: (bookId: string, position: Position) => void;
-  ref?: Ref<{ capture: () => Position | undefined }>;
+  initialMatch?: TextMatch;
+  ref?: Ref<ReaderHandle>;
 };
 
-export function LocalReader({ chapter, settings, onSelect, onPosition, ref }: Props) {
+export function LocalReader({ chapter, settings, onSelect, onPosition, initialMatch, ref }: Props) {
   const text = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const layout = useRef(settings);
+  const [activeMatch, setActiveMatch] = useState(initialMatch);
+  const [highlights, setHighlights] = useState<{ left: number; top: number; width: number; height: number }[]>([]);
+  const scrollToMatch = useRef(Boolean(initialMatch));
   const index = chapter.catalog.findIndex(({ id }) => id === chapter.chapter_id);
   const title = chapter.catalog[index]?.title;
   const report = useRef(onPosition);
@@ -31,7 +39,7 @@ export function LocalReader({ chapter, settings, onSelect, onPosition, ref }: Pr
     report.current(chapter.book_id, position);
     return position;
   }
-  useImperativeHandle(ref, () => ({ capture }));
+  useImperativeHandle(ref, () => ({ capture, locate: (match) => { scrollToMatch.current = Boolean(match); setActiveMatch(match ? { ...match } : undefined); } }));
 
   useLayoutEffect(() => { layout.current = settings; }, [settings]);
 
@@ -78,6 +86,34 @@ export function LocalReader({ chapter, settings, onSelect, onPosition, ref }: Pr
   }, [chapter]);
 
   useLayoutEffect(() => {
+    setActiveMatch(initialMatch);
+    scrollToMatch.current = Boolean(initialMatch);
+  }, [chapter, initialMatch]);
+
+  useLayoutEffect(() => {
+    const body = text.current, article = body?.closest("article"), viewport = body?.closest(".workspace");
+    if (!activeMatch || !body || !article || !viewport) { setHighlights([]); return; }
+    function measure() {
+      if (!body || !article || !viewport || !activeMatch) return;
+      const rects = [...rangeForBytes(body, activeMatch.start, activeMatch.end).getClientRects()];
+      const origin = article.getBoundingClientRect();
+      if (scrollToMatch.current && rects[0]) {
+        // Align the actual glyph, not the gap above it: a legacy anchor's
+        // non-negative line fraction cannot encode an eight-pixel leading gap.
+        viewport.scrollTop += rects[0].top - viewport.getBoundingClientRect().top;
+        scrollToMatch.current = false;
+      }
+      setHighlights(rects.map((rect) => ({ left: rect.left - origin.left, top: rect.top - origin.top, width: rect.width, height: rect.height })));
+    }
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(body);
+    observer.observe(article);
+    window.addEventListener("resize", measure);
+    return () => { observer.disconnect(); window.removeEventListener("resize", measure); };
+  }, [activeMatch, settings]);
+
+  useLayoutEffect(() => {
     const viewport = text.current?.closest(".workspace");
     if (!viewport) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -104,6 +140,7 @@ export function LocalReader({ chapter, settings, onSelect, onPosition, ref }: Pr
           <p key={number} style={{ marginTop: number ? settings.paragraph_gap : 0 }}>{line || <br />}</p>
         ))}
       </div>
+      <div className="find-highlight-layer" aria-hidden="true">{highlights.map((style, index) => <span key={index} data-find-highlight style={style} />)}</div>
       <nav className="chapter-controls" aria-label="章节导航">
         <Button variant="ghost" disabled={!previous} onClick={() => previous && onSelect(previous.id)}>上一章</Button>
         <Button variant="ghost" disabled={!next} onClick={() => next && onSelect(next.id)}>下一章</Button>

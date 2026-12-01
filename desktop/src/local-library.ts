@@ -66,3 +66,12 @@ export function readBookmarks(bookId: string) {
 export function editBookmark(bookId: string, position: Position, remove: boolean) {
   return invoke<Position[]>("edit_local_bookmark", { bookId, position, remove });
 }
+
+export type FindHit = { chapter_id: string; chapter_title: string; start: number; end: number; excerpt: string };
+export type FindReport = { total: number; scanned: number; hits: FindHit[]; truncated: boolean };
+export function findInBook(bookId: string, query: string) {
+  return invoke<FindReport>("local_find", { bookId, query });
+}
+export function cancelBookFind() {
+  return invoke<void>("cancel_local_find");
+}

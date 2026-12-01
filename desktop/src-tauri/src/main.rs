@@ -4,6 +4,7 @@
 )]
 
 mod bookmarks;
+mod find;
 mod local_reader;
 mod preview_store;
 
@@ -29,7 +30,9 @@ fn main() {
             local_reader::save_local_position,
             local_reader::save_reading_settings,
             bookmarks::local_bookmarks,
-            bookmarks::edit_local_bookmark
+            bookmarks::edit_local_bookmark,
+            find::local_find,
+            find::cancel_local_find
         ])
         .run(tauri::generate_context!())
         .expect("could not start the Qidu desktop preview");

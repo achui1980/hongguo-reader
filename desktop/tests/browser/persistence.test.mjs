@@ -27,6 +27,10 @@ async function fixture(writable = true) {
     window.fixture.books[0].bookmarks ??= [];
     window.failBookmarkWrites = false;
     window.failWrites = false;
+    window.failFind = false;
+    window.changedText = false;
+    window.pauseFind = false;
+    window.findJobs = [];
     window.pauseWrites = false;
     window.blockedWrites = [];
     window.releaseWrites = () => { window.pauseWrites = false; window.blockedWrites.splice(0).forEach((resolve) => resolve()); };
@@ -47,6 +51,24 @@ async function fixture(writable = true) {
         if (command === "plugin:event|unlisten") return;
         if (command === "plugin:window|destroy") { window.destroyed = true; return; }
         if (command === "local_shelf") return structuredClone(window.fixture);
+        if (command === "cancel_local_find") return;
+        if (command === "local_find") {
+          if (window.failFind) throw new Error("fixture search failed");
+          const query = args.query.trim(), hits = [];
+          const currentText = window.changedText ? text.replaceAll("第20段", "第XX段") : text;
+          for (let chapter = 0; chapter < 2; chapter++) {
+            let cursor = 0;
+            for (;;) {
+              const start = currentText.indexOf(query, cursor);
+              if (start < 0 || !query) break;
+              hits.push({ chapter_id: `local-chapter:${chapter}`, chapter_title: chapter ? "第二章 渡口" : "第一章 起点", start: new TextEncoder().encode(currentText.slice(0, start)).length, end: new TextEncoder().encode(currentText.slice(0, start + query.length)).length, excerpt: query });
+              cursor = start + query.length;
+            }
+          }
+          const report = { total: 2, scanned: 2, truncated: hits.length > 200, hits: hits.slice(0, 200) };
+          if (window.pauseFind) return new Promise((resolve) => window.findJobs.push(() => resolve(report)));
+          return report;
+        }
         if (command === "local_bookmarks") return structuredClone(window.fixture.books[0].bookmarks);
         if (command === "edit_local_bookmark") {
           if (window.failBookmarkWrites) throw new Error("fixture bookmark disk full");
@@ -61,7 +83,7 @@ async function fixture(writable = true) {
         if (command === "local_chapter") {
           const position = window.fixture.books[0].position;
           const id = args.chapterId || position?.item_id || "local-chapter:0";
-          return { book_id: "local:test", book_title: "测试手记", chapter_id: id, chapter_text: text, catalog: [{ id: "local-chapter:0", title: "第一章 起点" }, { id: "local-chapter:1", title: "第二章 渡口" }], position: position?.item_id === id ? position : null };
+          return { book_id: "local:test", book_title: "测试手记", chapter_id: id, chapter_text: window.changedText ? text.replaceAll("第20段", "第XX段") : text, catalog: [{ id: "local-chapter:0", title: "第一章 起点" }, { id: "local-chapter:1", title: "第二章 渡口" }], position: position?.item_id === id ? position : null };
         }
         if (command.startsWith("save_")) {
           if (window.pauseWrites) await new Promise((resolve) => window.blockedWrites.push(resolve));
@@ -86,6 +108,149 @@ async function openBook(page) {
   catch (error) { console.error(await page.locator("body").innerText(), await page.evaluate(() => calls)); throw error; }
   await page.getByRole("heading", { name: /第一章 起点|第二章 渡口/ }).waitFor();
 }
+
+test("chapter find wraps Unicode matches without changing paragraph text or progress anchors", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await openBook(page);
+    const body = await page.locator(".chapter-text").innerHTML();
+    await page.keyboard.press("ControlOrMeta+f");
+    const input = page.getByRole("textbox", { name: "查找正文" });
+    await input.fill("第20段 甲😀乙。");
+    await input.press("Enter");
+    await page.getByText("找到 3 处，当前第 1 处", { exact: true }).waitFor();
+    assert.ok(await page.locator(".workspace").evaluate((e) => e.scrollTop) > 500);
+    await page.locator("[data-find-highlight]").first().waitFor();
+    const marker = await page.locator("[data-find-highlight]").first().boundingBox();
+    const viewport = await page.locator(".workspace").boundingBox();
+    assert.ok(marker && viewport && Math.abs(marker.y - viewport.y) < 10, `highlight ${JSON.stringify(marker)} should align with viewport ${JSON.stringify(viewport)}`);
+    assert.equal(await page.locator(".chapter-text").innerHTML(), body);
+    await input.press("Shift+Enter");
+    await page.getByText("找到 3 处，当前第 3 处", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "下一处", exact: true }).click();
+    await page.getByText("找到 3 处，当前第 1 处", { exact: true }).waitFor();
+    await input.fill("绝不匹配");
+    await input.press("Enter");
+    await page.getByText("本章没有匹配文字", { exact: true }).waitFor();
+    assert.equal(await page.locator("[data-find-highlight]").count(), 0);
+    await input.fill("第21段 甲😀乙。");
+    await input.press("Enter");
+    await page.getByRole("button", { name: "关闭查找", exact: true }).click();
+    assert.equal(await page.locator("[data-find-highlight]").count(), 0);
+    const position = await page.locator(".workspace").evaluate((e) => e.scrollTop);
+    await page.getByRole("button", { name: "收藏", exact: true }).click();
+    await page.getByRole("button", { name: "沉浸阅读", exact: true }).click();
+    await page.getByRole("heading", { name: "第一章 起点" }).waitFor();
+    const restored = await page.locator(".workspace").evaluate((e) => e.scrollTop);
+    assert.ok(Math.abs(restored - position) < 2, `restored ${restored}, expected ${position}, saves ${JSON.stringify(await page.evaluate(() => calls.filter(({command}) => command === 'save_local_position').slice(-4)))}`);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("book find handles errors, late results, cancellation and cross-chapter jumps", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await openBook(page);
+    await page.getByRole("button", { name: "查找", exact: true }).click();
+    await page.getByRole("button", { name: "跨章节", exact: true }).click();
+    const input = page.getByRole("textbox", { name: "查找正文" });
+    await input.fill("第20段 甲😀乙。");
+    await page.evaluate(() => { window.failFind = true; });
+    await input.press("Enter");
+    await page.getByRole("alert").filter({ hasText: "fixture search failed" }).waitFor();
+    await page.evaluate(() => { window.failFind = false; window.pauseFind = true; });
+    await page.getByRole("button", { name: "搜索", exact: true }).click();
+    await page.waitForFunction(() => findJobs.length === 1);
+    await input.fill("绝不匹配");
+    await page.evaluate(() => { window.findJobs.shift()(); window.pauseFind = false; });
+    assert.equal(await page.getByRole("button", { name: /第二章 渡口 ·/ }).count(), 0);
+    await input.press("Enter");
+    await page.getByText("已搜索的章节中没有匹配。", { exact: true }).waitFor();
+    await input.fill("第20段 甲😀乙。");
+    await page.evaluate(() => { window.pauseFind = true; });
+    await input.press("Enter");
+    await page.waitForFunction(() => findJobs.length === 1);
+    await page.getByRole("button", { name: "取消搜索", exact: true }).click();
+    await page.evaluate(() => { window.findJobs.shift()(); window.pauseFind = false; });
+    await page.getByText("搜索已取消", { exact: true }).waitFor();
+    await input.press("Enter");
+    await page.getByRole("button", { name: /第二章 渡口 ·/ }).first().click();
+    await page.getByRole("heading", { name: "第二章 渡口" }).waitFor();
+    await page.locator("[data-find-highlight]").first().waitFor();
+    assert.ok(await page.locator(".workspace").evaluate((e) => e.scrollTop) > 500);
+    await page.setViewportSize({ width: 520, height: 720 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await page.evaluate(() => { window.changedText = true; });
+    await page.getByRole("button", { name: /第一章 起点 ·/ }).first().click();
+    await page.getByRole("alert").filter({ hasText: "章节正文已变化，请重新查找。" }).waitFor();
+    await page.getByRole("heading", { name: "第一章 起点", exact: true }).waitFor();
+    assert.equal(await page.locator("[data-find-highlight]").count(), 0);
+    await input.fill("第21段");
+    await input.press("Enter");
+    await page.getByRole("button", { name: /第二章 渡口 ·/ }).first().click();
+    await page.getByRole("heading", { name: "第二章 渡口", exact: true }).waitFor();
+    await page.locator("[data-find-highlight]").first().waitFor();
+    await page.keyboard.press("ArrowLeft");
+    await page.getByRole("heading", { name: "第一章 起点", exact: true }).waitFor();
+    await page.keyboard.press("ArrowRight");
+    await page.getByRole("heading", { name: "第二章 渡口", exact: true }).waitFor();
+    assert.equal(await page.locator("[data-find-highlight]").count(), 0, "manual chapter navigation must not replay old find targets");
+    await input.fill("甲😀乙。");
+    await input.press("Enter");
+    await page.getByText("仅显示前 200 处匹配。", { exact: true }).waitFor();
+    assert.equal(await page.locator(".find-results li").count(), 200);
+    await page.getByRole("button", { name: "关闭查找", exact: true }).click();
+    await page.locator(".workspace").evaluate((element) => { element.scrollTop = 3200; });
+    await page.getByRole("button", { name: "查找", exact: true }).click();
+    assert.ok(Math.abs(await page.locator(".workspace").evaluate((element) => element.scrollTop) - 3200) < 2, "reopening find must not replay the previous cross-chapter jump");
+    assert.equal(await page.locator("[data-find-highlight]").count(), 0);
+    await input.press("Escape");
+    assert.equal(await page.getByRole("button", { name: "查找", exact: true }).evaluate((element) => element === document.activeElement), true);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("find highlights follow heading-only resize and Escape closes from a jumped chapter", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await openBook(page);
+    await page.getByRole("button", { name: "查找", exact: true }).click();
+    const input = page.getByRole("textbox", { name: "查找正文" });
+    await input.fill("第20段");
+    await input.press("Enter");
+    const geometry = () => page.evaluate(() => {
+      const paragraph = [...document.querySelectorAll(".chapter-text p")].find((p) => p.textContent.includes("第20段"));
+      const range = document.createRange(), start = paragraph.textContent.indexOf("第20段");
+      range.setStart(paragraph.firstChild, start); range.setEnd(paragraph.firstChild, start + "第20段".length);
+      const target = range.getClientRects()[0], marker = document.querySelector("[data-find-highlight]").getBoundingClientRect();
+      return { drift: Math.abs(target.top - marker.top), width: document.querySelector(".chapter-text").getBoundingClientRect().width };
+    });
+    const before = await geometry();
+    assert.ok(before.drift < 1);
+    await page.setViewportSize({ width: 800, height: 720 });
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    const after = await geometry();
+    assert.equal(before.width, after.width, "only the responsive heading should move, without body reflow");
+    assert.ok(after.drift < 1, `highlight drifted ${after.drift}px when only heading geometry changed`);
+    await page.getByRole("button", { name: "目录", exact: true }).click();
+    await page.getByRole("dialog", { name: "目录", exact: true }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("dialog", { name: "目录", exact: true }).waitFor({ state: "hidden" });
+    assert.equal(await input.isVisible(), true, "modal Escape must not close find underneath");
+    await page.getByRole("button", { name: "排版", exact: true }).click();
+    await page.getByRole("slider", { name: "字号", exact: true }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("slider", { name: "字号", exact: true }).waitFor({ state: "hidden" });
+    assert.equal(await input.isVisible(), true, "popover Escape must not close find underneath");
+    await page.getByRole("button", { name: "跨章节", exact: true }).click();
+    await input.press("Enter");
+    await page.getByRole("button", { name: /第二章 渡口 ·/ }).first().click();
+    await page.getByRole("heading", { name: "第二章 渡口", exact: true }).waitFor();
+    await page.keyboard.press("Escape");
+    await input.waitFor({ state: "hidden" });
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
 
 test("scroll, immediate navigation, re-opening, preferences and failed close preserve the latest snapshot", async () => {
   const { context, page, errors } = await fixture();

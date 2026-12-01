@@ -192,6 +192,7 @@ pub struct PreviewLibrary {
     root: Option<PathBuf>,
     parsed: Mutex<Option<(String, ParsedBook)>>,
     pub(super) store: Option<crate::preview_store::PreviewStore>,
+    pub(super) find_generation: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -345,6 +346,7 @@ impl PreviewLibrary {
             root,
             parsed: Mutex::default(),
             store,
+            find_generation: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -377,7 +379,14 @@ impl PreviewLibrary {
         })
     }
 
-    fn read(&self, id: &str, chapter_id: Option<&str>) -> Result<ReaderChapter, String> {
+    pub(super) fn with_local_book<T>(
+        &self,
+        id: &str,
+        operation: impl FnOnce(
+            &hongguo_reader_demo::library::SavedBook,
+            &ParsedBook,
+        ) -> Result<T, String>,
+    ) -> Result<T, String> {
         let root = self.root.as_ref().ok_or("尚未连接预览书库")?;
         let saved = self
             .library()?
@@ -385,42 +394,49 @@ impl PreviewLibrary {
             .into_iter()
             .find(|saved| saved.book.book_id == id)
             .ok_or("书库中没有找到这本书")?;
-        let BookOrigin::Local { format } = saved.origin else {
+        let BookOrigin::Local { format } = &saved.origin else {
             return Err("这不是本地书籍".into());
         };
         let mut cache = self.parsed.lock().map_err(|_| "无法访问章节缓存")?;
         if cache.as_ref().is_none_or(|(cached_id, _)| cached_id != id) {
-            let parsed = open_local_book(root, id, format).map_err(|error| error.to_string())?;
+            let parsed = open_local_book(root, id, *format).map_err(|error| error.to_string())?;
             *cache = Some((id.into(), parsed));
         }
-        let chapters = &cache.as_ref().expect("book was cached").1.chapters;
-        let saved_id = saved
-            .position
-            .as_ref()
-            .map(|position| position.item_id.as_str());
-        let chapter = match chapter_id {
-            Some(id) => chapters.iter().find(|chapter| chapter.item_id == id),
-            None => saved_id
-                .and_then(|id| chapters.iter().find(|chapter| chapter.item_id == id))
-                .or_else(|| chapters.first()),
-        }
-        .ok_or("找不到可阅读的章节")?;
-        let position = saved
-            .position
-            .filter(|position| position.item_id == chapter.item_id);
-        Ok(ReaderChapter {
-            book_id: id.into(),
-            book_title: saved.book.title,
-            chapter_id: chapter.item_id.clone(),
-            chapter_text: chapter.text.clone(),
-            catalog: chapters
-                .iter()
-                .map(|entry| ChapterEntry {
-                    id: entry.item_id.clone(),
-                    title: entry.title.clone(),
-                })
-                .collect(),
-            position,
+        operation(&saved, &cache.as_ref().expect("book was cached").1)
+    }
+
+    fn read(&self, id: &str, chapter_id: Option<&str>) -> Result<ReaderChapter, String> {
+        self.with_local_book(id, |saved, parsed| {
+            let chapters = &parsed.chapters;
+            let saved_id = saved
+                .position
+                .as_ref()
+                .map(|position| position.item_id.as_str());
+            let chapter = match chapter_id {
+                Some(id) => chapters.iter().find(|chapter| chapter.item_id == id),
+                None => saved_id
+                    .and_then(|id| chapters.iter().find(|chapter| chapter.item_id == id))
+                    .or_else(|| chapters.first()),
+            }
+            .ok_or("找不到可阅读的章节")?;
+            let position = saved
+                .position
+                .clone()
+                .filter(|position| position.item_id == chapter.item_id);
+            Ok(ReaderChapter {
+                book_id: id.into(),
+                book_title: saved.book.title.clone(),
+                chapter_id: chapter.item_id.clone(),
+                chapter_text: chapter.text.clone(),
+                catalog: chapters
+                    .iter()
+                    .map(|entry| ChapterEntry {
+                        id: entry.item_id.clone(),
+                        title: entry.title.clone(),
+                    })
+                    .collect(),
+                position,
+            })
         })
     }
 }
