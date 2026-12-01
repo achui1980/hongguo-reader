@@ -41,6 +41,7 @@ fn main() {
             online_reader::discovery::online_discovery_options,
             online_reader::discovery::online_browse,
             online_reader::discovery::online_trends,
+            online_reader::rankings::online_rankings,
             online_reader::online_book,
             online_reader::online_chapter,
             online_reader::online_pin,

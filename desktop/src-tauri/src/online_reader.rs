@@ -15,6 +15,8 @@ use std::{
 
 #[path = "online_discovery.rs"]
 pub mod discovery;
+#[path = "online_rankings.rs"]
+pub mod rankings;
 
 const WORKER_TIMEOUT: Duration = Duration::from_secs(35);
 const MAX_CACHED_CHAPTERS: usize = 64;

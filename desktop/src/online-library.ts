@@ -65,3 +65,8 @@ export function browseOnlineBooks(query: DiscoveryQuery) {
 export function readOnlineTrends() {
   return invoke<TrendGroup[]>("online_trends");
 }
+export type RankingQuery = { category_id: number; kind: "high_score" | "new_book" };
+export type RankingView = { query: RankingQuery; title: string; description: string; total: number; books: OnlineCard[] };
+export function readOnlineRankings(query: RankingQuery) {
+  return invoke<RankingView>("online_rankings", { query });
+}

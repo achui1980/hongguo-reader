@@ -3,6 +3,7 @@ import { BookOpen } from "lucide-react";
 import { Button } from "./components/ui/button";
 import { HongguoBrowse } from "./HongguoBrowse";
 import { HongguoTrends } from "./HongguoTrends";
+import { HongguoRankings } from "./HongguoRankings";
 import type { ShelfBook } from "./local-library";
 import { pinOnlineBook, readOnlineBook, searchOnlineBooks, type OnlineBookView, type OnlineCard } from "./online-library";
 
@@ -17,7 +18,7 @@ type Props = {
 };
 
 export function HongguoDiscover({ active, writable, libraryError, shelfBooks, onRead, onShelfChanged, onOpenCollection }: Props) {
-  const [mode, setMode] = useState<"search" | "browse" | "trends">("search");
+  const [mode, setMode] = useState<"search" | "browse" | "trends" | "rankings">("search");
   const [input, setInput] = useState("");
   const [searched, setSearched] = useState("");
   const [books, setBooks] = useState<OnlineCard[]>([]);
@@ -147,7 +148,7 @@ export function HongguoDiscover({ active, writable, libraryError, shelfBooks, on
     <section ref={section} className="empty-scene discover" hidden={!active}>
       <p className="eyebrow">红果书源</p>
       <h1>发现小说</h1>
-      <nav className="discovery-tabs" aria-label="红果发现入口">{([ ["browse", "书城"], ["trends", "热搜"], ["search", "小说搜索"] ] as const).map(([id, label]) => <Button key={id} variant="ghost" aria-pressed={mode === id} onClick={() => { rememberScroll(); setMode(id); detailGeneration.current += 1; setSelectedId(undefined); setDetail(undefined); setDetailState({}); }}>{label}</Button>)}</nav>
+      <nav className="discovery-tabs" aria-label="红果发现入口">{([ ["browse", "书城"], ["trends", "热搜"], ["rankings", "排行榜"], ["search", "小说搜索"] ] as const).map(([id, label]) => <Button key={id} variant="ghost" aria-pressed={mode === id} onClick={() => { rememberScroll(); setMode(id); detailGeneration.current += 1; setSelectedId(undefined); setDetail(undefined); setDetailState({}); }}>{label}</Button>)}</nav>
       {mode === "search" && <>
       <div className="shelf-filters">
         <input aria-label="搜索红果小说" placeholder="输入书名或作者" value={input} disabled={!writable}
@@ -160,7 +161,7 @@ export function HongguoDiscover({ active, writable, libraryError, shelfBooks, on
         <p role={libraryError ? "alert" : "status"}>{libraryError ?? "书库未连接。请检查本地书库后重新启动应用。"}</p>
       ) : selectedId ? (
         <div className="online-detail">
-          <Button variant="ghost" onClick={() => { rememberScroll(); detailGeneration.current += 1; setSelectedId(undefined); setDetail(undefined); setDetailState({}); }}>{mode === "browse" ? "返回书城" : "返回搜索结果"}</Button>
+          <Button variant="ghost" onClick={() => { rememberScroll(); detailGeneration.current += 1; setSelectedId(undefined); setDetail(undefined); setDetailState({}); }}>{mode === "browse" ? "返回书城" : mode === "rankings" ? "返回排行榜" : "返回搜索结果"}</Button>
           {detailState.busy ? <p role="status">正在加载书籍详情与目录…</p> : detailState.error && !detail ? (
             <div><p role="alert" className="save-error">{detailState.error}</p><Button onClick={() => void openDetail(selectedId)}>重试详情</Button></div>
           ) : detail && <>
@@ -198,6 +199,7 @@ export function HongguoDiscover({ active, writable, libraryError, shelfBooks, on
       </>}
       <HongguoBrowse active={active && mode === "browse" && !selectedId && writable} writable={writable} onDetail={(id) => void openDetail(id)} />
       <HongguoTrends active={active && mode === "trends" && !selectedId && writable} writable={writable} onSearch={(keyword) => void runSearch(keyword)} />
+      <HongguoRankings active={active && mode === "rankings" && !selectedId && writable} writable={writable} onDetail={(id) => void openDetail(id)} />
     </section>
   );
 }

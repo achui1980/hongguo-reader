@@ -28,6 +28,10 @@ pub enum Direction {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerCommand {
+    LoadRank {
+        category_id: u64,
+        kind: crate::rankings::RankKind,
+    },
     LoadTrends,
     Search {
         query: String,
@@ -124,6 +128,9 @@ impl fmt::Display for WorkerError {
     }
 }
 pub enum WorkerEvent {
+    RankLoaded {
+        cell: crate::rankings::RankCell,
+    },
     CacheCleared,
     TrendsLoaded {
         cells: Vec<crate::search::TrendCell>,
@@ -320,6 +327,7 @@ impl WorkerHandle {
                                     | WorkerCommand::Search { .. }
                                     | WorkerCommand::SearchMore { .. }
                                     | WorkerCommand::LoadTrends
+                                    | WorkerCommand::LoadRank { .. }
                             )
                         )
                     {
@@ -385,6 +393,9 @@ impl WorkerHandle {
                                 _ => Err((Stage::Cache, WorkerError::Cache)),
                             }
                         }
+                        WorkerCommand::LoadRank { category_id, kind } => backend
+                            .rank(category_id, kind, &emit)
+                            .map(|cell| WorkerEvent::RankLoaded { cell }),
                         WorkerCommand::LoadTrends => backend
                             .trends(&emit)
                             .map(|cells| WorkerEvent::TrendsLoaded { cells }),
@@ -536,6 +547,14 @@ pub fn adjacent(selected: Option<usize>, count: usize, direction: Direction) -> 
 
 type Outcome<T> = Result<T, (Stage, WorkerError)>;
 trait Backend {
+    fn rank(
+        &mut self,
+        _: u64,
+        _: crate::rankings::RankKind,
+        _: &dyn Fn(WorkerEvent),
+    ) -> Outcome<crate::rankings::RankCell> {
+        Err((Stage::Browse, WorkerError::Unavailable))
+    }
     fn trends(&mut self, _: &dyn Fn(WorkerEvent)) -> Outcome<Vec<crate::search::TrendCell>> {
         Err((Stage::Trends, WorkerError::Unavailable))
     }
@@ -829,6 +848,39 @@ fn endpoint(session: &Session) -> Result<EndpointBuilder, WorkerError> {
     .map_err(WorkerError::Api)
 }
 impl Backend for LiveBackend {
+    fn rank(
+        &mut self,
+        category_id: u64,
+        kind: crate::rankings::RankKind,
+        progress: &dyn Fn(WorkerEvent),
+    ) -> Outcome<crate::rankings::RankCell> {
+        if !crate::bookstore::CATEGORIES
+            .iter()
+            .any(|(id, _)| *id == category_id)
+        {
+            return Err((Stage::Browse, WorkerError::Api(ApiError::InvalidRequest)));
+        }
+        progress(WorkerEvent::Progress {
+            stage: Stage::Browse,
+        });
+        let session = self.session(progress)?;
+        let url = endpoint(session)
+            .and_then(|e| {
+                e.category_cell_url(category_id, kind)
+                    .map_err(WorkerError::Api)
+            })
+            .map_err(|e| (Stage::Browse, e))?;
+        let url = self.reading_url(url);
+        let value = self
+            .session
+            .as_mut()
+            .unwrap()
+            .client
+            .get_json(url, http::HeaderMap::new())
+            .map_err(|e| self.api_failure(Stage::Browse, e))?;
+        crate::rankings::RankCell::parse(category_id, kind, value)
+            .map_err(|e| (Stage::Browse, WorkerError::Api(e)))
+    }
     fn trends(&mut self, progress: &dyn Fn(WorkerEvent)) -> Outcome<Vec<crate::search::TrendCell>> {
         progress(WorkerEvent::Progress {
             stage: Stage::Trends,
@@ -1423,8 +1475,30 @@ mod tests {
 
     #[test]
     fn browse_dispatch_and_retry_preserve_the_requested_cursor() {
-        struct BrowseBackend;
+        struct BrowseBackend {
+            ranking_attempts: usize,
+        }
         impl Backend for BrowseBackend {
+            fn rank(
+                &mut self,
+                category_id: u64,
+                kind: crate::rankings::RankKind,
+                _: &dyn Fn(WorkerEvent),
+            ) -> Outcome<crate::rankings::RankCell> {
+                assert_eq!((category_id, kind), (7, crate::rankings::RankKind::NewBook));
+                self.ranking_attempts += 1;
+                if self.ranking_attempts == 1 {
+                    return Err((Stage::Browse, WorkerError::Unavailable));
+                }
+                Ok(crate::rankings::RankCell {
+                    category_id,
+                    kind,
+                    title: kind.label().into(),
+                    description: String::new(),
+                    total: 0,
+                    books: vec![],
+                })
+            }
             fn browse(
                 &mut self,
                 query: &BrowseQuery,
@@ -1451,7 +1525,45 @@ mod tests {
                 unreachable!()
             }
         }
-        let worker = WorkerHandle::spawn(|| BrowseBackend, || {});
+        let worker = WorkerHandle::spawn(
+            || BrowseBackend {
+                ranking_attempts: 0,
+            },
+            || {},
+        );
+        for generation in 10..=11 {
+            worker
+                .enqueue(WorkerRequest {
+                    generation,
+                    command: if generation == 10 {
+                        WorkerCommand::LoadRank {
+                            category_id: 7,
+                            kind: crate::rankings::RankKind::NewBook,
+                        }
+                    } else {
+                        WorkerCommand::Retry
+                    },
+                    retry_target: Some(WorkerCommand::LoadRank {
+                        category_id: 7,
+                        kind: crate::rankings::RankKind::NewBook,
+                    }),
+                })
+                .unwrap();
+            let result = worker.events.recv_timeout(Duration::from_secs(2)).unwrap();
+            if generation == 10 {
+                assert!(matches!(
+                    result.event,
+                    WorkerEvent::Failed {
+                        stage: Stage::Browse,
+                        ..
+                    }
+                ));
+            } else {
+                assert!(
+                    matches!(result.event, WorkerEvent::RankLoaded { cell } if cell.category_id == 7 && cell.kind == crate::rankings::RankKind::NewBook)
+                );
+            }
+        }
         let query = BrowseQuery {
             offset: 8,
             ..Default::default()
@@ -1687,6 +1799,71 @@ for line in sys.stdin:
                     matches!(result, Err((Stage::Browse, WorkerError::Api(ApiError::Business { code }))) if code == *codes.last().unwrap())
                 );
             }
+        }
+    }
+    #[test]
+    fn ranking_uses_verified_endpoint_and_rejects_mismatched_metadata() {
+        use crate::rankings::RankKind;
+        for (kind, algo, code, malformed) in [
+            (RankKind::HighScore, 115, 0, false),
+            (RankKind::NewBook, 108, 0, false),
+            (RankKind::HighScore, 108, 0, false),
+            (RankKind::HighScore, 115, 101116, false),
+            (RankKind::HighScore, 115, 0, true),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            IdentityStore::new(temp.path())
+                .unwrap()
+                .save(&identity())
+                .unwrap();
+            let mut body = serde_json::json!({"code":code,"message":"ok","data":{
+                "rank_category_id":7,"rank_algo_type":algo,
+                "cell_data":{"algo_type":algo,"cell_name":"高分榜","cell_abstract":"红果分类排名","rank_list_book_num":30,
+                "atom_data":[{"book_data":{"book_id":"202","book_name":"第二本","author":"作者","genre_type":"0"}}, {"book_data":{"book_id":"999","book_name":"音频","author":"作者","genre_type":"3"}}, {"book_data":{"book_id":"101","book_name":"第一本","author":"作者","genre_type":"0"}}]}
+            }});
+            if malformed {
+                body["data"]["cell_data"]["atom_data"] = serde_json::Value::Null;
+            }
+            let (origin, server) = server(vec![(
+                "/reading/bookapi/new_category/cell/v/",
+                body.to_string(),
+            )]);
+            let mut backend = LiveBackend {
+                config: Ok(runtime(temp.path(), origin)),
+                session: None,
+                registration_attempted: false,
+            };
+            assert!(matches!(
+                backend.rank(0, RankKind::HighScore, &|_| {}),
+                Err((Stage::Browse, WorkerError::Api(ApiError::InvalidRequest)))
+            ));
+            let result = backend.rank(7, kind, &|_| {});
+            if code != 0 {
+                assert!(matches!(
+                    result,
+                    Err((
+                        Stage::Browse,
+                        WorkerError::Api(ApiError::Business { code: 101116 })
+                    ))
+                ));
+            } else if kind.wire_value() == algo && !malformed {
+                let cell = result.expect("verified ranking must load");
+                assert_eq!(
+                    cell.books
+                        .iter()
+                        .map(|b| b.book.book_id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["202", "101"]
+                );
+                assert_eq!((cell.title.as_str(), cell.total), ("高分榜", 30));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err((Stage::Browse, WorkerError::Api(ApiError::InvalidShape)))
+                ));
+            }
+            drop(backend);
+            server.join().unwrap();
         }
     }
     #[test]

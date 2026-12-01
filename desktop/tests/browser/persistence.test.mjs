@@ -13,6 +13,56 @@ before(async () => {
 });
 after(async () => { await browser?.close(); await server?.close(); });
 
+test("rankings retain category/order and source position, retry errors and ignore stale results", async () => {
+  const { page, context, errors } = await fixture();
+  try {
+    await page.goto(url);
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "发现", exact: true }).click();
+    await page.evaluate(() => { window.failRankings = true; });
+    await page.getByRole("button", { name: "排行榜", exact: true }).click();
+    await page.getByText("Error: fixture ranking failed", { exact: true }).waitFor();
+    assert.equal(await page.getByRole("combobox", { name: "榜单分类" }).locator('option[value="0"]').count(), 0);
+    await page.evaluate(() => { window.failRankings = false; });
+    await page.getByRole("button", { name: "重试排行榜", exact: true }).click();
+    await page.getByRole("heading", { name: "红果高分榜", exact: true }).waitFor();
+    const titles = await page.locator('[aria-label="红果排行榜"] .shelf-books h3').allTextContents();
+    assert.deepEqual(titles.slice(0, 3), ["榜单1-high_score-0", "榜单1-high_score-1", "榜单1-high_score-2"]);
+    assert.deepEqual(await page.locator('[aria-label="红果排行榜"] .trend-rank').allTextContents(), Array.from({ length: 20 }, (_, i) => String(i + 1)));
+    const target = page.getByRole("button", { name: "查看《榜单1-high_score-12》详情", exact: true });
+    await target.scrollIntoViewIfNeeded();
+    const scroll = await page.locator(".workspace").evaluate((el) => el.scrollTop);
+    await target.click();
+    await page.getByRole("heading", { name: "渡江录", exact: true }).waitFor();
+    await page.getByRole("button", { name: "返回排行榜", exact: true }).click();
+    assert.ok(Math.abs(await page.locator(".workspace").evaluate((el) => el.scrollTop) - scroll) < 3);
+    await page.getByRole("button", { name: "热搜", exact: true }).click();
+    await page.getByRole("button", { name: "排行榜", exact: true }).click();
+    assert.ok(Math.abs(await page.locator(".workspace").evaluate((el) => el.scrollTop) - scroll) < 3);
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "收藏", exact: true }).click();
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "发现", exact: true }).click();
+    assert.ok(Math.abs(await page.locator(".workspace").evaluate((el) => el.scrollTop) - scroll) < 3);
+    await page.evaluate(() => { window.pauseRankings = true; });
+    await page.getByRole("combobox", { name: "榜单分类" }).selectOption("10");
+    await page.waitForFunction(() => window.rankingJobs.length === 1);
+    await page.getByRole("combobox", { name: "榜单类型" }).selectOption("new_book");
+    await page.waitForFunction(() => window.rankingJobs.length === 2);
+    await page.evaluate(() => window.rankingJobs[1]());
+    await page.getByRole("heading", { name: "红果新书榜", exact: true }).waitFor();
+    await page.evaluate(() => window.rankingJobs[0]());
+    await page.waitForTimeout(80);
+    assert.equal(await page.getByRole("heading", { name: "红果高分榜", exact: true }).count(), 0);
+    await page.setViewportSize({ width: 520, height: 720 });
+    await page.locator('[aria-label="红果排行榜"] .shelf-books h3').first().evaluate((el) => { el.textContent = "UnbrokenLatinTitle".repeat(15); });
+    assert.ok(await page.locator(".workspace").evaluate((el) => el.scrollWidth <= el.clientWidth), "rank titles must not create inner horizontal overflow");
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.evaluate(() => { window.pauseRankings = false; window.emptyRankings = true; });
+    await page.getByRole("button", { name: "刷新排行榜", exact: true }).click();
+    await page.getByText("该分类暂无可展示的榜单小说。", { exact: true }).waitFor();
+    assert.equal(await page.getByRole("button", { name: "加载更多", exact: true }).count(), 0);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 async function fixture(writable = true) {
   const context = await browser.newContext({ viewport: { width: 1000, height: 720 } });
   const page = await context.newPage();
@@ -40,6 +90,10 @@ async function fixture(writable = true) {
     window.browseJobs = [];
     window.failTrends = false;
     window.emptyTrends = false;
+    window.failRankings = false;
+    window.emptyRankings = false;
+    window.pauseRankings = false;
+    window.rankingJobs = [];
     window.longBrowse = false;
     window.pauseWrites = false;
     window.blockedWrites = [];
@@ -110,6 +164,14 @@ async function fixture(writable = true) {
           return page;
         }
         if (command === "online_discovery_options") return [{ id: 0, label: "全部" }, { id: 1, label: "都市" }, { id: 10, label: "悬疑" }];
+        if (command === "online_rankings") {
+          if (window.failRankings) throw new Error("fixture ranking failed");
+          const query = args.query;
+          const result = { query, title: query.kind === "new_book" ? "红果新书榜" : "红果高分榜", description: "来自红果分类榜单", total: 30,
+            books: window.emptyRankings ? [] : Array.from({ length: 20 }, (_, i) => ({ id: String(100 + i), title: `榜单${query.category_id}-${query.kind}-${i}`, author: "林舟", description: "榜单小说", status: "连载中", rating: "9.1 分", category: "悬疑" })) };
+          if (window.pauseRankings) return new Promise((resolve) => window.rankingJobs.push(() => resolve(result)));
+          return result;
+        }
         if (command === "online_browse") {
           if (window.failBrowse) throw new Error("fixture browse failed");
           const query = args.query;

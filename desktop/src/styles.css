@@ -70,6 +70,8 @@
 .shelf-filters input { padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; min-width: 0; flex: 1 1 180px; }
 .shelf-books li { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 0; border-top: 1px solid var(--line); }
 .shelf-books h2 { font: 700 20px var(--reading-serif); overflow-wrap: anywhere; }
+[aria-label="红果排行榜"] .shelf-books li > div { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+[aria-label="红果排行榜"] h2, [aria-label="红果排行榜"] h3 { overflow-wrap: anywhere; }
 .shelf-books p { color: var(--soft); font-size: 13px; }
 .discover code { padding: 1px 5px; border-radius: 4px; background: var(--tint); }
 .discovery-tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--line); padding-block: 12px; margin-bottom: 18px; position: sticky; top: 0; z-index: 1; background: var(--paper); }
