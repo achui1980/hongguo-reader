@@ -1,0 +1,38 @@
+# 栖读 Tauri 界面迁移 Implementation Plan
+
+> **For agentic workers:** Use `superpowers:executing-plans` to implement the plan task by task. Checkboxes track the initial batch; later batches get separate implementation plans before execution.
+
+**Goal:** 在保留现有功能和数据的前提下，把 栖读 的界面换成原型 A。
+
+**Architecture:** 并行保留 egui 入口，Tauri 命令连接已有 Rust 业务模块与 React 页面。以现有 egui 入口逐项做行为对照，全部通过后才切换对外入口。
+
+**Tech Stack:** Tauri 2、React、TypeScript、shadcn/ui、现有 Rust 业务层。
+
+**Spec:** [栖读 Tauri 界面迁移设计](../specs/2026-12-01-qidu-tauri-reader-design.md)
+
+## 全局约束
+
+- 原型 A 只决定视觉和布局。功能、操作语义、现有数据格式和已支持平台以现有 egui 应用为准。
+- 新入口独立验证；现有入口与发布链路在对齐完成前可照常使用。
+- 使用经过复制的独立数据目录。现有工作区和已发布版本的行为均作为对照，不能用早于现有工作的干净 `main` 代替工作区基线。
+- 每个批次单独验证成功、失败、取消或重试等适用路径；为批次细化实现步骤后再改相关业务模块。
+
+## 交付顺序
+
+| 批次 | 可独立验收的结果 | 依据 |
+| --- | --- | --- |
+| 1. 双入口与基线 | 原入口运行；Tauri 预览用独立数据目录打开；核对旧功能清单和原有测试 | `src/main.rs`、`src/lib.rs`、`Cargo.toml`、现有测试与发布脚本 |
+| 2. 本地阅读与收藏 | 书架、目录、正文、排版、快捷键、书签、查找、恢复进度；导入、书架管理、备份恢复 | `library`、`local_books`、`reading_layout`、`app_import`、`app_tools`、`app_book_find` |
+| 3. 在线发现与阅读 | 书城、热搜、搜索、详情与目录；在线读、检查更新、预加载和离线回退 | `worker`、`bookstore`、`search`、`rankings`、`covers`、`reader_cache` |
+| 4. 听书与任务 | 听书控制和跟读；单章/整本正文、MP3 下载；取消、断点和恢复 | `read_aloud`、`book_download`、`app_view` |
+| 5. 设置与辅助功能 | AI 设置、章节热度、阅读统计、周报、关于与剩余入口完成对照 | `app_ai_settings`、`app_heatmap`、`app_reading_report`、`app_reading_stats` |
+| 6. 发布与旧数据回归 | 使用现有平台与发布物验证首次打开、升级数据、运行资源和回退；逐项记录核对结果 | `.github/workflows/package.yml`、`tools/package_*.py`、规格中的对齐清单 |
+
+## 第 1 批：基线与并行入口
+
+**文件责任：** 根目录现有 `Cargo.toml` 与 `src/` 为 egui 基线；`desktop/` 放 React/Vite 预览入口和本地 UI 组件；`desktop/src-tauri/` 放 Tauri 开发窗口和配置。第一批不修改 egui 应用状态或既有打包入口。
+
+- [ ] 用 `git status --short --branch` 和 `git diff --stat` 记录工作区里已有的变更。用 `cargo test --locked` 记录 Rust 基线；联网及平台条件影响的测试单独标注。迁移读到的文件若含未提交修改，以其当前内容核对功能，在独立实现目录中完成改动，避免覆盖它们。
+- [ ] 在 `desktop/` 建立 React + TypeScript + Vite 入口，在 `desktop/src-tauri/` 建立 Tauri 2 窗口。开发命令为 `npm --prefix desktop run tauri dev`，静态构建命令为 `npm --prefix desktop run build`。引入 shadcn/ui Button，按 A 的顶部结构显示「发现／收藏／沉浸阅读」和主题切换；使用内置示例内容展示窗口尺寸、焦点和按钮层级。
+- [ ] Tauri 预览使用独立应用标识 `com.qidu.reader.preview`。后续需要书库时通过显式指定的复制目录配置注入，缺少预览目录时显示空书架；不回退到现有 egui 默认目录。
+- [ ] 运行 `npm --prefix desktop run build` 和 `npm --prefix desktop run tauri dev`，在实际窗口检查预览入口、主题切换、窄窗口及键盘焦点；再运行 `cargo test --locked`，对比基线。验收时确认当前目录及 egui 书库没有因预览启动产生写入。
