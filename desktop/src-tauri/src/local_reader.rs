@@ -139,6 +139,7 @@ mod tests {
             night: true,
             preload: None,
             auto_next_chapter: Some(false),
+            shelf_sort: Some(2),
         }
     }
 
@@ -232,6 +233,7 @@ pub struct PreviewLibrary {
     pub(super) find_generation: std::sync::atomic::AtomicU64,
     pub(super) online: crate::online_reader::OnlineSession,
     pub(super) covers: crate::cover_images::CoverImages,
+    pub(super) imports: crate::shelf_tools::ImportSession,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -246,6 +248,8 @@ pub struct ReadingPreferences {
     pub(super) preload: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) auto_next_chapter: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) shelf_sort: Option<u8>,
 }
 
 #[derive(Serialize)]
@@ -256,6 +260,8 @@ pub struct ShelfBook {
     pub(super) title: String,
     pub(super) author: String,
     pub(super) pinned: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) group: Option<String>,
     pub(super) position: Option<ReadingPosition>,
     pub(super) origin: &'static str,
 }
@@ -263,6 +269,9 @@ pub struct ShelfBook {
 #[derive(Serialize)]
 pub struct Shelf {
     pub(super) books: Vec<ShelfBook>,
+    pub(super) groups: Vec<String>,
+    pub(super) hongguo_name: String,
+    pub(super) default_backup_path: String,
     pub(super) settings: Settings,
     pub(super) writable: bool,
 }
@@ -351,6 +360,9 @@ impl PreviewLibrary {
                 return Err("排版设置超出允许范围".into());
             }
         }
+        if settings.shelf_sort.is_some_and(|sort| sort > 2) {
+            return Err("无效的书架排序选项".into());
+        }
         let patch = serde_json::to_value(settings).map_err(|e| e.to_string())?;
         self.store
             .as_ref()
@@ -396,7 +408,16 @@ impl PreviewLibrary {
             find_generation: std::sync::atomic::AtomicU64::new(0),
             online: crate::online_reader::OnlineSession::default(),
             covers: crate::cover_images::CoverImages::default(),
+            imports: crate::shelf_tools::ImportSession::default(),
         })
+    }
+
+    pub(super) fn invalidate_local_cache(&self, id: Option<&str>) {
+        if let Ok(mut cache) = self.parsed.lock() {
+            if id.is_none_or(|target| cache.as_ref().is_some_and(|(cached, _)| cached == target)) {
+                *cache = None;
+            }
+        }
     }
 
     pub(super) fn library(&self) -> Result<Library, String> {
@@ -417,30 +438,57 @@ impl PreviewLibrary {
     }
 
     pub(super) fn shelf(&self) -> Result<Shelf, String> {
-        let library = self.library()?;
+        let (library, groups, book_groups) = match &self.store {
+            Some(store) => {
+                let (library, raw) = store.read_library_and_raw()?;
+                let (groups, book_groups) = crate::shelf_tools::extract_groups(&raw);
+                (library, groups, book_groups)
+            }
+            None => {
+                let mut library = self.library()?;
+                if library.settings.shelf_sort > 2 {
+                    library.settings.shelf_sort = 0;
+                }
+                (library, Vec::new(), std::collections::HashMap::new())
+            }
+        };
+        let hongguo_name = library.hongguo_name().to_owned();
+        let default_backup_path = self
+            .root
+            .as_ref()
+            .map(|root| root.join("qidu-backup.json").to_string_lossy().into_owned())
+            .unwrap_or_default();
         let books = library
             .books
             .into_iter()
-            .map(|saved| ShelfBook {
-                unread_updates: saved.unread_updates,
-                cover_url: saved
-                    .listing
-                    .as_ref()
-                    .map(|listing| listing.thumb_url.clone())
-                    .unwrap_or_default(),
-                id: saved.book.book_id,
-                title: saved.book.title,
-                author: saved.book.author,
-                pinned: saved.pinned,
-                position: saved.position,
-                origin: match saved.origin {
-                    BookOrigin::Hongguo => "hongguo",
-                    BookOrigin::Local { .. } => "local",
-                },
+            .map(|saved| {
+                let id = saved.book.book_id;
+                let group = book_groups.get(&id).cloned();
+                ShelfBook {
+                    unread_updates: saved.unread_updates,
+                    cover_url: saved
+                        .listing
+                        .as_ref()
+                        .map(|listing| listing.thumb_url.clone())
+                        .unwrap_or_default(),
+                    id,
+                    title: saved.book.title,
+                    author: saved.book.author,
+                    pinned: saved.pinned,
+                    group,
+                    position: saved.position,
+                    origin: match saved.origin {
+                        BookOrigin::Hongguo => "hongguo",
+                        BookOrigin::Local { .. } => "local",
+                    },
+                }
             })
             .collect();
         Ok(Shelf {
             books,
+            groups,
+            hongguo_name,
+            default_backup_path,
             settings: library.settings,
             writable: self.store.is_some(),
         })
@@ -506,6 +554,20 @@ impl PreviewLibrary {
                 origin: "local",
             })
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_for_test(&self, id: &str) -> Result<ReaderChapter, String> {
+        self.read(id, None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn save_local_position_for_test(
+        &self,
+        id: &str,
+        position: ReadingPosition,
+    ) -> Result<(), String> {
+        self.save_position(id, position)
     }
 }
 

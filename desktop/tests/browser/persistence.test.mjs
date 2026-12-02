@@ -282,8 +282,15 @@ async function fixture(writable = true) {
   page.on("pageerror", (error) => errors.push(error.message));
   await page.addInitScript(({ writable }) => {
     const text = Array.from({ length: 100 }, (_, i) => `第${i}段 甲😀乙。渡口的风吹来，一页页文字仍有自己的重量。`.repeat(3)).join("\n\n");
-    const initial = { books: [{ id: "local:test", title: "测试手记", author: "本地", pinned: true, position: null, origin: "local" }], settings: { font_size: 22, line_height: 1.8, text_width: 720, paragraph_gap: 12, night: false, preload: true, auto_next_chapter: true, preload_ahead: 3 }, writable };
+    const initial = { books: [{ id: "local:test", title: "测试手记", author: "本地", pinned: true, position: null, origin: "local" }], groups: [], hongguo_name: "红果", default_backup_path: "/tmp/qidu-backup.json", settings: { font_size: 22, line_height: 1.8, text_width: 720, paragraph_gap: 12, night: false, preload: true, auto_next_chapter: true, shelf_sort: 0, preload_ahead: 3 }, writable };
     window.fixture = JSON.parse(localStorage.getItem("fixture") || "null") || initial;
+    window.fixture.groups ??= [];
+    window.fixture.hongguo_name ??= "红果";
+    window.fixture.default_backup_path ??= "/tmp/qidu-backup.json";
+    window.fixture.settings.shelf_sort ??= 0;
+    window.backups = JSON.parse(localStorage.getItem("backups") || "{}");
+    window.failImportCommit = false;
+    window.failBackup = false;
     window.calls = [];
     window.fixture.books[0].bookmarks ??= [];
     window.failBookmarkWrites = false;
@@ -373,12 +380,14 @@ async function fixture(writable = true) {
           return structuredClone(book.bookmarks);
         }
         if (command === "local_chapter") {
-          const position = window.fixture.books.find((item) => item.id === args.bookId)?.position;
+          const book = window.fixture.books.find((item) => item.id === args.bookId);
+          if (!book) throw new Error("书库中没有找到这本书");
+          const position = book.position;
           const id = args.chapterId || position?.item_id || "local-chapter:0";
           const body = window.shortChapter ? "合成短章节。" : (window.changedText ? text.replaceAll("第20段", "第XX段") : text);
           const catalog = [{ id: "local-chapter:0", title: "第一章 起点" }, { id: "local-chapter:1", title: "第二章 渡口" }];
           if (window.threeChapters) catalog.push({ id: "local-chapter:2", title: "第三章 远行" });
-          return { book_id: "local:test", book_title: "测试手记", chapter_id: id, chapter_text: body, catalog, position: position?.item_id === id ? position : null, origin: "local" };
+          return { book_id: book.id, book_title: book.title, chapter_id: id, chapter_text: body, catalog, position: position?.item_id === id ? position : null, origin: "local" };
         }
         if (command === "online_search") {
           if (!writable) throw new Error("尚未连接预览书库");
@@ -460,6 +469,93 @@ async function fixture(writable = true) {
           const id = args.chapterId || book.position?.item_id || "10";
           window.lastOnlineChapterPreload = window.fixture.settings.preload;
           return { book_id: args.bookId, book_title: "渡江录", chapter_id: id, chapter_text: window.changedText ? text.replaceAll("第20段", "第XX段") : text, catalog: [{ id: "10", title: "第一章 雾起" }, { id: "11", title: "第二章 归舟" }], position: book.position?.item_id === id ? structuredClone(book.position) : null, origin: "hongguo" };
+        }
+        if (command === "shelf_pin_book") {
+          if (window.failWrites) throw new Error("fixture disk full");
+          const book = window.fixture.books.find((item) => item.id === args.bookId);
+          book.pinned = args.pinned;
+          localStorage.setItem("fixture", JSON.stringify(window.fixture));
+          return book.pinned;
+        }
+        if (command === "shelf_remove_book") {
+          window.fixture.books = window.fixture.books.filter((item) => item.id !== args.bookId);
+          localStorage.setItem("fixture", JSON.stringify(window.fixture));
+          return;
+        }
+        if (command === "shelf_clear_unpinned") {
+          window.fixture.books = window.fixture.books.filter((item) => item.pinned);
+          localStorage.setItem("fixture", JSON.stringify(window.fixture));
+          return;
+        }
+        if (command === "shelf_create_group") {
+          const name = args.name.trim();
+          if (!name || name === "所有分组" || name === "未分组" || window.fixture.groups.includes(name)) throw new Error("无效或重复的分组名");
+          window.fixture.groups.push(name);
+          localStorage.setItem("fixture", JSON.stringify(window.fixture));
+          return structuredClone(window.fixture.groups);
+        }
+        if (command === "shelf_rename_group") {
+          const name = args.name.trim();
+          const idx = window.fixture.groups.indexOf(args.old);
+          if (idx < 0 || !name) throw new Error("分组重命名失败");
+          window.fixture.groups[idx] = name;
+          for (const book of window.fixture.books) if (book.group === args.old) book.group = name;
+          localStorage.setItem("fixture", JSON.stringify(window.fixture));
+          return structuredClone(window.fixture.groups);
+        }
+        if (command === "shelf_delete_group") {
+          window.fixture.groups = window.fixture.groups.filter((g) => g !== args.name);
+          for (const book of window.fixture.books) if (book.group === args.name) delete book.group;
+          localStorage.setItem("fixture", JSON.stringify(window.fixture));
+          return structuredClone(window.fixture.groups);
+        }
+        if (command === "shelf_move_book_group") {
+          const book = window.fixture.books.find((item) => item.id === args.bookId);
+          if (args.group) book.group = args.group; else delete book.group;
+          localStorage.setItem("fixture", JSON.stringify(window.fixture));
+          return;
+        }
+        if (command === "prepare_local_import") {
+          if (args.request.pick_file && window.cancelPicker) return { state: "cancelled" };
+          window.importTicket = (window.importTicket || 0) + 1;
+          const reply = { state: "ready", ticket: window.importTicket, title: args.request.url ? "远岸新书" : "本地导入样书", author: "佚名", chapters: 2, format: "epub" };
+          if (window.pausePrepareImport) return new Promise((resolve) => { window.prepareImportJobs = window.prepareImportJobs || []; window.prepareImportJobs.push(() => resolve(reply)); });
+          return reply;
+        }
+        if (command === "commit_local_import") {
+          if (window.failImportCommit) throw new Error("书架保存失败，请检查权限后重试");
+          const id = "local:imported";
+          let existing = window.fixture.books.find((item) => item.id === id);
+          if (!existing) {
+            existing = { id, title: args.title.trim(), author: "佚名", pinned: true, position: null, origin: "local" };
+            window.fixture.books.push(existing);
+          } else {
+            existing.pinned = true;
+          }
+          localStorage.setItem("fixture", JSON.stringify(window.fixture));
+          return { book_id: id, title: existing.title };
+        }
+        if (command === "cancel_local_import") return;
+        if (command === "prepare_source_config") return "红果精简源";
+        if (command === "save_source_name") {
+          const name = args.name.trim();
+          if (!name) throw new Error("显示名应为 1–80 个字符");
+          window.fixture.hongguo_name = name;
+          localStorage.setItem("fixture", JSON.stringify(window.fixture));
+          return name;
+        }
+        if (command === "export_library_backup") {
+          if (window.failBackup) throw new Error("导出失败，请检查路径与权限");
+          window.backups[args.path.trim()] = structuredClone(window.fixture);
+          localStorage.setItem("backups", JSON.stringify(window.backups));
+          return;
+        }
+        if (command === "restore_library_backup") {
+          const saved = window.backups[args.path.trim()];
+          if (!saved || window.failBackup) throw new Error("恢复失败，原记录保持不变");
+          window.fixture = structuredClone(saved);
+          localStorage.setItem("fixture", JSON.stringify(window.fixture));
+          return;
         }
         if (command.startsWith("save_")) {
           if (window.pauseWrites) await new Promise((resolve) => window.blockedWrites.push(resolve));
@@ -1289,6 +1385,175 @@ test("focus mode handles open dialogs, pointer click on find close, night toggle
       el.dispatchEvent(new WheelEvent("wheel", { deltaY: 3, deltaMode: WheelEvent.DOM_DELTA_LINE, bubbles: true }));
     });
     await page.getByRole("heading", { name: "第三章 远行" }).waitFor();
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("shelf sort, groups, pin/remove confirmations, local import, source config, and backup/restore work end-to-end", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await page.evaluate(() => {
+      fixture.books.push(
+        { id: "100", title: "阿房志", author: "张生", pinned: true, position: null, origin: "hongguo" },
+        { id: "200", title: "云海录", author: "白石", pinned: false, position: { item_id: "10", chapter_title: "第一章", scroll: 0, text_anchor: null }, origin: "hongguo" }
+      );
+      localStorage.setItem("fixture", JSON.stringify(fixture));
+    });
+    await page.reload();
+    await page.getByRole("heading", { name: "测试手记" }).waitFor();
+
+    // 1. Shelf sort (title = 1, author = 2) persists across reload
+    await page.getByRole("combobox", { name: "书架排序" }).selectOption("1");
+    await page.waitForFunction(() => fixture.settings.shelf_sort === 1);
+    assert.deepEqual(await page.locator(".shelf-books h2").allTextContents(), ["测试手记", "阿房志"]);
+    await page.getByRole("combobox", { name: "书架排序" }).selectOption("2");
+    await page.waitForFunction(() => fixture.settings.shelf_sort === 2);
+    assert.deepEqual(await page.locator(".shelf-books h2").allTextContents(), ["阿房志", "测试手记"]);
+    await page.reload();
+    assert.equal(await page.getByRole("combobox", { name: "书架排序" }).inputValue(), "2");
+    assert.deepEqual(await page.locator(".shelf-books h2").allTextContents(), ["阿房志", "测试手记"]);
+
+    // 2. Group creation, move, filter, rename, delete + 520px narrow check with 38-char group name
+    const longGroup = "这是一个超长自定义书架分组名称用于窄窗五百二十像素无横向溢出验证测试三十八字";
+    await page.getByRole("button", { name: "管理分组", exact: true }).click();
+    await page.getByRole("textbox", { name: "分组名称" }).fill(longGroup);
+    await page.getByRole("button", { name: "新建分组", exact: true }).click();
+    assert.equal(await page.getByRole("combobox", { name: "书架分组" }).inputValue(), `group:${longGroup}`);
+    assert.equal(await page.locator(".shelf-books li").count(), 0);
+    await page.getByRole("combobox", { name: "书架分组" }).selectOption("all");
+    await page.getByRole("combobox", { name: "《测试手记》分组" }).selectOption(longGroup);
+    await page.setViewportSize({ width: 520, height: 720 });
+    assert.equal(await page.locator(".workspace").evaluate((el) => el.scrollWidth <= el.clientWidth), true, "long group select must not overflow workspace at 520px");
+    await page.setViewportSize({ width: 1000, height: 720 });
+    await page.getByRole("combobox", { name: "书架分组" }).selectOption(`group:${longGroup}`);
+    assert.equal(await page.locator(".shelf-books h2").count(), 1);
+    await page.getByRole("button", { name: "管理分组", exact: true }).click();
+    await page.getByRole("textbox", { name: "分组名称" }).fill("年度书单");
+    await page.getByRole("button", { name: "重命名当前分组", exact: true }).click();
+    assert.equal(await page.getByRole("combobox", { name: "书架分组" }).inputValue(), "group:年度书单");
+    await page.getByRole("button", { name: "管理分组", exact: true }).click();
+    await page.getByRole("button", { name: "删除当前分组…", exact: true }).click();
+    await page.getByRole("button", { name: "确认删除分组", exact: true }).click();
+    assert.equal(await page.getByRole("combobox", { name: "书架分组" }).inputValue(), "all");
+
+    // 3. Per-card pin toggle + rollback on write failure + footer Retry syncs UI, and Source name reflected on shelf and Discover eyebrow
+    await page.evaluate(() => { window.failWrites = true; });
+    await page.getByRole("checkbox", { name: "收藏《阿房志》到书架" }).click();
+    await page.getByRole("alert").filter({ hasText: "保存失败" }).waitFor();
+    assert.equal(await page.getByRole("heading", { name: "阿房志" }).count(), 1, "failed unpin must roll back optimistic shelf state");
+    assert.equal(await page.getByRole("checkbox", { name: "收藏《阿房志》到书架" }).isChecked(), true);
+    // Clicking footer 重试 must re-apply the unpinned state to React UI as well as disk!
+    await page.evaluate(() => { window.failWrites = false; });
+    await page.getByRole("button", { name: "重试", exact: true }).click();
+    await page.waitForFunction(() => fixture.books.find((b) => b.id === "100").pinned === false);
+    assert.equal(await page.getByRole("heading", { name: "阿房志" }).count(), 0, "footer Retry must sync React shelf state with retried unpin");
+    // Now also verify modal beforeWrite uses saves.retry() when another failed write is pending!
+    await page.getByRole("button", { name: "全部记录", exact: true }).click();
+    await page.evaluate(() => { window.failWrites = true; });
+    await page.getByRole("checkbox", { name: "收藏《阿房志》到书架" }).click();
+    await page.getByRole("alert").filter({ hasText: "保存失败" }).waitFor();
+    await page.evaluate(() => { window.failWrites = false; });
+    await page.getByRole("button", { name: "书源管理…", exact: true }).click();
+    const srcDialog = page.getByRole("dialog", { name: "书源管理", exact: true });
+    await srcDialog.getByRole("textbox", { name: "书源配置链接" }).fill("https://example.com/source.json");
+    await srcDialog.getByRole("button", { name: "读取配置", exact: true }).click();
+    assert.equal(await srcDialog.getByRole("textbox", { name: "书源显示名" }).inputValue(), "红果精简源");
+    await srcDialog.getByRole("textbox", { name: "书源显示名" }).fill("自定红果");
+    await srcDialog.getByRole("button", { name: "保存名称", exact: true }).click();
+    await srcDialog.waitFor({ state: "hidden" });
+    assert.equal(await page.evaluate(() => fixture.books.find((b) => b.id === "100").pinned), true, "beforeWrite saves.retry() flushed the queued pin task");
+    await page.getByRole("button", { name: "收藏", exact: true }).first().click();
+    await page.getByText(/自定红果 · 张生/).waitFor();
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "发现", exact: true }).click();
+    await page.getByText("自定红果书源", { exact: true }).waitFor();
+    // Open Discover detail for book 100 so we can verify detailPinned updates when removed later
+    await page.getByRole("textbox", { name: "搜索红果小说" }).fill("渡江");
+    await page.getByRole("button", { name: "搜索", exact: true }).click();
+    await page.getByRole("button", { name: "查看《渡江录》详情", exact: true }).click();
+    await page.getByRole("button", { name: "已收藏", exact: true }).waitFor();
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "收藏", exact: true }).click();
+
+    // 4. Backup export at Chapter 1, then advance active reader to Chapter 2 + night mode
+    await page.getByRole("button", { name: /阅读《测试手记》/ }).click();
+    await page.getByRole("heading", { name: "第一章 起点" }).waitFor();
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "收藏", exact: true }).click();
+    await page.getByRole("button", { name: "备份与恢复…", exact: true }).click();
+    const backupDialog = page.getByRole("dialog", { name: "备份与恢复", exact: true });
+    assert.equal(await backupDialog.getByRole("textbox", { name: "备份文件路径" }).inputValue(), "/tmp/qidu-backup.json");
+    await backupDialog.getByRole("button", { name: "导出备份", exact: true }).click();
+    await backupDialog.getByText("备份已导出", { exact: true }).waitFor();
+    await backupDialog.getByRole("button", { name: "关闭", exact: true }).click();
+
+    // Mutate theme & advance Testing Book to Chapter 2 AFTER backup was exported
+    await page.getByRole("button", { name: "夜间模式", exact: true }).click();
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "沉浸阅读", exact: true }).click();
+    await page.keyboard.press("ArrowRight");
+    await page.getByRole("heading", { name: "第二章 渡口" }).waitFor();
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "收藏", exact: true }).click();
+
+    // 5. Clear unpinned, remove book 100 (verifying Discover detail reflects unpinned), and remove Testing Book
+    await page.getByRole("button", { name: "阅读历史", exact: true }).click();
+    await page.getByRole("heading", { name: "云海录" }).waitFor();
+    await page.getByRole("button", { name: "清理未收藏记录…", exact: true }).click();
+    await page.getByRole("dialog", { name: "清理未收藏记录？", exact: true }).getByRole("button", { name: "确认移除", exact: true }).click();
+    assert.equal(await page.getByRole("heading", { name: "云海录" }).count(), 0);
+
+    await page.getByRole("button", { name: "全部记录", exact: true }).click();
+    await page.getByRole("button", { name: "移除《阿房志》…", exact: true }).click();
+    await page.getByRole("dialog", { name: "从书架移除？", exact: true }).getByRole("button", { name: "确认移除", exact: true }).click();
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "发现", exact: true }).click();
+    await page.getByRole("button", { name: "加入收藏", exact: true }).waitFor();
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "收藏", exact: true }).click();
+
+    await page.getByRole("button", { name: "移除《测试手记》…", exact: true }).click();
+    await page.getByRole("dialog", { name: "从书架移除？", exact: true }).getByRole("button", { name: "取消", exact: true }).click();
+    assert.equal(await page.getByRole("heading", { name: "测试手记" }).count(), 1);
+    await page.getByRole("button", { name: "移除《测试手记》…", exact: true }).click();
+    await page.getByRole("dialog", { name: "从书架移除？", exact: true }).getByRole("button", { name: "确认移除", exact: true }).click();
+    assert.equal(await page.getByRole("heading", { name: "测试手记" }).count(), 0);
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "沉浸阅读", exact: true }).click();
+    await page.getByRole("heading", { name: "江南来的雨" }).waitFor();
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "收藏", exact: true }).click();
+
+    // 6. Local import dialog: cancelling mid-prepare ignores late preview; retry after failed save opens reader
+    await page.evaluate(() => { window.pausePrepareImport = true; });
+    await page.getByRole("button", { name: "导入书籍…", exact: true }).click();
+    const importDialog = page.getByRole("dialog", { name: "导入书籍", exact: true });
+    await importDialog.getByRole("textbox", { name: "HTTP(S) 下载链接" }).fill("https://example.com/slow.epub");
+    await importDialog.getByRole("button", { name: "读取链接", exact: true }).click();
+    await importDialog.getByRole("button", { name: "关闭", exact: true }).click();
+    await page.evaluate(() => { window.pausePrepareImport = false; window.prepareImportJobs.splice(0).forEach((fn) => fn()); });
+    await page.getByRole("button", { name: "导入书籍…", exact: true }).click();
+    assert.equal(await importDialog.getByRole("textbox", { name: "书名" }).count(), 0, "cancelled in-flight prepare must not leak preview on reopen");
+    await importDialog.getByRole("textbox", { name: "HTTP(S) 下载链接" }).fill("https://example.com/book.epub");
+    await importDialog.getByRole("button", { name: "读取链接", exact: true }).click();
+    assert.equal(await importDialog.getByRole("textbox", { name: "书名" }).inputValue(), "远岸新书");
+    await importDialog.getByRole("textbox", { name: "书名" }).fill("重命名导入书");
+    await page.evaluate(() => { window.failImportCommit = true; });
+    await importDialog.getByRole("button", { name: "确认导入", exact: true }).click();
+    await importDialog.getByRole("alert").filter({ hasText: "书架保存失败" }).waitFor();
+    await page.evaluate(() => { window.failImportCommit = false; });
+    await importDialog.getByRole("button", { name: "确认导入", exact: true }).click();
+    await page.getByRole("heading", { name: "第一章 起点" }).waitFor();
+    await page.getByText(/重命名导入书/).waitFor();
+    await page.keyboard.press("ArrowRight");
+    await page.getByRole("heading", { name: "第二章 渡口" }).waitFor();
+
+    // 7. Restore backup restores theme (paper), books, AND clears active reader state so Chapter 2 cannot overwrite restored Chapter 1!
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "收藏", exact: true }).click();
+    await page.getByRole("button", { name: "备份与恢复…", exact: true }).click();
+    await page.setViewportSize({ width: 520, height: 720 });
+    assert.equal(await page.locator(".workspace").evaluate((el) => el.scrollWidth <= el.clientWidth), true);
+    await backupDialog.getByRole("button", { name: "从此文件恢复…", exact: true }).click();
+    await backupDialog.getByRole("button", { name: "确认恢复", exact: true }).click();
+    await backupDialog.getByText("备份已恢复", { exact: true }).waitFor();
+    await backupDialog.getByRole("button", { name: "关闭", exact: true }).click();
+    assert.equal(await page.locator("html").getAttribute("data-theme"), "paper", "restore must re-apply backed-up settings");
+    assert.equal(await page.getByText("已导入《重命名导入书》").count(), 0, "shelfNotice must clear on restore");
+    await page.getByRole("heading", { name: "测试手记" }).waitFor();
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "沉浸阅读", exact: true }).click();
+    await page.getByRole("heading", { name: "江南来的雨" }).waitFor();
+    assert.equal(await page.evaluate(() => fixture.books.find((b) => b.id === "local:test").position.item_id), "local-chapter:0", "stale reader state must not overwrite restored chapter 1");
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

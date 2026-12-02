@@ -64,7 +64,7 @@ pub struct PreparedBook {
 pub struct CommittedBook {
     pub book: Book,
     pub format: LocalFormat,
-    pub(crate) new_original: Option<PathBuf>,
+    pub new_original: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -147,7 +147,7 @@ pub fn commit_book(root: &Path, draft: PreparedBook, title: String) -> Result<Co
     commit_prepared_book(root, &draft, &title)
 }
 
-pub(crate) fn commit_prepared_book(root: &Path, draft: &PreparedBook, title: &str) -> Result<CommittedBook, ImportError> {
+pub fn commit_prepared_book(root: &Path, draft: &PreparedBook, title: &str) -> Result<CommittedBook, ImportError> {
     let title = title.trim();
     if title.is_empty() { return Err(ImportError::InvalidName); }
     let format = draft.parsed.format;

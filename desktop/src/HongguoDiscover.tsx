@@ -11,14 +11,16 @@ import { pinOnlineBook, readOnlineBook, searchOnlineBooks, type OnlineBookView, 
 type Props = {
   active: boolean;
   writable: boolean;
+  sourceName?: string;
   libraryError?: string;
   shelfBooks: ShelfBook[];
+  beforeWrite?: () => Promise<void>;
   onRead: (bookId: string, chapterId?: string) => void;
-  onShelfChanged: () => void;
+  onShelfChanged: () => Promise<unknown> | void;
   onOpenCollection: () => void;
 };
 
-export function HongguoDiscover({ active, writable, libraryError, shelfBooks, onRead, onShelfChanged, onOpenCollection }: Props) {
+export function HongguoDiscover({ active, writable, sourceName = "红果", libraryError, shelfBooks, beforeWrite, onRead, onShelfChanged, onOpenCollection }: Props) {
   const [mode, setMode] = useState<"search" | "browse" | "trends" | "rankings">("search");
   const [input, setInput] = useState("");
   const [searched, setSearched] = useState("");
@@ -112,11 +114,12 @@ export function HongguoDiscover({ active, writable, libraryError, shelfBooks, on
     setDetail(undefined);
     setDetailState({ busy: true });
     try {
+      await beforeWrite?.();
       const loaded = await readOnlineBook(bookId);
+      await onShelfChanged();
       if (version !== detailGeneration.current) return;
       setDetail(loaded);
       setDetailState({});
-      onShelfChanged();
     } catch (error) {
       if (version === detailGeneration.current) setDetailState({ error: String(error) });
     }
@@ -126,28 +129,29 @@ export function HongguoDiscover({ active, writable, libraryError, shelfBooks, on
     if (!detail || detailState.pinBusy) return;
     const version = detailGeneration.current;
     const target = detail.id;
-    const currentPinned = shelfBooks.find((book) => book.id === target && book.origin === "hongguo")?.pinned ?? detail.pinned;
+    const currentPinned = shelfBooks.find((book) => book.id === target && book.origin === "hongguo")?.pinned ?? false;
     setDetailState({ pinBusy: true });
     try {
+      await beforeWrite?.();
       const pinned = await pinOnlineBook(target, !currentPinned);
+      await onShelfChanged();
       if (version === detailGeneration.current) {
         setDetail((current) => current && current.id === target ? { ...current, pinned } : current);
         setDetailState({});
       }
-      onShelfChanged();
     } catch (error) {
       if (version === detailGeneration.current) setDetailState({ error: String(error) });
     }
   }
 
   const savedDetail = detail ? shelfBooks.find((book) => book.id === detail.id && book.origin === "hongguo") : undefined;
-  const detailPosition = savedDetail?.position ?? detail?.position;
-  const detailPinned = savedDetail?.pinned ?? detail?.pinned ?? false;
+  const detailPosition = savedDetail ? savedDetail.position : null;
+  const detailPinned = savedDetail ? savedDetail.pinned : false;
   const sameBusyQuery = Boolean(searchState.busy) && input.trim() === searched;
 
   return (
     <section ref={section} className="empty-scene discover" hidden={!active}>
-      <p className="eyebrow">红果书源</p>
+      <p className="eyebrow">{sourceName}书源</p>
       <h1>发现小说</h1>
       <nav className="discovery-tabs" aria-label="红果发现入口">{([ ["browse", "书城"], ["trends", "热搜"], ["rankings", "排行榜"], ["search", "小说搜索"] ] as const).map(([id, label]) => <Button key={id} variant="ghost" aria-pressed={mode === id} onClick={() => { rememberScroll(); setMode(id); detailGeneration.current += 1; setSelectedId(undefined); setDetail(undefined); setDetailState({}); }}>{label}</Button>)}</nav>
       {mode === "search" && <>

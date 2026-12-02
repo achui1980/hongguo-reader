@@ -26,6 +26,7 @@ impl PreviewLibrary {
             return Err("无效的书籍编号".into());
         }
         let store = self.store.as_ref().ok_or("尚未连接书库")?;
+        let epoch_before = self.online.state_epoch.load(Ordering::Acquire);
         let (book, chapters) = self.with_online_worker_lock(|worker| {
             worker.active_book_id = None;
             match worker.request(WorkerCommand::RefreshBook { book_id: id.into() })? {
@@ -44,6 +45,9 @@ impl PreviewLibrary {
             baseline: false,
         };
         store.update(|raw| {
+            if self.online.state_epoch.load(Ordering::Acquire) != epoch_before {
+                return Err("书库状态已变更，请重试".into());
+            }
             let entry = ensure_array(raw, "books")?
                 .iter_mut()
                 .find(|entry| entry["book"]["book_id"].as_str() == Some(id))

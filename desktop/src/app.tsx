@@ -10,7 +10,8 @@ import { matchStillValid, type TextMatch } from "./text-find";
 import { HongguoDiscover } from "./HongguoDiscover";
 import { Bookmarks } from "./Bookmarks";
 import { BookCover } from "./BookCover";
-import { defaultReadingSettings, readChapter, readShelf, savePosition, saveSettings, type BookSource, type LocalChapter, type Position, type ReadingSettings, type ShelfBook } from "./local-library";
+import { BackupRestoreDialog, BookImportDialog, GroupManager, RemovalConfirmDialog, SourceConfigDialog, type GroupFilter } from "./ShelfTools";
+import { defaultReadingSettings, moveShelfBookGroup, readChapter, readShelf, savePosition, saveSettings, setShelfPin, type BookSource, type LocalChapter, type Position, type ReadingSettings, type ShelfBook } from "./local-library";
 import { checkOnlineUpdates, clearOnlineCache, readOnlineChapter, saveOnlinePosition } from "./online-library";
 import { SaveQueue, type SaveState } from "./persistence";
 
@@ -28,13 +29,22 @@ export function App() {
   const [saveState, setSaveState] = useState<SaveState>({ pending: false });
   const [settings, setSettings] = useState(defaultReadingSettings);
   const [books, setBooks] = useState<ShelfBook[]>([]);
+  const [groups, setGroups] = useState<string[]>([]);
+  const [hongguoName, setHongguoName] = useState("红果");
+  const [defaultBackupPath, setDefaultBackupPath] = useState("");
+  const [groupFilter, setGroupFilter] = useState<GroupFilter>("all");
+  const [importOpen, setImportOpen] = useState(false);
+  const [sourceOpen, setSourceOpen] = useState(false);
+  const [backupOpen, setBackupOpen] = useState(false);
+  const [removeCandidate, setRemoveCandidate] = useState<string>();
+  const [shelfNotice, setShelfNotice] = useState<string>();
   const [updates, setUpdates] = useState<{ bookId?: string; loading?: boolean; message?: string; error?: string }>({});
   const checkingUpdates = useRef(false);
   const [cacheState, setCacheState] = useState<{ loading?: boolean; message?: string; error?: string }>({});
   const clearingCache = useRef(false);
   const [shelfState, setShelfState] = useState<{ loading: boolean; error?: string }>({ loading: true });
   const [filter, setFilter] = useState("");
-  const [collection, setCollection] = useState<"pinned" | "history">("pinned");
+  const [collection, setCollection] = useState<"pinned" | "history" | "all">("pinned");
   const [request, setRequest] = useState<{ bookId: string; origin?: BookSource; chapterId?: string; position?: Position; find?: TextMatch & { query: string } }>();
   const [result, setResult] = useState<{ request: typeof request; chapter?: LocalChapter; error?: string; findError?: string }>();
   const [catalogOpen, setCatalogOpen] = useState(false);
@@ -83,6 +93,7 @@ export function App() {
   async function checkUpdates(bookId: string, retrySaves = false) {
     if (checkingUpdates.current || clearingCache.current || !writable) return;
     checkingUpdates.current = true;
+    setShelfNotice(undefined);
     setCacheState({});
     setUpdates({ bookId, loading: true });
     try {
@@ -98,6 +109,7 @@ export function App() {
   async function clearCache(retrySaves = false) {
     if (clearingCache.current || checkingUpdates.current || !writable) return;
     clearingCache.current = true;
+    setShelfNotice(undefined);
     setUpdates({});
     setCacheState({ loading: true });
     try {
@@ -155,22 +167,34 @@ export function App() {
 
   async function loadShelf(applySettings = false) {
     const requestId = ++shelfRequest.current;
-    if (applySettings) setShelfState({ loading: true });
+    if (applySettings && !settingsInitialized.current) setShelfState({ loading: true });
     try {
-      const { books, settings, writable } = await readShelf();
+      const { books, groups = [], hongguo_name = "红果", default_backup_path = "", settings, writable } = await readShelf();
       if (shelfRequest.current !== requestId) return;
       setBooks(books);
+      setGroups(groups);
+      setHongguoName(hongguo_name);
+      setDefaultBackupPath(default_backup_path);
+      setGroupFilter((current) => current.startsWith("group:") && !groups.includes(current.slice(6)) ? "all" : current);
       if ((applySettings || !settingsInitialized.current) && !pendingSettings.current) {
         settingsInitialized.current = true;
-        setSettings({ ...defaultReadingSettings, ...settings });
+        const normalizedSort = settings.shelf_sort === 1 || settings.shelf_sort === 2 ? settings.shelf_sort : 0;
+        setSettings({ ...defaultReadingSettings, ...settings, shelf_sort: normalizedSort });
         setNight(settings.night);
       }
       setWritable(writable);
       setShelfState({ loading: false });
+      return books;
     } catch (error) {
       if (shelfRequest.current === requestId) setShelfState({ loading: false, error: String(error) });
+      return undefined;
     }
   }
+
+  const flushBeforeShelfMutation = useCallback(async () => {
+    flushSettings();
+    await saves.retry();
+  }, [flushSettings, saves]);
 
   useEffect(() => {
     void loadShelf(true);
@@ -401,26 +425,120 @@ export function App() {
           <section className="empty-scene shelf">
             <p className="eyebrow">我的书架</p>
             <h1>我的收藏</h1>
+            {shelfNotice && <p role="status">{shelfNotice}</p>}
             {updates.loading && <p role="status">正在检查目录更新…</p>}
             {updates.message && <p role="status">{updates.message}</p>}
             {updates.error && <div><p role="alert">{updates.error}</p><Button onClick={() => void checkUpdates(updates.bookId!, true)}>重试检查更新</Button></div>}
             {cacheState.loading && <p role="status">正在清理阅读缓存…</p>}
             {cacheState.message && <p role="status">{cacheState.message}</p>}
             {cacheState.error && <div><p role="alert">{cacheState.error}</p><Button onClick={() => void clearCache(true)}>重试清除缓存</Button></div>}
+            {writable && (
+              <div className="shelf-tools">
+                <Button variant="ghost" onClick={() => setImportOpen(true)}>导入书籍…</Button>
+                <Button variant="ghost" onClick={() => setSourceOpen(true)}>书源管理…</Button>
+                <Button variant="ghost" onClick={() => setBackupOpen(true)}>备份与恢复…</Button>
+                <Button variant="ghost" onClick={() => setRemoveCandidate("")}>清理未收藏记录…</Button>
+                <Button variant="ghost" disabled={!!updates.loading || !!cacheState.loading} title="清除已缓存的在线目录和正文；书架与阅读进度会保留。" onClick={() => void clearCache()}>清除阅读缓存</Button>
+              </div>
+            )}
             <div className="shelf-filters">
               <Button variant="ghost" aria-pressed={collection === "pinned"} onClick={() => setCollection("pinned")}>收藏</Button>
               <Button variant="ghost" aria-pressed={collection === "history"} onClick={() => setCollection("history")}>阅读历史</Button>
+              <Button variant="ghost" aria-pressed={collection === "all"} onClick={() => setCollection("all")}>全部记录</Button>
+              <select aria-label="书架分组" value={groupFilter} onChange={(event) => setGroupFilter(event.target.value as GroupFilter)}>
+                <option value="all">所有分组</option>
+                <option value="ungrouped">未分组</option>
+                {groups.map((name) => <option key={name} value={`group:${name}`}>{name}</option>)}
+              </select>
+              {writable && <GroupManager groups={groups} selected={groupFilter} writable={writable} beforeWrite={flushBeforeShelfMutation} onGroupsChanged={async () => { await loadShelf(false); }} onSelect={setGroupFilter} />}
+              <select aria-label="书架排序" value={String(settings.shelf_sort ?? 0)} onChange={(event) => changeSettings({ ...settings, shelf_sort: Number(event.target.value) })}>
+                <option value="0">最近阅读</option>
+                <option value="1">书名排序</option>
+                <option value="2">作者排序</option>
+              </select>
               <input aria-label="查找书架书籍" placeholder="查找书名或作者" value={filter} onChange={(event) => setFilter(event.target.value)} />
-              {writable && <Button variant="ghost" disabled={!!updates.loading || !!cacheState.loading} title="清除已缓存的在线目录和正文；书架与阅读进度会保留。" onClick={() => void clearCache()}>清除阅读缓存</Button>}
             </div>
             {shelfState.loading ? <p role="status">正在读取书库…</p> : shelfState.error ? (
               <><p role="alert">{shelfState.error}</p><Button onClick={() => void loadShelf(!settingsInitialized.current)}>重试</Button></>
-            ) : <Shelf books={books.filter((book) => (collection === "pinned" ? book.pinned : book.position) && `${book.title} ${book.author}`.toLowerCase().includes(filter.trim().toLowerCase()))}
-              checking={!!updates.loading || !!cacheState.loading} onCheck={(book) => void checkUpdates(book.id)} onOpen={(book) => { setFindTarget(undefined); setRequest({ bookId: book.id, origin: book.origin ?? "local" }); setScene("reader"); }} />}
+            ) : <Shelf
+              books={(() => {
+                const filtered = books.filter((book) =>
+                  (collection === "pinned" ? book.pinned : collection === "history" ? Boolean(book.position) : true)
+                  && (groupFilter === "all" ? true : groupFilter === "ungrouped" ? !book.group : book.group === groupFilter.slice(6))
+                  && `${book.title} ${book.author}`.toLowerCase().includes(filter.trim().toLowerCase())
+                );
+                const sort = settings.shelf_sort ?? 0;
+                if (sort === 1) return [...filtered].sort((a, b) => a.title < b.title ? -1 : a.title > b.title ? 1 : 0);
+                if (sort === 2) return [...filtered].sort((a, b) => a.author < b.author ? -1 : a.author > b.author ? 1 : 0);
+                return filtered;
+              })()}
+              groups={groups}
+              hongguoName={hongguoName}
+              writable={writable}
+              checking={!!updates.loading || !!cacheState.loading}
+              onCheck={(book) => void checkUpdates(book.id)}
+              onPin={(book, pinned) => {
+                setBooks((current) => current.map((item) => item.id === book.id ? { ...item, pinned } : item));
+                saves.enqueue(`pin:${book.id}`, async () => {
+                  try {
+                    const committed = await setShelfPin(book.id, pinned);
+                    setBooks((current) => current.map((item) => item.id === book.id ? { ...item, pinned: committed } : item));
+                  } catch (err) {
+                    void loadShelf(false);
+                    throw err;
+                  }
+                });
+              }}
+              onMoveGroup={(book, group) => {
+                setBooks((current) => current.map((item) => item.id === book.id ? { ...item, group: group ?? undefined } : item));
+                saves.enqueue(`group:${book.id}`, async () => {
+                  try {
+                    await moveShelfBookGroup(book.id, group);
+                    setBooks((current) => current.map((item) => item.id === book.id ? { ...item, group: group ?? undefined } : item));
+                  } catch (err) {
+                    void loadShelf(false);
+                    throw err;
+                  }
+                });
+              }}
+              onRemove={(book) => setRemoveCandidate(book.id)}
+              onOpen={(book) => { setShelfNotice(undefined); setFindTarget(undefined); setRequest({ bookId: book.id, origin: book.origin ?? "local" }); setScene("reader"); }}
+            />}
+            <BookImportDialog open={importOpen} onOpenChange={setImportOpen} beforeWrite={flushBeforeShelfMutation} onImported={(bookId, title) => {
+              setFilter("");
+              setCollection("all");
+              setGroupFilter("all");
+              setShelfNotice(`已导入《${title}》`);
+              void loadShelf(false);
+              setFindTarget(undefined);
+              setRequest({ bookId, origin: "local" });
+              setScene("reader");
+            }} />
+            <SourceConfigDialog open={sourceOpen} currentName={hongguoName} onOpenChange={setSourceOpen} beforeWrite={flushBeforeShelfMutation} onSaved={async () => { setShelfNotice(undefined); await loadShelf(false); }} />
+            <BackupRestoreDialog open={backupOpen} defaultPath={defaultBackupPath} onOpenChange={setBackupOpen} beforeWrite={flushBeforeShelfMutation} onRestored={async () => {
+              setShelfNotice(undefined);
+              setRequest(undefined);
+              setResult(undefined);
+              setFindOpen(false);
+              setFindTarget(undefined);
+              await loadShelf(true);
+            }} />
+            <RemovalConfirmDialog candidate={removeCandidate} books={books} onCancel={() => setRemoveCandidate(undefined)} beforeWrite={flushBeforeShelfMutation} onRemoved={async (removedId) => {
+              setShelfNotice(undefined);
+              const wasActiveUnpinned = Boolean(request && !books.find((b) => b.id === request.bookId)?.pinned);
+              setRemoveCandidate(undefined);
+              const nextBooks = await loadShelf(false);
+              if (request && (removedId === request.bookId || (removedId === "" && (nextBooks ? !nextBooks.some((b) => b.id === request.bookId) : wasActiveUnpinned)))) {
+                setRequest(undefined);
+                setResult(undefined);
+                setFindOpen(false);
+                setFindTarget(undefined);
+              }
+            }} />
           </section>
         ) : null}
-        <HongguoDiscover active={scene === "discover"} writable={writable} libraryError={shelfState.error} shelfBooks={books} onOpenCollection={() => setScene("collection")} onShelfChanged={() => void loadShelf(false)}
-          onRead={(bookId, chapterId) => { setFindTarget(undefined); setRequest({ bookId, origin: "hongguo", chapterId }); setScene("reader"); }} />
+        <HongguoDiscover active={scene === "discover"} writable={writable} sourceName={hongguoName} libraryError={shelfState.error} shelfBooks={books} beforeWrite={flushBeforeShelfMutation} onOpenCollection={() => setScene("collection")} onShelfChanged={async () => { await loadShelf(false); }}
+          onRead={(bookId, chapterId) => { setShelfNotice(undefined); setFindTarget(undefined); setRequest({ bookId, origin: "hongguo", chapterId }); setScene("reader"); }} />
       </main>
       {(!focusedReader || saveState.error) && <footer className="status"><span>栖读 · 桌面开发预览</span>
         {saveState.error ? <span role="alert" className="save-error" title={saveState.error}>保存失败，更改尚未落盘 <button onClick={() => { flushSettings(); void saves.retry().catch(() => {}); }}>重试</button></span>
@@ -430,13 +548,52 @@ export function App() {
   );
 }
 
-function Shelf({ books, onOpen, onCheck, checking }: { books: ShelfBook[]; onOpen: (book: ShelfBook) => void; onCheck: (book: ShelfBook) => void; checking: boolean }) {
+function Shelf({
+  books,
+  groups,
+  hongguoName,
+  writable,
+  onOpen,
+  onCheck,
+  onPin,
+  onMoveGroup,
+  onRemove,
+  checking,
+}: {
+  books: ShelfBook[];
+  groups: string[];
+  hongguoName: string;
+  writable: boolean;
+  onOpen: (book: ShelfBook) => void;
+  onCheck: (book: ShelfBook) => void;
+  onPin: (book: ShelfBook, pinned: boolean) => void;
+  onMoveGroup: (book: ShelfBook, group: string | null) => void;
+  onRemove: (book: ShelfBook) => void;
+  checking: boolean;
+}) {
   if (!books.length) return <p>没有符合条件的书籍。</p>;
   return <ul className="shelf-books">{books.map((book) => (
     <li key={book.id}>
       <BookCover bookId={book.id} title={book.title} coverUrl={book.cover_url} />
-      <div><h2>{book.title}</h2><p>{[book.origin === "hongguo" ? "红果" : "本地", book.author, book.position?.chapter_title].filter(Boolean).join(" · ")}</p>{!!book.unread_updates?.length && <strong>新增 {book.unread_updates.length} 章未读</strong>}</div>
-      {book.origin === "hongguo" && <Button variant="ghost" disabled={checking} aria-label={`检查《${book.title}》更新`} onClick={() => onCheck(book)}>检查更新</Button>}
+      <div>
+        <h2>{book.title}</h2>
+        <p>{[book.origin === "hongguo" ? hongguoName : "本地", book.author, book.group, book.position?.chapter_title].filter(Boolean).join(" · ")}</p>
+        {!!book.unread_updates?.length && <strong>新增 {book.unread_updates.length} 章未读</strong>}
+        {writable && (
+          <div className="shelf-card-actions">
+            <label className="shelf-pin-toggle">
+              <input type="checkbox" checked={book.pinned} aria-label={`收藏《${book.title}》到书架`} onChange={(event) => onPin(book, event.target.checked)} />
+              收藏到书架
+            </label>
+            <select aria-label={`《${book.title}》分组`} value={book.group ?? ""} onChange={(event) => onMoveGroup(book, event.target.value || null)}>
+              <option value="">未分组</option>
+              {groups.map((name) => <option key={name} value={name}>{name}</option>)}
+            </select>
+            {book.origin === "hongguo" && <Button variant="ghost" disabled={checking} aria-label={`检查《${book.title}》更新`} onClick={() => onCheck(book)}>检查更新</Button>}
+            <Button variant="ghost" aria-label={`移除《${book.title}》…`} onClick={() => onRemove(book)}>移除…</Button>
+          </div>
+        )}
+      </div>
       <Button aria-label={`${book.position ? "继续阅读" : "开始阅读"}《${book.title}》`} onClick={() => onOpen(book)}>{book.position ? "继续阅读" : "开始阅读"}</Button>
     </li>
   ))}</ul>;

@@ -9,7 +9,11 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Mutex, mpsc::RecvTimeoutError},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc::RecvTimeoutError,
+    },
     time::{Duration, Instant},
 };
 
@@ -26,7 +30,8 @@ const MAX_CACHED_CHAPTERS: usize = 64;
 #[derive(Default)]
 pub struct OnlineSession {
     // Covers fetch admission through disk/memory publication, not position saves.
-    catalog_transaction: Mutex<()>,
+    pub(super) catalog_transaction: Mutex<()>,
+    pub(super) state_epoch: AtomicU64,
     worker: Mutex<Option<OnlineWorker>>,
     memory: Mutex<OnlineMemory>,
 }
@@ -88,6 +93,35 @@ impl PreviewLibrary {
             .get(id)
             .map(|(_, catalog)| catalog.clone())
             .ok_or_else(|| "请先打开这本红果书籍的目录".into())
+    }
+
+    pub(super) fn reset_online_book_memory(&self, id: &str) {
+        self.online.state_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut memory) = self.online.memory.lock() {
+            memory.books.remove(id);
+            memory.chapters.retain(|(book_id, _, _)| book_id != id);
+        }
+        if let Ok(mut guard) = self.online.worker.try_lock()
+            && let Some(worker) = guard.as_mut()
+            && worker.active_book_id.as_deref() == Some(id)
+        {
+            worker.active_book_id = None;
+        }
+    }
+
+    pub(super) fn reset_all_online_state(&self) {
+        self.online.state_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut memory) = self.online.memory.lock() {
+            memory.books.clear();
+            memory.chapters.clear();
+        }
+        if let Ok(mut guard) = self.online.worker.try_lock()
+            && let Some(worker) = guard.as_mut()
+        {
+            worker.active_book_id = None;
+            worker.generation = worker.generation.saturating_add(1);
+            worker.worker.invalidate(worker.generation);
+        }
     }
 }
 
@@ -364,6 +398,11 @@ fn update_catalog(entry: &mut Value, ids: &[String]) -> Result<(), String> {
 
 impl PreviewLibrary {
     #[cfg(test)]
+    pub(super) fn inject_online_worker_for_test(&self, worker: WorkerHandle) {
+        *self.online.worker.lock().unwrap() = Some(OnlineWorker::from_worker(worker));
+    }
+
+    #[cfg(test)]
     fn with_online_worker(root: &std::path::Path, worker: WorkerHandle) -> Result<Self, String> {
         let library = Self::open(Some(root), &[])?;
         *library.online.worker.lock().unwrap() = Some(OnlineWorker::from_worker(worker));
@@ -401,6 +440,7 @@ impl PreviewLibrary {
             return Err("已到达搜索分页上限".into());
         }
         let store = self.store.as_ref().ok_or("尚未连接预览书库")?;
+        let epoch_before = self.online.state_epoch.load(Ordering::Acquire);
         let command = if offset == 0 {
             WorkerCommand::Search {
                 query: query.clone(),
@@ -418,8 +458,11 @@ impl PreviewLibrary {
                 query: returned_query,
                 page,
             } => {
-                if offset == 0 {
+                if offset == 0 && self.online.state_epoch.load(Ordering::Acquire) == epoch_before {
                     store.update(|raw| {
+                        if self.online.state_epoch.load(Ordering::Acquire) != epoch_before {
+                            return Ok(());
+                        }
                         let history = ensure_array(raw, "search_history")?;
                         history.retain(|item| item.as_str() != Some(query.as_str()));
                         history.insert(0, json!(query));
@@ -466,7 +509,11 @@ impl PreviewLibrary {
             return Err("无效的书籍编号".into());
         }
         let store = self.store.as_ref().ok_or("尚未连接预览书库")?;
+        let epoch_before = self.online.state_epoch.load(Ordering::Acquire);
         let (book, chapters) = self.with_online_worker_lock(|worker| worker.load_book(book_id))?;
+        if self.online.state_epoch.load(Ordering::Acquire) != epoch_before {
+            return Err("书库状态已变更，请重试".into());
+        }
         let fresh_listing = {
             let mut memory = self
                 .online
@@ -480,6 +527,9 @@ impl PreviewLibrary {
         };
         let ids: Vec<String> = chapters.iter().map(|item| item.item_id.clone()).collect();
         store.update(|raw| {
+            if self.online.state_epoch.load(Ordering::Acquire) != epoch_before {
+                return Err("书库状态已变更，请重试".into());
+            }
             upsert_online_book(raw, &book, fresh_listing.as_ref(), Some(&ids))?;
             Ok(())
         })?;
@@ -523,6 +573,7 @@ impl PreviewLibrary {
             return Err("无效的书籍编号".into());
         }
         let store = self.store.as_ref().ok_or("尚未连接预览书库")?;
+        let epoch_before = self.online.state_epoch.load(Ordering::Acquire);
         let cached_book = self
             .online
             .memory
@@ -577,6 +628,9 @@ impl PreviewLibrary {
             }
             Ok((book, chapters, target_id, plaintext))
         })?;
+        if self.online.state_epoch.load(Ordering::Acquire) != epoch_before {
+            return Err("书库状态已变更，请重试".into());
+        }
 
         let fresh_listing = {
             let mut memory = self
@@ -592,6 +646,9 @@ impl PreviewLibrary {
         };
         let ids: Vec<String> = chapters.iter().map(|item| item.item_id.clone()).collect();
         store.update(|raw| {
+            if self.online.state_epoch.load(Ordering::Acquire) != epoch_before {
+                return Err("书库状态已变更，请重试".into());
+            }
             upsert_online_book(raw, &book, fresh_listing.as_ref(), Some(&ids))?;
             Ok(())
         })?;
@@ -1642,6 +1699,7 @@ mod tests {
                 night: false,
                 preload: Some(false),
                 auto_next_chapter: None,
+                shelf_sort: None,
             })
             .expect("preload preference must persist");
         assert!(!preview.shelf().unwrap().settings.preload);

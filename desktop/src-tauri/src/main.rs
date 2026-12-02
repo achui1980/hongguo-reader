@@ -9,6 +9,7 @@ mod find;
 mod local_reader;
 mod online_reader;
 mod preview_store;
+mod shelf_tools;
 mod startup;
 
 fn main() {
@@ -49,7 +50,21 @@ fn main() {
             online_reader::online_pin,
             online_reader::updates::check_online_updates,
             online_reader::clear_online_cache,
-            online_reader::save_online_position
+            online_reader::save_online_position,
+            shelf_tools::shelf_pin_book,
+            shelf_tools::shelf_remove_book,
+            shelf_tools::shelf_clear_unpinned,
+            shelf_tools::shelf_create_group,
+            shelf_tools::shelf_rename_group,
+            shelf_tools::shelf_delete_group,
+            shelf_tools::shelf_move_book_group,
+            shelf_tools::prepare_local_import,
+            shelf_tools::commit_local_import,
+            shelf_tools::cancel_local_import,
+            shelf_tools::prepare_source_config,
+            shelf_tools::save_source_name,
+            shelf_tools::export_library_backup,
+            shelf_tools::restore_library_backup
         ])
         .run(tauri::generate_context!())
         .expect("could not start the Qidu desktop preview");

@@ -69,8 +69,21 @@
 .chapter-text p + p { margin-top: .75em; }
 .local-text p { white-space: pre-wrap; overflow-wrap: anywhere; text-indent: 0; }
 .chapter-controls { display: flex; justify-content: space-between; margin-top: 40px; padding-top: 18px; border-top: 1px solid var(--line); }
-.shelf-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 22px; }
-.shelf-filters input { padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; min-width: 0; flex: 1 1 180px; }
+.shelf-tools { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 16px; }
+.shelf-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 14px 22px; align-items: center; }
+.shelf-filters input, .shelf-filters select, .shelf-card-actions select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); color: var(--ink); font-size: 13px; max-width: 100%; min-width: 0; }
+.shelf-filters input { min-width: 0; flex: 1 1 180px; }
+.shelf-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; font-size: 12px; color: var(--soft); min-width: 0; }
+.shelf-pin-toggle { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.shelf-pin-toggle input { accent-color: var(--forest); }
+.shelf-popover { width: min(320px, 88vw); overflow-wrap: anywhere; }
+.modal-panel { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(460px, 92vw); max-height: 85dvh; overflow: auto; padding: 22px; border: 1px solid var(--line); border-radius: 12px; background: var(--shell); box-shadow: 0 12px 32px rgb(0 0 0 / .2); z-index: 30; overflow-wrap: anywhere; }
+.modal-panel h2 { font: 700 22px var(--reading-serif); }
+.dialog-stack { display: grid; gap: 10px; margin-top: 10px; min-width: 0; overflow-wrap: anywhere; }
+.dialog-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.dialog-row input, .dialog-stack > input, .dialog-field input { flex: 1 1 180px; min-width: 0; width: 100%; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); color: var(--ink); }
+.dialog-field { display: grid; gap: 4px; font-size: 13px; color: var(--soft); }
+.dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .shelf-books li { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 0; border-top: 1px solid var(--line); }
 .shelf-books li > div { min-width: 0; flex: 1; overflow-wrap: anywhere; }
 .book-cover { display: inline-flex; width: 56px; height: 84px; flex: 0 0 56px; overflow: hidden; border-radius: 4px; background: var(--tint); }
