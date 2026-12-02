@@ -69,6 +69,8 @@ impl PreviewStore {
         if bytes.len() > MAX_BYTES {
             return Err("预览书库超过 4 MiB，未保存".into());
         }
+        serde_json::from_slice::<hongguo_reader_demo::library::Library>(&bytes)
+            .map_err(|e| format!("预览书库写回结果格式错误，已拒绝落盘：{e}"))?;
         if path.exists() {
             let backups = self.root.join("preview-backups");
             reject_symlink(&backups)?;
@@ -180,6 +182,16 @@ mod tests {
                 .update(|v| {
                     v["partial"] = json!(true);
                     Err("failed".into())
+                })
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
+        assert!(
+            store
+                .update(|v| {
+                    v["books"] =
+                        json!([{"book":{"book_id":"","book_name":"x","author":"y"},"pinned":true}]);
+                    Ok(())
                 })
                 .is_err()
         );

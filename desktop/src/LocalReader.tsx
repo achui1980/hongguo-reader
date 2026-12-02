@@ -1,5 +1,6 @@
 import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { Button } from "./components/ui/button";
+import { BottomLatch } from "./bottom-latch";
 import type { BookSource, LocalChapter, Position, ReadingSettings } from "./local-library";
 import { utf16Offset, visiblePosition } from "./reading-position";
 import { rangeForBytes } from "./reader-range";
@@ -10,23 +11,37 @@ export type ReaderHandle = { capture: () => Position | undefined; locate: (match
 type Props = {
   chapter: LocalChapter;
   settings: ReadingSettings;
+  overlayOpen?: boolean;
   onSelect: (id: string) => void;
   onPosition: (bookId: string, position: Position, origin?: BookSource) => void;
   initialMatch?: TextMatch;
   ref?: Ref<ReaderHandle>;
 };
 
-export function LocalReader({ chapter, settings, onSelect, onPosition, initialMatch, ref }: Props) {
+let lastAutoNextAt = 0;
+
+export function LocalReader({ chapter, settings, overlayOpen = false, onSelect, onPosition, initialMatch, ref }: Props) {
   const text = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const layout = useRef(settings);
+  const overlay = useRef(overlayOpen);
+  const select = useRef(onSelect);
+  const [latch] = useState(() => new BottomLatch());
   const [activeMatch, setActiveMatch] = useState(initialMatch);
   const [highlights, setHighlights] = useState<{ left: number; top: number; width: number; height: number }[]>([]);
   const scrollToMatch = useRef(Boolean(initialMatch));
   const index = chapter.catalog.findIndex(({ id }) => id === chapter.chapter_id);
   const title = chapter.catalog[index]?.title;
+  const previous = chapter.catalog[index - 1];
+  const next = chapter.catalog[index + 1];
+  const nextId = useRef(next?.id);
   const report = useRef(onPosition);
-  useLayoutEffect(() => { report.current = onPosition; }, [onPosition]);
+  useLayoutEffect(() => {
+    report.current = onPosition;
+    overlay.current = overlayOpen;
+    select.current = onSelect;
+    nextId.current = next?.id;
+  }, [onPosition, overlayOpen, onSelect, next]);
 
   function capture() {
     const body = text.current;
@@ -41,7 +56,22 @@ export function LocalReader({ chapter, settings, onSelect, onPosition, initialMa
   }
   useImperativeHandle(ref, () => ({ capture, locate: (match) => { scrollToMatch.current = Boolean(match); setActiveMatch(match ? { ...match } : undefined); } }));
 
-  useLayoutEffect(() => { layout.current = settings; }, [settings]);
+  useLayoutEffect(() => {
+    layout.current = settings;
+    const viewport = text.current?.closest<HTMLElement>(".workspace");
+    if (!viewport) return;
+    const revision = `${chapter.book_id}:${chapter.chapter_id}`;
+    const hasContent = chapter.chapter_text.trim().length > 0;
+    const isBottom = viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 8;
+    const allowed = Boolean(
+      !document.body.inert
+      && !overlayOpen
+      && settings.auto_next_chapter
+      && hasContent
+      && next?.id,
+    );
+    latch.update(revision, isBottom, false, allowed);
+  }, [chapter.book_id, chapter.chapter_id, chapter.chapter_text, latch, next?.id, overlayOpen, settings]);
 
   useLayoutEffect(() => {
     const body = text.current;
@@ -114,21 +144,68 @@ export function LocalReader({ chapter, settings, onSelect, onPosition, initialMa
   }, [activeMatch, settings]);
 
   useLayoutEffect(() => {
-    const viewport = text.current?.closest(".workspace");
+    const viewport = text.current?.closest<HTMLElement>(".workspace");
     if (!viewport) return;
+    const revision = `${chapter.book_id}:${chapter.chapter_id}`;
+    const hasContent = chapter.chapter_text.trim().length > 0;
+    const isBottom = () => viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 8;
+    const isAllowed = () => Boolean(
+      !document.body.inert
+      && !overlay.current
+      && layout.current.auto_next_chapter
+      && hasContent
+      && nextId.current,
+    );
+    const checkBottom = (downward: boolean) => {
+      if (latch.update(revision, isBottom(), downward, isAllowed()) && nextId.current) {
+        lastAutoNextAt = performance.now();
+        select.current(nextId.current);
+      }
+    };
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let rafId: number | undefined;
+    let lastBlockedWheelAt = lastAutoNextAt;
     const save = () => { clearTimeout(timer); timer = undefined; capture(); };
     const onScroll = () => {
       // A periodic trailing snapshot also saves during continuous scrolling.
       if (!timer) timer = setTimeout(save, 700);
+      checkBottom(false);
     };
+    const onWheel = (event: WheelEvent) => {
+      if (event.ctrlKey || event.metaKey) return;
+      const now = performance.now();
+      if (lastBlockedWheelAt > 0 && now - lastBlockedWheelAt < 140) {
+        lastBlockedWheelAt = now;
+        return;
+      }
+      lastBlockedWheelAt = 0;
+      const lineHeight = layout.current.font_size * layout.current.line_height;
+      const scale = event.deltaMode === 1 ? lineHeight : event.deltaMode === 2 ? viewport.clientHeight : 1;
+      if (event.deltaY * scale < 4) return;
+      checkBottom(true);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.repeat || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (event.key !== "PageDown" && event.key !== "End") return;
+      if (event.target instanceof Element && event.target.closest("button, a, input, select, textarea, [contenteditable]")) return;
+      if (rafId !== undefined) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => { rafId = undefined; checkBottom(true); });
+    };
+    // Initialize the revision without arming so initial bottom render never auto-advances.
+    latch.update(revision, isBottom(), false, isAllowed());
     viewport.addEventListener("scroll", onScroll, { passive: true });
+    viewport.addEventListener("wheel", onWheel, { passive: true });
+    window.addEventListener("keydown", onKeyDown);
     capture();
-    return () => { viewport.removeEventListener("scroll", onScroll); save(); };
-  }, [chapter]);
+    return () => {
+      if (rafId !== undefined) cancelAnimationFrame(rafId);
+      viewport.removeEventListener("scroll", onScroll);
+      viewport.removeEventListener("wheel", onWheel);
+      window.removeEventListener("keydown", onKeyDown);
+      save();
+    };
+  }, [chapter, latch]);
 
-  const previous = chapter.catalog[index - 1];
-  const next = chapter.catalog[index + 1];
   return (
     <article className="chapter" style={{ maxWidth: settings.text_width + 56 }}>
       <header className="chapter-heading">

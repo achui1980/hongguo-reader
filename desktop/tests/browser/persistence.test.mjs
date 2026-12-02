@@ -282,7 +282,7 @@ async function fixture(writable = true) {
   page.on("pageerror", (error) => errors.push(error.message));
   await page.addInitScript(({ writable }) => {
     const text = Array.from({ length: 100 }, (_, i) => `第${i}段 甲😀乙。渡口的风吹来，一页页文字仍有自己的重量。`.repeat(3)).join("\n\n");
-    const initial = { books: [{ id: "local:test", title: "测试手记", author: "本地", pinned: true, position: null, origin: "local" }], settings: { font_size: 22, line_height: 1.8, text_width: 720, paragraph_gap: 12, night: false, preload: true, preload_ahead: 3 }, writable };
+    const initial = { books: [{ id: "local:test", title: "测试手记", author: "本地", pinned: true, position: null, origin: "local" }], settings: { font_size: 22, line_height: 1.8, text_width: 720, paragraph_gap: 12, night: false, preload: true, auto_next_chapter: true, preload_ahead: 3 }, writable };
     window.fixture = JSON.parse(localStorage.getItem("fixture") || "null") || initial;
     window.calls = [];
     window.fixture.books[0].bookmarks ??= [];
@@ -375,7 +375,10 @@ async function fixture(writable = true) {
         if (command === "local_chapter") {
           const position = window.fixture.books.find((item) => item.id === args.bookId)?.position;
           const id = args.chapterId || position?.item_id || "local-chapter:0";
-          return { book_id: "local:test", book_title: "测试手记", chapter_id: id, chapter_text: window.changedText ? text.replaceAll("第20段", "第XX段") : text, catalog: [{ id: "local-chapter:0", title: "第一章 起点" }, { id: "local-chapter:1", title: "第二章 渡口" }], position: position?.item_id === id ? position : null, origin: "local" };
+          const body = window.shortChapter ? "合成短章节。" : (window.changedText ? text.replaceAll("第20段", "第XX段") : text);
+          const catalog = [{ id: "local-chapter:0", title: "第一章 起点" }, { id: "local-chapter:1", title: "第二章 渡口" }];
+          if (window.threeChapters) catalog.push({ id: "local-chapter:2", title: "第三章 远行" });
+          return { book_id: "local:test", book_title: "测试手记", chapter_id: id, chapter_text: body, catalog, position: position?.item_id === id ? position : null, origin: "local" };
         }
         if (command === "online_search") {
           if (!writable) throw new Error("尚未连接预览书库");
@@ -1141,6 +1144,151 @@ test("preload toggle persists in layout settings and shelf cache clearing handle
     assert.equal(await page.getByText(/第二章 归舟/).count() > 0, true);
     await page.setViewportSize({ width: 520, height: 720 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("auto next chapter advances once on deliberate bottom gesture, respects setting persistence, and focus mode toggles cleanly", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await page.evaluate(() => { window.shortChapter = true; });
+    await openBook(page);
+    await page.getByRole("heading", { name: "第一章 起点" }).waitFor();
+    // Initial render of a short chapter already at the bottom must not auto-advance.
+    await page.waitForTimeout(80);
+    assert.equal(await page.getByRole("heading", { name: "第一章 起点" }).count(), 1);
+
+    const workspace = page.locator(".workspace");
+    const box = await workspace.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    // Tiny trackpad tail noise must not trigger auto-next.
+    await page.mouse.wheel(0, 2);
+    await page.waitForTimeout(60);
+    assert.equal(await page.getByRole("heading", { name: "第一章 起点" }).count(), 1);
+
+    // Deliberate downward wheel at bottom advances to chapter 2 once.
+    await page.mouse.wheel(0, 120);
+    await page.getByRole("heading", { name: "第二章 渡口" }).waitFor();
+    // Last chapter has no next chapter; scrolling further must stay on chapter 2 without errors.
+    await page.mouse.wheel(0, 120);
+    await page.waitForTimeout(60);
+    assert.equal(await page.getByRole("heading", { name: "第二章 渡口" }).count(), 1);
+
+    // Return to chapter 1 and verify turning off auto_next_chapter persists and stops wheel/End triggers.
+    await page.getByRole("button", { name: "上一章", exact: true }).click();
+    await page.getByRole("heading", { name: "第一章 起点" }).waitFor();
+    await page.getByRole("button", { name: "排版", exact: true }).click();
+    const autoCheckbox = page.getByRole("checkbox", { name: "触底自动下一章", exact: true });
+    await autoCheckbox.waitFor();
+    assert.equal(await autoCheckbox.isChecked(), true);
+    await autoCheckbox.uncheck();
+    await page.keyboard.press("Escape");
+    await page.mouse.wheel(0, 120);
+    await page.keyboard.press("End");
+    await page.waitForTimeout(80);
+    assert.equal(await page.getByRole("heading", { name: "第一章 起点" }).count(), 1, "disabled auto_next_chapter must not advance");
+    await page.waitForFunction(() => window.fixture.settings.auto_next_chapter === false);
+
+    await page.reload();
+    await page.evaluate(() => { window.shortChapter = false; });
+    await openBook(page);
+    await page.getByRole("button", { name: "排版", exact: true }).click();
+    assert.equal(await page.getByRole("checkbox", { name: "触底自动下一章", exact: true }).isChecked(), false);
+    await page.getByRole("checkbox", { name: "触底自动下一章", exact: true }).check();
+    await page.keyboard.press("Escape");
+
+    // Long chapter: scroll near bottom and press PageDown to advance.
+    await workspace.evaluate((el) => { el.scrollTop = el.scrollHeight - el.clientHeight; });
+    await page.keyboard.press("PageDown");
+    await page.getByRole("heading", { name: "第二章 渡口" }).waitFor();
+
+    // Focus mode: button and F11 hide top/bottom chrome while keeping layout popover & layered Escape.
+    await page.getByRole("button", { name: "专注阅读", exact: true }).click();
+    assert.equal(await page.getByRole("navigation", { name: "主导航" }).count(), 0);
+    assert.equal(await page.locator("footer.status").count(), 0);
+    await page.getByRole("button", { name: "排版", exact: true }).click();
+    await page.getByRole("slider", { name: "字号", exact: true }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("slider", { name: "字号", exact: true }).waitFor({ state: "hidden" });
+    assert.equal(await page.getByRole("navigation", { name: "主导航" }).count(), 0, "closing layout popover with Escape must keep focus mode active");
+
+    await page.keyboard.press("ControlOrMeta+f");
+    await page.getByRole("textbox", { name: "查找正文" }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("textbox", { name: "查找正文" }).waitFor({ state: "hidden" });
+    assert.equal(await page.getByRole("navigation", { name: "主导航" }).count(), 0, "closing find bar with Escape must keep focus mode active");
+
+    // Plain Escape exits focus mode and restores chrome.
+    await page.keyboard.press("Escape");
+    await page.getByRole("navigation", { name: "主导航" }).waitFor();
+    assert.equal(await page.locator("footer.status").count(), 1);
+
+    // F11 toggles focus mode on and off.
+    await page.keyboard.press("F11");
+    assert.equal(await page.getByRole("navigation", { name: "主导航" }).count(), 0);
+    await page.getByRole("button", { name: "退出专注", exact: true }).click();
+    await page.getByRole("navigation", { name: "主导航" }).waitFor();
+
+    await page.setViewportSize({ width: 520, height: 720 });
+    await page.keyboard.press("F11");
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("focus mode handles open dialogs, pointer click on find close, night toggle, 480px toolbar, and inertial wheel stream", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await page.evaluate(() => { window.shortChapter = true; window.threeChapters = true; });
+    await openBook(page);
+    await page.getByRole("heading", { name: "第一章 起点" }).waitFor();
+
+    // 1. Non-focused narrow reader at 480px must not overflow horizontally.
+    await page.setViewportSize({ width: 480, height: 720 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "480px normal reader toolbar must not overflow");
+    await page.setViewportSize({ width: 1000, height: 720 });
+
+    // 2. Pressing F11 while Catalog Dialog is open must not wedge Escape or keyboard shortcuts.
+    await page.getByRole("button", { name: "目录", exact: true }).click();
+    await page.getByRole("dialog", { name: "目录", exact: true }).waitFor();
+    await page.keyboard.press("F11");
+    assert.equal(await page.getByRole("navigation", { name: "主导航" }).count(), 0);
+    await page.keyboard.press("Escape");
+    await page.getByRole("navigation", { name: "主导航" }).waitFor();
+    assert.equal(await page.getByRole("dialog", { name: "目录", exact: true }).count(), 0);
+
+    // 3. Focus mode find bar right-side close button must be clickable (not covered by .focus-controls) and night mode must be available in layout popover.
+    await page.keyboard.press("F11");
+    await page.keyboard.press("ControlOrMeta+f");
+    await page.getByRole("textbox", { name: "查找正文" }).waitFor();
+    await page.getByRole("button", { name: "关闭查找", exact: true }).click();
+    await page.getByRole("textbox", { name: "查找正文" }).waitFor({ state: "hidden" });
+    assert.equal(await page.getByRole("navigation", { name: "主导航" }).count(), 0, "clicking 关闭查找 must not hit 退出专注");
+
+    await page.getByRole("button", { name: "排版", exact: true }).click();
+    await page.getByRole("checkbox", { name: "夜间模式", exact: true }).check();
+    assert.equal(await page.locator("html").getAttribute("data-theme"), "night");
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Escape");
+    await page.getByRole("navigation", { name: "主导航" }).waitFor();
+
+    // 4. Ongoing trackpad inertia stream immediately after advancing Chapter 1 must not cascade straight to Chapter 3.
+    await page.waitForTimeout(200);
+    const workspace = page.locator(".workspace");
+    const box = await workspace.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.wheel(0, 100);
+    await page.getByRole("heading", { name: "第二章 渡口" }).waitFor();
+    // Immediate trailing inertial wheel event (<50ms after Chapter 2 mount) must be ignored.
+    await page.mouse.wheel(0, 60);
+    await page.waitForTimeout(60);
+    assert.equal(await page.getByRole("heading", { name: "第二章 渡口" }).count(), 1, "trailing inertial wheel must not skip Chapter 2");
+    // After a brief quiet gap, a fresh wheel gesture advances to Chapter 3, including DOM_DELTA_LINE mode.
+    await page.waitForTimeout(200);
+    await workspace.evaluate((el) => {
+      el.dispatchEvent(new WheelEvent("wheel", { deltaY: 3, deltaMode: WheelEvent.DOM_DELTA_LINE, bubbles: true }));
+    });
+    await page.getByRole("heading", { name: "第三章 远行" }).waitFor();
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

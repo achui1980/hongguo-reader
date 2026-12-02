@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { BookOpen, List, Moon, Search, Sun, Type, X } from "lucide-react";
+import { BookOpen, List, Maximize2, Minimize2, Moon, Search, Sun, Type, X } from "lucide-react";
 import { Dialog, Popover } from "radix-ui";
 import { Button } from "./components/ui/button";
 import { LocalReader, type ReaderHandle } from "./LocalReader";
@@ -40,6 +40,7 @@ export function App() {
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [layoutOpen, setLayoutOpen] = useState(false);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
+  const [focusMode, setFocusMode] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
   const [findFocus, setFindFocus] = useState(0);
   const [findTarget, setFindTarget] = useState<{ bookId: string; chapterId: string; match: TextMatch }>();
@@ -195,8 +196,43 @@ export function App() {
   const chapter = result?.request === request ? result?.chapter : undefined;
   const chapterError = result?.request === request ? result?.error : undefined;
   const reading = scene === "reader" && chapter;
+  const focusedReader = scene === "reader" && focusMode;
 
   function closeFind() { setFindOpen(false); setFindTarget(undefined); reader.current?.locate(undefined); findButton.current?.focus(); }
+
+  useEffect(() => {
+    if (scene !== "reader") {
+      setFocusMode(false);
+      setCatalogOpen(false);
+      setBookmarksOpen(false);
+      setLayoutOpen(false);
+      return;
+    }
+    const onF11 = (event: KeyboardEvent) => {
+      if (event.repeat || document.body.inert || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (event.key === "F11") {
+        event.preventDefault();
+        setCatalogOpen(false);
+        setBookmarksOpen(false);
+        setLayoutOpen(false);
+        setFocusMode((value) => !value);
+      }
+    };
+    window.addEventListener("keydown", onF11);
+    return () => window.removeEventListener("keydown", onF11);
+  }, [scene]);
+
+  useEffect(() => {
+    if (!focusedReader || findOpen || catalogOpen || layoutOpen || bookmarksOpen) return;
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented && !document.body.inert) {
+        event.preventDefault();
+        setFocusMode(false);
+      }
+    };
+    window.addEventListener("keydown", onEscape);
+    return () => window.removeEventListener("keydown", onEscape);
+  }, [focusedReader, findOpen, catalogOpen, layoutOpen, bookmarksOpen]);
 
   useEffect(() => {
     if (!findOpen || scene !== "reader" || catalogOpen || layoutOpen || bookmarksOpen) return;
@@ -253,10 +289,40 @@ export function App() {
     if (scene === "collection" && workspaceRef.current) workspaceRef.current.scrollTop = 0;
   }, [scene]);
 
+  const layoutControl = (
+    <Popover.Root open={layoutOpen} onOpenChange={setLayoutOpen}>
+      <Popover.Trigger asChild><Button aria-label="排版" title="排版" size="icon" variant="ghost"><Type /></Button></Popover.Trigger>
+      <Popover.Portal><Popover.Content className="layout-panel" align="end" sideOffset={10}>
+        <label>字号 <output>{settings.font_size}px</output>
+          <input aria-label="字号" type="range" min="16" max="28" value={settings.font_size} onChange={(event) => changeSettings({ ...settings, font_size: event.target.valueAsNumber })} />
+        </label>
+        {([
+          ["line_height", "行距", 1.3, 2.4, 0.1],
+          ["text_width", "正文宽度", 400, 1000, 20],
+          ["paragraph_gap", "段落间距", 0, 32, 1],
+        ] as const).map(([field, label, min, max, step]) => <label key={field}>{label} <output>{settings[field]}</output>
+          <input aria-label={label} type="range" min={min} max={max} step={step} value={settings[field]} onChange={(event) => changeSettings({ ...settings, [field]: event.target.valueAsNumber })} />
+        </label>)}
+        <label className="layout-checkbox">
+          <input aria-label="触底自动下一章" type="checkbox" checked={settings.auto_next_chapter} onChange={(event) => changeSettings({ ...settings, auto_next_chapter: event.target.checked })} />
+          触底自动下一章
+        </label>
+        <label className="layout-checkbox">
+          <input aria-label="预载下一章" type="checkbox" checked={settings.preload} onChange={(event) => changeSettings({ ...settings, preload: event.target.checked })} />
+          预载下一章
+        </label>
+        <label className="layout-checkbox">
+          <input aria-label="夜间模式" type="checkbox" checked={night} onChange={(event) => changeSettings({ ...settings, night: event.target.checked })} />
+          夜间模式
+        </label>
+      </Popover.Content></Popover.Portal>
+    </Popover.Root>
+  );
+
   return (
-    <div className="desktop">
+    <div className={focusedReader ? "desktop desktop-focused" : "desktop"}>
       <header>
-      <div className="toolbar">
+      {!focusedReader ? <div className="toolbar">
         <div className="brand"><BookOpen aria-hidden="true" />栖读</div>
         <nav className="scene-navigation" aria-label="主导航">
           {scenes.map(([id, label]) => (
@@ -288,31 +354,19 @@ export function App() {
                 </Dialog.Content>
               </Dialog.Portal>
             </Dialog.Root>
-            <Popover.Root open={layoutOpen} onOpenChange={setLayoutOpen}>
-              <Popover.Trigger asChild><Button aria-label="排版" title="排版" size="icon" variant="ghost"><Type /></Button></Popover.Trigger>
-              <Popover.Portal><Popover.Content className="layout-panel" align="end" sideOffset={10}>
-                <label>字号 <output>{settings.font_size}px</output>
-                  <input aria-label="字号" type="range" min="16" max="28" value={settings.font_size} onChange={(event) => changeSettings({ ...settings, font_size: event.target.valueAsNumber })} />
-                </label>
-                {([
-                  ["line_height", "行距", 1.3, 2.4, 0.1],
-                  ["text_width", "正文宽度", 400, 1000, 20],
-                  ["paragraph_gap", "段落间距", 0, 32, 1],
-                ] as const).map(([field, label, min, max, step]) => <label key={field}>{label} <output>{settings[field]}</output>
-                  <input aria-label={label} type="range" min={min} max={max} step={step} value={settings[field]} onChange={(event) => changeSettings({ ...settings, [field]: event.target.valueAsNumber })} />
-                </label>)}
-                <label className="layout-checkbox">
-                  <input aria-label="预载下一章" type="checkbox" checked={settings.preload} onChange={(event) => changeSettings({ ...settings, preload: event.target.checked })} />
-                  预载下一章
-                </label>
-              </Popover.Content></Popover.Portal>
-            </Popover.Root>
+            {layoutControl}
+            <Button aria-label="专注阅读" title="专注阅读 (F11)" size="icon" variant="ghost" onClick={() => { setCatalogOpen(false); setBookmarksOpen(false); setLayoutOpen(false); setFocusMode(true); }}><Maximize2 /></Button>
           </>}
           <Button aria-label="夜间模式" aria-pressed={night} size="icon" variant="ghost" onClick={() => changeSettings({ ...settings, night: !night })}>
             {night ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
           </Button>
         </div>
-      </div>
+      </div> : (
+        <div className="focus-controls">
+          {reading && layoutControl}
+          <Button aria-label="退出专注" title="退出专注 (F11 / Esc)" size="icon" variant="ghost" onClick={() => { setLayoutOpen(false); setFocusMode(false); }}><Minimize2 /></Button>
+        </div>
+      )}
       {scene === "reader" && request && <ReaderFind key={request.bookId} bookId={request.bookId} chapter={chapter} cachedOnly={request.origin === "hongguo"} open={findOpen} focusKey={findFocus} onClose={closeFind}
         jumpError={result?.request === request ? result.findError : undefined}
         onLocate={(match) => { if (!match) setFindTarget(undefined); reader.current?.locate(match); }} onJump={(hit, query) => {
@@ -323,7 +377,7 @@ export function App() {
       </header>
 
       <main className="workspace" ref={workspaceRef}>
-        {reading ? <LocalReader key={`${chapter.book_id}/${chapter.chapter_id}`} ref={reader} chapter={chapter} settings={settings} initialMatch={findOpen && !result?.findError && findTarget?.bookId === chapter.book_id && findTarget.chapterId === chapter.chapter_id ? findTarget.match : undefined} onSelect={selectChapter} onPosition={onPosition} /> : scene === "reader" && request ? (
+        {reading ? <LocalReader key={`${chapter.book_id}/${chapter.chapter_id}`} ref={reader} chapter={chapter} settings={settings} overlayOpen={catalogOpen || layoutOpen || bookmarksOpen || findOpen} initialMatch={findOpen && !result?.findError && findTarget?.bookId === chapter.book_id && findTarget.chapterId === chapter.chapter_id ? findTarget.match : undefined} onSelect={selectChapter} onPosition={onPosition} /> : scene === "reader" && request ? (
           <section className="empty-scene" aria-busy={!chapterError}>
             <h1>{chapterError ? "章节加载失败" : "正在读取章节"}</h1>
             {chapterError && <><p role="alert">{chapterError}</p><Button onClick={() => setRequest({ ...request })}>重试</Button></>}
@@ -368,10 +422,10 @@ export function App() {
         <HongguoDiscover active={scene === "discover"} writable={writable} libraryError={shelfState.error} shelfBooks={books} onOpenCollection={() => setScene("collection")} onShelfChanged={() => void loadShelf(false)}
           onRead={(bookId, chapterId) => { setFindTarget(undefined); setRequest({ bookId, origin: "hongguo", chapterId }); setScene("reader"); }} />
       </main>
-      <footer className="status"><span>栖读 · 桌面开发预览</span>
+      {(!focusedReader || saveState.error) && <footer className="status"><span>栖读 · 桌面开发预览</span>
         {saveState.error ? <span role="alert" className="save-error" title={saveState.error}>保存失败，更改尚未落盘 <button onClick={() => { flushSettings(); void saves.retry().catch(() => {}); }}>重试</button></span>
           : <span role="status">{writable ? saveState.pending ? "正在保存…" : "已连接书库 · 更改自动保存" : "未连接书库 · 设置仅当前会话"}</span>}
-      </footer>
+      </footer>}
     </div>
   );
 }

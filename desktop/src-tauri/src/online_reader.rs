@@ -1641,6 +1641,7 @@ mod tests {
                 paragraph_gap: 12.0,
                 night: false,
                 preload: Some(false),
+                auto_next_chapter: None,
             })
             .expect("preload preference must persist");
         assert!(!preview.shelf().unwrap().settings.preload);

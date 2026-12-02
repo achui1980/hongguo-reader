@@ -115,6 +115,7 @@ mod tests {
         let shelf = reader.shelf().unwrap();
         assert_eq!(shelf.settings.font_size, 24.0);
         assert!(shelf.settings.night);
+        assert!(!shelf.settings.auto_next_chapter);
         let position = reader.read(&id, None).unwrap().position.unwrap();
         assert_eq!(position.chapter_title, "第一章 起点");
         assert_eq!(position.text_anchor, Some((3, 0.5)));
@@ -137,6 +138,7 @@ mod tests {
             paragraph_gap: 16.0,
             night: true,
             preload: None,
+            auto_next_chapter: Some(false),
         }
     }
 
@@ -178,6 +180,23 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn malformed_library_error_reports_underlying_json_cause() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("library.json"),
+            br#"{"books":[{"book":{"book_id":"100","book_name":"","author":"x"},"pinned":true}]}"#,
+        )
+        .unwrap();
+        let reader = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
+        let err = reader.shelf().err().expect("malformed book must fail");
+        assert!(
+            !err.contains("invalid data"),
+            "error should report specific serde location/cause rather than generic invalid data: {err}"
+        );
+        assert!(err.contains("line") && err.contains("column"), "got: {err}");
+    }
 }
 use hongguo_reader_demo::{
     library::{BookOrigin, Library, ReadingPosition, Settings},
@@ -185,9 +204,26 @@ use hongguo_reader_demo::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    io::Read,
     path::{Path, PathBuf},
     sync::Mutex,
 };
+
+const MAX_LIBRARY_BYTES: usize = 4 * 1024 * 1024;
+
+fn describe_invalid_library(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_LIBRARY_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_LIBRARY_BYTES {
+        return Some("文件超过 4 MiB 限制".into());
+    }
+    serde_json::from_slice::<Library>(&bytes)
+        .err()
+        .map(|error| error.to_string())
+}
 
 pub struct PreviewLibrary {
     pub(super) root: Option<PathBuf>,
@@ -208,6 +244,8 @@ pub struct ReadingPreferences {
     pub(super) night: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) preload: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) auto_next_chapter: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -363,8 +401,17 @@ impl PreviewLibrary {
 
     pub(super) fn library(&self) -> Result<Library, String> {
         match &self.root {
-            Some(root) => Library::open(root.join("library.json"))
-                .map_err(|error| format!("无法读取预览书库：{error}")),
+            Some(root) => {
+                let path = root.join("library.json");
+                Library::open(path.clone()).map_err(|error| {
+                    let detail = if error.kind() == std::io::ErrorKind::InvalidData {
+                        describe_invalid_library(&path).unwrap_or_else(|| error.to_string())
+                    } else {
+                        error.to_string()
+                    };
+                    format!("无法读取预览书库（{}）：{detail}", path.display())
+                })
+            }
             None => Ok(Library::default()),
         }
     }
