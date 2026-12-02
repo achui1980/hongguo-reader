@@ -113,7 +113,9 @@
 .layout-panel { border: 1px solid var(--line); border-radius: 10px; padding: 14px; background: var(--shell); box-shadow: 0 5px 16px rgb(0 0 0 / .12); }
 .layout-panel label { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
 .layout-panel label + label { margin-top: 16px; }
-.layout-panel input { grid-column: 1 / -1; accent-color: var(--forest); }
+.layout-panel input[type="range"] { grid-column: 1 / -1; accent-color: var(--forest); }
+.layout-panel .layout-checkbox { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.layout-panel .layout-checkbox input { accent-color: var(--forest); }
 .empty-scene > p:not(.eyebrow) { margin: 10px 0 24px; color: var(--soft); }
 .status { display: flex; justify-content: space-between; gap: 8px; padding: 8px 24px; border-top: 1px solid var(--line); }
 .save-error { color: #b24930; }

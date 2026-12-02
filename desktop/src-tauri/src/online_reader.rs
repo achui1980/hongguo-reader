@@ -536,24 +536,25 @@ impl PreviewLibrary {
                 Some(entry) if worker.active_book_id.as_deref() == Some(book_id) => entry,
                 _ => worker.load_book(book_id)?,
             };
-            let saved = self.library()?.books.into_iter().find(|saved| {
+            let library = self.library()?;
+            let saved = library.books.into_iter().find(|saved| {
                 saved.book.book_id == book_id && matches!(saved.origin, BookOrigin::Hongguo)
             });
             let saved_id = saved
                 .as_ref()
                 .and_then(|saved| saved.position.as_ref())
                 .map(|position| position.item_id.as_str());
-            let target = match chapter_id {
+            let target_index = match chapter_id {
                 Some(id) => chapters
                     .iter()
-                    .find(|chapter| chapter.item_id == id)
+                    .position(|chapter| chapter.item_id == id)
                     .ok_or("找不到可阅读的章节")?,
                 None => saved_id
-                    .and_then(|id| chapters.iter().find(|chapter| chapter.item_id == id))
-                    .or_else(|| chapters.first())
+                    .and_then(|id| chapters.iter().position(|chapter| chapter.item_id == id))
+                    .or_else(|| (!chapters.is_empty()).then_some(0))
                     .ok_or("找不到可阅读的章节")?,
             };
-            let target_id = target.item_id.clone();
+            let target_id = chapters[target_index].item_id.clone();
             let plaintext = match worker.request(WorkerCommand::LoadChapter {
                 book_id: book_id.into(),
                 item_id: target_id.clone(),
@@ -565,6 +566,15 @@ impl PreviewLibrary {
                 }
                 _ => return Err("章节响应异常".into()),
             };
+            if library.settings.preload {
+                if let Some(next) = chapters.get(target_index + 1) {
+                    worker.worker.preload(
+                        worker.generation,
+                        book.book_id.clone(),
+                        next.item_id.clone(),
+                    );
+                }
+            }
             Ok((book, chapters, target_id, plaintext))
         })?;
 
@@ -726,6 +736,31 @@ impl PreviewLibrary {
             Ok(())
         })
     }
+
+    pub fn clear_online_cache(&self) -> Result<(), String> {
+        let _catalog_transaction = self
+            .online
+            .catalog_transaction
+            .lock()
+            .map_err(|_| "无法访问目录事务")?;
+        self.with_online_worker_lock(|worker| {
+            worker.active_book_id = None;
+            match worker.request(WorkerCommand::ClearCache)? {
+                WorkerEvent::CacheCleared => Ok(()),
+                _ => Err("清理阅读缓存响应异常".into()),
+            }
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn clear_online_cache(
+    state: tauri::State<'_, Result<std::sync::Arc<PreviewLibrary>, String>>,
+) -> Result<(), String> {
+    let library = state.inner().clone()?;
+    tauri::async_runtime::spawn_blocking(move || library.clear_online_cache())
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1491,5 +1526,264 @@ mod tests {
         let resumed = reopened.online_chapter(target, None).unwrap();
         assert_eq!(resumed.chapter_id, chapter.chapter_id);
         assert_eq!(resumed.position.unwrap().text_anchor, Some((0, 0.0)));
+    }
+
+    #[test]
+    fn preload_setting_persists_and_triggers_idle_next_chapter_fetch() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("library.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "settings": {"preload": true, "ai": {"enabled": false}},
+                "books": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (commands, rx) = mpsc::sync_channel::<WorkerRequest>(4);
+        let (preload_tx, preload_rx) = mpsc::sync_channel::<(u64, String, String)>(4);
+        let (tx, events) = mpsc::sync_channel(4);
+        let load_book_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_book_calls = load_book_calls.clone();
+        let server = thread::spawn(move || {
+            while let Ok(request) = rx.recv_timeout(Duration::from_secs(3)) {
+                let g = request.generation;
+                match request.command {
+                    WorkerCommand::LoadBook { book_id } => {
+                        server_book_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        tx.send(WorkerResult {
+                            generation: g,
+                            event: WorkerEvent::BookLoaded {
+                                book: Book {
+                                    book_id,
+                                    title: "渡江录".into(),
+                                    author: "林舟".into(),
+                                },
+                                chapters: vec![
+                                    ChapterItem {
+                                        item_id: "10".into(),
+                                        title: "第一章 雾起".into(),
+                                        chapter_index: 0,
+                                    },
+                                    ChapterItem {
+                                        item_id: "11".into(),
+                                        title: "第二章 归舟".into(),
+                                        chapter_index: 1,
+                                    },
+                                ],
+                            },
+                        })
+                        .unwrap();
+                    }
+                    WorkerCommand::LoadChapter { item_id, .. } => {
+                        let (title, text) = if item_id == "10" {
+                            ("第一章 雾起", "首章正文。")
+                        } else {
+                            ("第二章 归舟", "终章正文。")
+                        };
+                        tx.send(WorkerResult {
+                            generation: g,
+                            event: WorkerEvent::ChapterLoaded {
+                                chapter: ChapterItem {
+                                    item_id,
+                                    title: title.into(),
+                                    chapter_index: 0,
+                                },
+                                plaintext: text.into(),
+                            },
+                        })
+                        .unwrap();
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            }
+        });
+
+        let preview = PreviewLibrary::with_online_worker(
+            directory.path(),
+            WorkerHandle::from_channels_with_preloads(commands, Some(preload_tx), events),
+        )
+        .unwrap();
+        assert!(preview.shelf().unwrap().settings.preload);
+        let first = preview.online_chapter("100", Some("10")).unwrap();
+        assert_eq!(first.chapter_id, "10");
+        assert_eq!(load_book_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let (preloaded_gen, preloaded_book, preloaded_item) = preload_rx
+            .recv_timeout(Duration::from_millis(200))
+            .expect("must enqueue next chapter preload");
+        assert_eq!(
+            (
+                preloaded_gen,
+                preloaded_book.as_str(),
+                preloaded_item.as_str()
+            ),
+            (2, "100", "11")
+        );
+
+        let last = preview.online_chapter("100", Some("11")).unwrap();
+        assert_eq!(last.chapter_id, "11");
+        assert_eq!(
+            load_book_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "advancing to the next chapter must reuse the active catalog so WorkerHandle keeps its preloaded chapter"
+        );
+        assert!(
+            preload_rx.try_recv().is_err(),
+            "last chapter has no next chapter to preload"
+        );
+
+        preview
+            .save_settings(crate::local_reader::ReadingPreferences {
+                font_size: 21.0,
+                line_height: 1.8,
+                text_width: 720.0,
+                paragraph_gap: 12.0,
+                night: false,
+                preload: Some(false),
+            })
+            .expect("preload preference must persist");
+        assert!(!preview.shelf().unwrap().settings.preload);
+        let raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["settings"]["preload"], false);
+        assert_eq!(raw["settings"]["ai"], json!({"enabled": false}));
+
+        preview.online_chapter("100", Some("10")).unwrap();
+        assert!(
+            preload_rx.try_recv().is_err(),
+            "preload=false must not enqueue idle preload"
+        );
+        drop(preview);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn offline_fallback_and_clear_cache_preserve_downloaded_chapters_and_library() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("library.json");
+        let original = serde_json::to_vec(&json!({
+            "reading_stats": {"minutes": 19},
+            "books": [
+                {
+                    "book": {"book_id": "100", "book_name": "缓存卷", "author": "甲"},
+                    "origin": {"kind": "hongguo"},
+                    "pinned": true,
+                    "position": {"item_id": "10", "chapter_title": "第一章", "scroll": 8.0},
+                    "catalog_ids": ["10", "11"],
+                    "unread_updates": []
+                },
+                {
+                    "book": {"book_id": "200", "book_name": "离线卷", "author": "乙"},
+                    "origin": {"kind": "hongguo"},
+                    "pinned": true,
+                    "position": {"item_id": "20", "chapter_title": "首章", "scroll": 4.0},
+                    "catalog_ids": ["20"],
+                    "unread_updates": []
+                }
+            ]
+        }))
+        .unwrap();
+        std::fs::write(&path, &original).unwrap();
+
+        let cache = directory.path().join("reader-cache.sqlite");
+        let db = rusqlite::Connection::open(&cache).unwrap();
+        db.execute_batch(
+            "CREATE TABLE reading_v1 (book TEXT NOT NULL, item TEXT NOT NULL, payload BLOB NOT NULL, touched INTEGER NOT NULL, PRIMARY KEY (book, item));
+             CREATE TABLE offline_v1 (book TEXT NOT NULL, item TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (book, item));",
+        )
+        .unwrap();
+        let cat_100 = serde_json::to_vec(&json!([
+            {"book_id": "100", "book_name": "缓存卷", "author": "甲"},
+            [
+                {"item_id": "10", "title": "第一章", "chapter_index": 0},
+                {"item_id": "11", "title": "第二章", "chapter_index": 1}
+            ]
+        ]))
+        .unwrap();
+        db.execute(
+            "INSERT INTO reading_v1 VALUES ('100', '', ?1, 1)",
+            [cat_100],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO reading_v1 VALUES ('100', '10', ?1, 2)",
+            ["临时缓存正文".as_bytes()],
+        )
+        .unwrap();
+        let cat_200 = serde_json::to_vec(&json!([
+            {"book_id": "200", "book_name": "离线卷", "author": "乙"},
+            [{"item_id": "20", "title": "首章", "chapter_index": 0}]
+        ]))
+        .unwrap();
+        db.execute("INSERT INTO offline_v1 VALUES ('200', '', ?1)", [cat_200])
+            .unwrap();
+        db.execute(
+            "INSERT INTO offline_v1 VALUES ('200', '20', ?1)",
+            ["永久离线正文".as_bytes()],
+        )
+        .unwrap();
+        drop(db);
+
+        // No runtime.json is present: LiveBackend fails any network call with Config,
+        // proving reading_v1 and offline_v1 both work completely offline.
+        let preview = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
+        let cached_ch = preview.online_chapter("100", None).unwrap();
+        assert_eq!(cached_ch.chapter_id, "10");
+        assert_eq!(cached_ch.chapter_text, "临时缓存正文");
+        assert!(
+            preview.online_chapter("100", Some("11")).is_err(),
+            "uncached chapter must fail cleanly when offline"
+        );
+
+        let offline_ch = preview.online_chapter("200", None).unwrap();
+        assert_eq!(offline_ch.chapter_id, "20");
+        assert_eq!(offline_ch.chapter_text, "永久离线正文");
+
+        let before_clear = std::fs::read(&path).unwrap();
+        let backups_dir = directory.path().join("preview-backups");
+        let backups_before: Vec<_> = std::fs::read_dir(&backups_dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok().map(|e| e.file_name()))
+            .collect();
+        preview
+            .clear_online_cache()
+            .expect("clear cache must succeed");
+        let backups_after: Vec<_> = std::fs::read_dir(&backups_dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok().map(|e| e.file_name()))
+            .collect();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before_clear,
+            "clearing cache must not rewrite library.json"
+        );
+        assert_eq!(
+            backups_after, backups_before,
+            "clearing cache must not rotate preview-backups"
+        );
+        preview
+            .save_online_position(
+                "100",
+                ReadingPosition {
+                    item_id: "10".into(),
+                    chapter_title: String::new(),
+                    scroll: 8.0,
+                    text_anchor: Some((0, 0.0)),
+                },
+            )
+            .expect(
+                "clearing reading cache must not invalidate already-loaded chapter position saves",
+            );
+        assert!(
+            preview.online_chapter("100", None).is_err(),
+            "reading_v1 temporary cache must be removed after clearing"
+        );
+        let offline_after = preview.online_chapter("200", None).unwrap();
+        assert_eq!(offline_after.chapter_text, "永久离线正文");
+        let after_raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(after_raw["reading_stats"], json!({"minutes": 19}));
+        assert_eq!(after_raw["books"][0]["position"]["chapter_title"], "第一章");
     }
 }

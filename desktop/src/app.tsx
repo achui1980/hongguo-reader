@@ -11,7 +11,7 @@ import { HongguoDiscover } from "./HongguoDiscover";
 import { Bookmarks } from "./Bookmarks";
 import { BookCover } from "./BookCover";
 import { defaultReadingSettings, readChapter, readShelf, savePosition, saveSettings, type BookSource, type LocalChapter, type Position, type ReadingSettings, type ShelfBook } from "./local-library";
-import { checkOnlineUpdates, readOnlineChapter, saveOnlinePosition } from "./online-library";
+import { checkOnlineUpdates, clearOnlineCache, readOnlineChapter, saveOnlinePosition } from "./online-library";
 import { SaveQueue, type SaveState } from "./persistence";
 
 const scenes = [
@@ -30,6 +30,8 @@ export function App() {
   const [books, setBooks] = useState<ShelfBook[]>([]);
   const [updates, setUpdates] = useState<{ bookId?: string; loading?: boolean; message?: string; error?: string }>({});
   const checkingUpdates = useRef(false);
+  const [cacheState, setCacheState] = useState<{ loading?: boolean; message?: string; error?: string }>({});
+  const clearingCache = useRef(false);
   const [shelfState, setShelfState] = useState<{ loading: boolean; error?: string }>({ loading: true });
   const [filter, setFilter] = useState("");
   const [collection, setCollection] = useState<"pinned" | "history">("pinned");
@@ -78,8 +80,9 @@ export function App() {
   }, [writable, saves]);
 
   async function checkUpdates(bookId: string, retrySaves = false) {
-    if (checkingUpdates.current || !writable) return;
+    if (checkingUpdates.current || clearingCache.current || !writable) return;
     checkingUpdates.current = true;
+    setCacheState({});
     setUpdates({ bookId, loading: true });
     try {
       flushSettings();
@@ -89,6 +92,20 @@ export function App() {
       setUpdates({ bookId, message: report.baseline ? "首次检查已建立目录基线。" : "目录检查完成。" });
     } catch (error) { setUpdates({ bookId, error: String(error) }); }
     finally { checkingUpdates.current = false; }
+  }
+
+  async function clearCache(retrySaves = false) {
+    if (clearingCache.current || checkingUpdates.current || !writable) return;
+    clearingCache.current = true;
+    setUpdates({});
+    setCacheState({ loading: true });
+    try {
+      flushSettings();
+      await (retrySaves ? saves.retry() : saves.flush());
+      await clearOnlineCache();
+      setCacheState({ message: "在线阅读缓存已清除。" });
+    } catch (error) { setCacheState({ error: String(error) }); }
+    finally { clearingCache.current = false; }
   }
 
   useEffect(() => {
@@ -144,7 +161,7 @@ export function App() {
       setBooks(books);
       if ((applySettings || !settingsInitialized.current) && !pendingSettings.current) {
         settingsInitialized.current = true;
-        setSettings(settings);
+        setSettings({ ...defaultReadingSettings, ...settings });
         setNight(settings.night);
       }
       setWritable(writable);
@@ -163,6 +180,7 @@ export function App() {
     if (!request) return;
     let current = true;
     const load = request.origin === "hongguo" ? readOnlineChapter : readChapter;
+    flushSettings();
     saves.flush().then(() => load(request.bookId, request.chapterId)).then(
       (chapter) => {
         if (!current) return;
@@ -172,7 +190,7 @@ export function App() {
       (error: unknown) => { if (current) setResult({ request, error: String(error) }); },
     );
     return () => { current = false; };
-  }, [request, saves]);
+  }, [request, saves, flushSettings]);
 
   const chapter = result?.request === request ? result?.chapter : undefined;
   const chapterError = result?.request === request ? result?.error : undefined;
@@ -283,6 +301,10 @@ export function App() {
                 ] as const).map(([field, label, min, max, step]) => <label key={field}>{label} <output>{settings[field]}</output>
                   <input aria-label={label} type="range" min={min} max={max} step={step} value={settings[field]} onChange={(event) => changeSettings({ ...settings, [field]: event.target.valueAsNumber })} />
                 </label>)}
+                <label className="layout-checkbox">
+                  <input aria-label="预载下一章" type="checkbox" checked={settings.preload} onChange={(event) => changeSettings({ ...settings, preload: event.target.checked })} />
+                  预载下一章
+                </label>
               </Popover.Content></Popover.Portal>
             </Popover.Root>
           </>}
@@ -328,15 +350,19 @@ export function App() {
             {updates.loading && <p role="status">正在检查目录更新…</p>}
             {updates.message && <p role="status">{updates.message}</p>}
             {updates.error && <div><p role="alert">{updates.error}</p><Button onClick={() => void checkUpdates(updates.bookId!, true)}>重试检查更新</Button></div>}
+            {cacheState.loading && <p role="status">正在清理阅读缓存…</p>}
+            {cacheState.message && <p role="status">{cacheState.message}</p>}
+            {cacheState.error && <div><p role="alert">{cacheState.error}</p><Button onClick={() => void clearCache(true)}>重试清除缓存</Button></div>}
             <div className="shelf-filters">
               <Button variant="ghost" aria-pressed={collection === "pinned"} onClick={() => setCollection("pinned")}>收藏</Button>
               <Button variant="ghost" aria-pressed={collection === "history"} onClick={() => setCollection("history")}>阅读历史</Button>
               <input aria-label="查找书架书籍" placeholder="查找书名或作者" value={filter} onChange={(event) => setFilter(event.target.value)} />
+              {writable && <Button variant="ghost" disabled={!!updates.loading || !!cacheState.loading} title="清除已缓存的在线目录和正文；书架与阅读进度会保留。" onClick={() => void clearCache()}>清除阅读缓存</Button>}
             </div>
             {shelfState.loading ? <p role="status">正在读取书库…</p> : shelfState.error ? (
               <><p role="alert">{shelfState.error}</p><Button onClick={() => void loadShelf(!settingsInitialized.current)}>重试</Button></>
             ) : <Shelf books={books.filter((book) => (collection === "pinned" ? book.pinned : book.position) && `${book.title} ${book.author}`.toLowerCase().includes(filter.trim().toLowerCase()))}
-              checking={!!updates.loading} onCheck={(book) => void checkUpdates(book.id)} onOpen={(book) => { setFindTarget(undefined); setRequest({ bookId: book.id, origin: book.origin ?? "local" }); setScene("reader"); }} />}
+              checking={!!updates.loading || !!cacheState.loading} onCheck={(book) => void checkUpdates(book.id)} onOpen={(book) => { setFindTarget(undefined); setRequest({ bookId: book.id, origin: book.origin ?? "local" }); setScene("reader"); }} />}
           </section>
         ) : null}
         <HongguoDiscover active={scene === "discover"} writable={writable} libraryError={shelfState.error} shelfBooks={books} onOpenCollection={() => setScene("collection")} onShelfChanged={() => void loadShelf(false)}

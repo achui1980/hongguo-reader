@@ -136,6 +136,7 @@ mod tests {
             text_width: 800.0,
             paragraph_gap: 16.0,
             night: true,
+            preload: None,
         }
     }
 
@@ -200,11 +201,13 @@ pub struct PreviewLibrary {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadingPreferences {
-    font_size: f32,
-    line_height: f32,
-    text_width: f32,
-    paragraph_gap: f32,
-    night: bool,
+    pub(super) font_size: f32,
+    pub(super) line_height: f32,
+    pub(super) text_width: f32,
+    pub(super) paragraph_gap: f32,
+    pub(super) night: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) preload: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -299,7 +302,7 @@ impl PreviewLibrary {
             })
     }
 
-    fn save_settings(&self, settings: ReadingPreferences) -> Result<(), String> {
+    pub(super) fn save_settings(&self, settings: ReadingPreferences) -> Result<(), String> {
         for (value, min, max) in [
             (settings.font_size, 16.0, 28.0),
             (settings.line_height, 1.3, 2.4),

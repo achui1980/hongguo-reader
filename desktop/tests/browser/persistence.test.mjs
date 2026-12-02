@@ -282,7 +282,7 @@ async function fixture(writable = true) {
   page.on("pageerror", (error) => errors.push(error.message));
   await page.addInitScript(({ writable }) => {
     const text = Array.from({ length: 100 }, (_, i) => `第${i}段 甲😀乙。渡口的风吹来，一页页文字仍有自己的重量。`.repeat(3)).join("\n\n");
-    const initial = { books: [{ id: "local:test", title: "测试手记", author: "本地", pinned: true, position: null, origin: "local" }], settings: { font_size: 22, line_height: 1.8, text_width: 720, paragraph_gap: 12, night: false, preload_ahead: 3 }, writable };
+    const initial = { books: [{ id: "local:test", title: "测试手记", author: "本地", pinned: true, position: null, origin: "local" }], settings: { font_size: 22, line_height: 1.8, text_width: 720, paragraph_gap: 12, night: false, preload: true, preload_ahead: 3 }, writable };
     window.fixture = JSON.parse(localStorage.getItem("fixture") || "null") || initial;
     window.calls = [];
     window.fixture.books[0].bookmarks ??= [];
@@ -297,6 +297,7 @@ async function fixture(writable = true) {
     window.failUpdates = false;
     window.pauseUpdates = false;
     window.updateJobs = [];
+    window.failClearCache = false;
     window.pauseOnlineSearch = false;
     window.onlineSearchJobs = [];
     window.failBrowse = false;
@@ -440,6 +441,11 @@ async function fixture(writable = true) {
           localStorage.setItem("fixture",JSON.stringify(window.fixture));
           return { book_id:book.id,baseline,unread:book.unread_updates.length,unread_ids:book.unread_updates };
         }
+        if (command === "clear_online_cache") {
+          if (!writable) throw new Error("尚未连接预览书库");
+          if (window.failClearCache) throw new Error("fixture clear cache failed");
+          return;
+        }
         if (command === "online_pin") {
           const book = window.fixture.books.find((item) => item.id === args.bookId);
           book.pinned = args.pinned;
@@ -449,6 +455,7 @@ async function fixture(writable = true) {
         if (command === "online_chapter") {
           const book = window.fixture.books.find((item) => item.id === args.bookId) || { position: null };
           const id = args.chapterId || book.position?.item_id || "10";
+          window.lastOnlineChapterPreload = window.fixture.settings.preload;
           return { book_id: args.bookId, book_title: "渡江录", chapter_id: id, chapter_text: window.changedText ? text.replaceAll("第20段", "第XX段") : text, catalog: [{ id: "10", title: "第一章 雾起" }, { id: "11", title: "第二章 归舟" }], position: book.position?.item_id === id ? structuredClone(book.position) : null, origin: "hongguo" };
         }
         if (command.startsWith("save_")) {
@@ -1084,4 +1091,56 @@ test("Hongguo cached find exposes partial coverage and validates online result j
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),true);
     assert.deepEqual(errors,[]);
   } finally {await context.close();}
+});
+
+test("preload toggle persists in layout settings and shelf cache clearing handles errors and retry", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await page.evaluate(() => {
+      fixture.books.push({ id: "100", title: "渡江录", author: "林舟", pinned: true, origin: "hongguo", position: { item_id: "10", chapter_title: "第一章 雾起", scroll: 16, text_anchor: [0, 0] } });
+      localStorage.setItem("fixture", JSON.stringify(fixture));
+    });
+    await page.reload();
+    await page.getByRole("button", { name: "继续阅读《渡江录》" }).click();
+    await page.getByRole("heading", { name: "第一章 雾起" }).waitFor();
+
+    await page.getByRole("button", { name: "排版", exact: true }).click();
+    const preloadCheckbox = page.getByRole("checkbox", { name: "预载下一章", exact: true });
+    await preloadCheckbox.waitFor();
+    assert.equal(await preloadCheckbox.isChecked(), true);
+    await preloadCheckbox.uncheck();
+    await page.keyboard.press("Escape");
+    // Immediately turn chapter within the 350ms settings debounce window:
+    // online_chapter must observe preload === false rather than stale true.
+    await page.getByRole("button", { name: "下一章", exact: true }).click();
+    await page.getByRole("heading", { name: "第二章 归舟" }).waitFor();
+    assert.equal(await page.evaluate(() => window.lastOnlineChapterPreload), false, "chapter load must flush debounced preload setting first");
+
+    await page.reload();
+    await page.getByRole("button", { name: "继续阅读《渡江录》" }).click();
+    await page.getByRole("heading", { name: "第二章 归舟" }).waitFor();
+    await page.getByRole("button", { name: "排版", exact: true }).click();
+    assert.equal(await page.getByRole("checkbox", { name: "预载下一章", exact: true }).isChecked(), false);
+    await page.keyboard.press("Escape");
+
+    // Preceding failed position write must block clear_online_cache until retry recovers both.
+    await page.evaluate(() => { window.failWrites = true; });
+    await page.locator(".workspace").evaluate((el) => { el.scrollTop = 1800; });
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "收藏", exact: true }).click();
+    await page.getByRole("button", { name: "清除阅读缓存", exact: true }).click();
+    await page.getByRole("alert").filter({ hasText: "fixture disk full" }).waitFor();
+    assert.equal(await page.evaluate(() => window.calls.filter((c) => c.command === "clear_online_cache").length), 0);
+    await page.evaluate(() => { window.failWrites = false; window.failClearCache = true; });
+    await page.getByRole("button", { name: "重试清除缓存", exact: true }).click();
+    await page.getByRole("alert").filter({ hasText: "fixture clear cache failed" }).waitFor();
+    assert.ok(await page.evaluate(() => fixture.books.find((b) => b.id === "100").position.scroll > 1000));
+    await page.evaluate(() => { window.failClearCache = false; });
+    await page.getByRole("button", { name: "重试清除缓存", exact: true }).click();
+    await page.getByText("在线阅读缓存已清除。", { exact: true }).waitFor();
+    assert.equal(await page.getByRole("heading", { name: "渡江录", exact: true }).count(), 1);
+    assert.equal(await page.getByText(/第二章 归舟/).count() > 0, true);
+    await page.setViewportSize({ width: 520, height: 720 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
 });

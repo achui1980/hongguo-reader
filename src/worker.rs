@@ -197,9 +197,17 @@ impl WorkerHandle {
         commands: SyncSender<WorkerRequest>,
         events: Receiver<WorkerResult>,
     ) -> Self {
+        Self::from_channels_with_preloads(commands, None, events)
+    }
+    /// Bounded channel seam including idle preload notifications for state tests.
+    pub fn from_channels_with_preloads(
+        commands: SyncSender<WorkerRequest>,
+        preloads: Option<SyncSender<(u64, String, String)>>,
+        events: Receiver<WorkerResult>,
+    ) -> Self {
         Self {
             commands: Some(commands),
-            preloads: None,
+            preloads,
             downloads: None,
             events,
             latest: Arc::new(AtomicU64::new(0)),
@@ -393,10 +401,16 @@ impl WorkerHandle {
                         WorkerCommand::ClearCache => {
                             cached = None;
                             while preload_rx.try_recv().is_ok() {}
+                            if cache_path.is_some() && disk.is_none() {
+                                disk = cache_path.as_deref().and_then(ReaderCache::open);
+                            }
                             match &disk {
                                 Some(db) if db.clear().is_ok() => Ok(WorkerEvent::CacheCleared),
                                 None if cache_path.is_none() => Ok(WorkerEvent::CacheCleared),
-                                _ => Err((Stage::Cache, WorkerError::Cache)),
+                                _ => {
+                                    disk = None;
+                                    Err((Stage::Cache, WorkerError::Cache))
+                                }
                             }
                         }
                         WorkerCommand::LoadRank { category_id, kind } => backend
@@ -1461,6 +1475,78 @@ mod tests {
             .unwrap();
         assert!(
             matches!(worker.recv_timeout(Duration::from_secs(3)).unwrap().event,WorkerEvent::BookLoaded{chapters,..} if chapters.len()==2)
+        );
+    }
+
+    #[test]
+    fn clear_cache_reopens_repaired_database_handle_on_retry() {
+        struct Inert;
+        impl Backend for Inert {
+            fn load_book(
+                &mut self,
+                _: &str,
+                _: &dyn Fn(WorkerEvent),
+            ) -> Outcome<(Book, Vec<ChapterItem>)> {
+                Err((Stage::Detail, WorkerError::Unavailable))
+            }
+            fn load_chapter(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &dyn Fn(WorkerEvent),
+            ) -> Outcome<String> {
+                Err((Stage::Chapter, WorkerError::Unavailable))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let blocked_path = dir.path().join("unopenable-clear.sqlite");
+        let db = rusqlite::Connection::open(&blocked_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE reading_v1(book TEXT,item TEXT,payload BLOB,PRIMARY KEY(book,item));
+             INSERT INTO reading_v1 VALUES ('100','10',CAST('临时正文' AS BLOB));",
+        )
+        .unwrap();
+        drop(db);
+
+        let worker = WorkerHandle::spawn_with_cache(|| Inert, || {}, Some(blocked_path.clone()));
+        worker
+            .enqueue(WorkerRequest {
+                generation: 1,
+                command: WorkerCommand::ClearCache,
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            worker.recv_timeout(Duration::from_secs(3)).unwrap().event,
+            WorkerEvent::Failed {
+                stage: Stage::Cache,
+                ..
+            }
+        ));
+        {
+            let db = rusqlite::Connection::open(&blocked_path).unwrap();
+            db.execute_batch("ALTER TABLE reading_v1 ADD COLUMN touched INTEGER DEFAULT 0;")
+                .unwrap();
+        }
+        worker
+            .enqueue(WorkerRequest {
+                generation: 2,
+                command: WorkerCommand::ClearCache,
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                worker.recv_timeout(Duration::from_secs(3)).unwrap().event,
+                WorkerEvent::CacheCleared
+            ),
+            "repaired cache must reopen and clear on retry"
+        );
+        assert!(
+            ReaderCache::open(&blocked_path)
+                .unwrap()
+                .chapter("100", "10")
+                .is_none()
         );
     }
 

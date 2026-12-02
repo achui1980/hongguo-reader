@@ -26,6 +26,7 @@ export type ReadingSettings = {
   text_width: number;
   paragraph_gap: number;
   night: boolean;
+  preload: boolean;
 };
 
 export type LocalChapter = {
@@ -44,6 +45,7 @@ export const defaultReadingSettings: ReadingSettings = {
   text_width: 720,
   paragraph_gap: 12,
   night: false,
+  preload: true,
 };
 
 export async function readShelf() {
@@ -57,8 +59,8 @@ export function savePosition(bookId: string, position: Position) {
 
 export function saveSettings(settings: ReadingSettings) {
   // Shelf responses also include legacy preferences: send only this command's contract.
-  const { font_size, line_height, text_width, paragraph_gap, night } = settings;
-  return invoke<void>("save_reading_settings", { settings: { font_size, line_height, text_width, paragraph_gap, night } });
+  const { font_size, line_height, text_width, paragraph_gap, night, preload } = settings;
+  return invoke<void>("save_reading_settings", { settings: { font_size, line_height, text_width, paragraph_gap, night, preload } });
 }
 
 export function readChapter(bookId: string, chapterId?: string) {

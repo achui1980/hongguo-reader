@@ -56,6 +56,10 @@ export function checkOnlineUpdates(bookId: string) {
   return invoke<{ book_id: string; unread: number; unread_ids: string[]; baseline: boolean }>("check_online_updates", { bookId });
 }
 
+export function clearOnlineCache() {
+  return invoke<void>("clear_online_cache");
+}
+
 export type DiscoveryQuery = { category_id: number; completed: boolean; hot: boolean; offset: number };
 export type DiscoveryPage = { query: DiscoveryQuery; books: OnlineCard[]; next_offset: number; has_more: boolean };
 export type DiscoveryProgress = { query: DiscoveryQuery; books: OnlineCard[]; completed: number; total: number };
