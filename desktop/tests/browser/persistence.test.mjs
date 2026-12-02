@@ -63,6 +63,65 @@ test("rankings retain category/order and source position, retry errors and ignor
   } finally { await context.close(); }
 });
 
+test("shelf refresh establishes baseline, retries failure and clears only the read chapter", async () => {
+  const { page,context,errors } = await fixture();
+  try {
+    await page.evaluate(() => {
+      window.fixture.books.push({ id:"100", title:"更新验收",author:"作者",pinned:true,origin:"hongguo",position:{item_id:"10",chapter_title:"旧章",scroll:1800,text_anchor:null} });
+      localStorage.setItem("fixture",JSON.stringify(window.fixture));
+    });
+    await page.reload();
+    const check = page.getByRole("button",{name:"检查《更新验收》更新",exact:true});
+    await check.waitFor();
+    assert.equal(await page.getByRole("button",{name:"检查《测试手记》更新",exact:true}).count(),0);
+    const position = await page.evaluate(() => structuredClone(window.fixture.books.find((b) => b.id === "100").position));
+    await page.evaluate(() => { window.failUpdates = true; });
+    await check.click();
+    await page.getByRole("alert").filter({hasText:"fixture update failed"}).waitFor();
+    await page.evaluate(() => { window.failUpdates = false;window.pauseUpdates = true; });
+    await page.getByRole("button",{name:"重试检查更新",exact:true}).click();
+    await page.waitForFunction(() => window.updateJobs.length === 1);
+    assert.equal(await check.isDisabled(),true);
+    await page.evaluate(() => { window.updateJobs[0]();window.pauseUpdates = false; });
+    await page.getByText("首次检查已建立目录基线。",{exact:true}).waitFor();
+    await check.click();
+    await page.getByText("新增 1 章未读",{exact:true}).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.fixture.books.find((b) => b.id === "100").position),position);
+    await page.reload();
+    await page.getByText("新增 1 章未读",{exact:true}).waitFor();
+    await page.setViewportSize({width:520,height:720});
+    assert.ok(await page.locator(".workspace").evaluate((el) => el.scrollWidth <= el.clientWidth));
+    await page.getByRole("button",{name:"继续阅读《更新验收》",exact:true}).click();
+    await page.getByRole("heading",{name:"第一章 雾起",exact:true}).waitFor();
+    await page.getByRole("button",{name:"下一章",exact:true}).click();
+    await page.getByRole("heading",{name:"第二章 归舟",exact:true}).waitFor();
+    await page.getByRole("navigation",{name:"主导航"}).getByRole("button",{name:"收藏",exact:true}).click();
+    assert.equal(await page.getByText("新增 1 章未读",{exact:true}).count(),0);
+    assert.deepEqual(errors,[]);
+  } finally { await context.close(); }
+});
+
+test("update retry also recovers a preceding failed progress save", async () => {
+  const { page,context,errors } = await fixture();
+  try {
+    await page.evaluate(() => { window.fixture.books.push({id:"100",title:"恢复验收",author:"作者",pinned:true,origin:"hongguo",position:null}); localStorage.setItem("fixture",JSON.stringify(window.fixture)); });
+    await page.reload();
+    await page.getByRole("button",{name:"开始阅读《恢复验收》",exact:true}).click();
+    await page.getByRole("heading",{name:"第一章 雾起",exact:true}).waitFor();
+    await page.evaluate(() => { window.failWrites = true; });
+    await page.locator(".workspace").evaluate((el) => {el.scrollTop=1800;el.dispatchEvent(new Event("scroll"));});
+    await page.getByRole("navigation",{name:"主导航"}).getByRole("button",{name:"收藏",exact:true}).click();
+    await page.getByRole("button",{name:"检查《恢复验收》更新",exact:true}).click();
+    await page.getByRole("button",{name:"重试检查更新",exact:true}).waitFor();
+    assert.equal(await page.evaluate(() => window.calls.filter((c) => c.command === "check_online_updates").length),0);
+    await page.evaluate(() => { window.failWrites = false; });
+    await page.getByRole("button",{name:"重试检查更新",exact:true}).click();
+    await page.getByText("首次检查已建立目录基线。",{exact:true}).waitFor();
+    assert.ok(await page.evaluate(() => window.fixture.books.find((b) => b.id === "100").position.scroll)>1000);
+    assert.deepEqual(errors,[]);
+  } finally { await context.close(); }
+});
+
 test("covers show image results or placeholders without blocking discovery", async () => {
   const { page, context, errors } = await fixture();
   try {
@@ -174,6 +233,9 @@ async function fixture(writable = true) {
     window.findJobs = [];
     window.failOnlineSearch = false;
     window.failOnlineBook = false;
+    window.failUpdates = false;
+    window.pauseUpdates = false;
+    window.updateJobs = [];
     window.pauseOnlineSearch = false;
     window.onlineSearchJobs = [];
     window.failBrowse = false;
@@ -299,6 +361,16 @@ async function fixture(writable = true) {
           book.cover_url = "https://example.com/cover.png";
           return { id: book.id, title: book.title, author: book.author, pinned: book.pinned, position: structuredClone(book.position), catalog: [{ id: "10", title: "第一章 雾起" }, { id: "11", title: "第二章 归舟" }], card: { id: book.id, title: book.title, author: book.author, description: "山雨欲来风满楼", status: "连载中", rating: "9.1 分", category: "悬疑", words: "320000", reads: "12000", cover_url: book.cover_url } };
         }
+        if (command === "check_online_updates") {
+          if (window.pauseUpdates) await new Promise((resolve) => window.updateJobs.push(resolve));
+          if (window.failUpdates) throw new Error("fixture update failed");
+          const book = window.fixture.books.find((item) => item.id === args.bookId);
+          const baseline = !book.catalog_ids;
+          book.catalog_ids = baseline ? ["10"] : ["10","11"];
+          book.unread_updates = baseline ? [] : ["11"];
+          localStorage.setItem("fixture",JSON.stringify(window.fixture));
+          return { book_id:book.id,baseline,unread:book.unread_updates.length,unread_ids:book.unread_updates };
+        }
         if (command === "online_pin") {
           const book = window.fixture.books.find((item) => item.id === args.bookId);
           book.pinned = args.pinned;
@@ -318,6 +390,7 @@ async function fixture(writable = true) {
             if (index >= 0) {
               const [book] = window.fixture.books.splice(index, 1);
               book.position = args.position;
+              book.unread_updates = (book.unread_updates ?? []).filter((id) => id !== args.position.item_id);
               window.fixture.books.unshift(book);
             }
           }

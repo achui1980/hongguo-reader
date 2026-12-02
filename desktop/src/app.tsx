@@ -11,7 +11,7 @@ import { HongguoDiscover } from "./HongguoDiscover";
 import { Bookmarks } from "./Bookmarks";
 import { BookCover } from "./BookCover";
 import { defaultReadingSettings, readChapter, readShelf, savePosition, saveSettings, type BookSource, type LocalChapter, type Position, type ReadingSettings, type ShelfBook } from "./local-library";
-import { readOnlineChapter, saveOnlinePosition } from "./online-library";
+import { checkOnlineUpdates, readOnlineChapter, saveOnlinePosition } from "./online-library";
 import { SaveQueue, type SaveState } from "./persistence";
 
 const scenes = [
@@ -28,6 +28,8 @@ export function App() {
   const [saveState, setSaveState] = useState<SaveState>({ pending: false });
   const [settings, setSettings] = useState(defaultReadingSettings);
   const [books, setBooks] = useState<ShelfBook[]>([]);
+  const [updates, setUpdates] = useState<{ bookId?: string; loading?: boolean; message?: string; error?: string }>({});
+  const checkingUpdates = useRef(false);
   const [shelfState, setShelfState] = useState<{ loading: boolean; error?: string }>({ loading: true });
   const [filter, setFilter] = useState("");
   const [collection, setCollection] = useState<"pinned" | "history">("pinned");
@@ -71,9 +73,23 @@ export function App() {
     saves.enqueue(`position:${bookId}`, () => online ? saveOnlinePosition(bookId, position) : savePosition(bookId, position));
     setBooks((books) => {
       const current = books.find((book) => book.id === bookId);
-      return current ? [{ ...current, position }, ...books.filter((book) => book.id !== bookId)] : books;
+      return current ? [{ ...current, position, unread_updates: current.unread_updates?.filter((id) => id !== position.item_id) }, ...books.filter((book) => book.id !== bookId)] : books;
     });
   }, [writable, saves]);
+
+  async function checkUpdates(bookId: string, retrySaves = false) {
+    if (checkingUpdates.current || !writable) return;
+    checkingUpdates.current = true;
+    setUpdates({ bookId, loading: true });
+    try {
+      flushSettings();
+      await (retrySaves ? saves.retry() : saves.flush());
+      const report = await checkOnlineUpdates(bookId);
+      setBooks((current) => current.map((book) => book.id === report.book_id ? { ...book, unread_updates: report.unread_ids } : book));
+      setUpdates({ bookId, message: report.baseline ? "首次检查已建立目录基线。" : "目录检查完成。" });
+    } catch (error) { setUpdates({ bookId, error: String(error) }); }
+    finally { checkingUpdates.current = false; }
+  }
 
   useEffect(() => {
     const capture = () => { reader.current?.capture(); flushSettings(); };
@@ -309,6 +325,9 @@ export function App() {
           <section className="empty-scene shelf">
             <p className="eyebrow">我的书架</p>
             <h1>我的收藏</h1>
+            {updates.loading && <p role="status">正在检查目录更新…</p>}
+            {updates.message && <p role="status">{updates.message}</p>}
+            {updates.error && <div><p role="alert">{updates.error}</p><Button onClick={() => void checkUpdates(updates.bookId!, true)}>重试检查更新</Button></div>}
             <div className="shelf-filters">
               <Button variant="ghost" aria-pressed={collection === "pinned"} onClick={() => setCollection("pinned")}>收藏</Button>
               <Button variant="ghost" aria-pressed={collection === "history"} onClick={() => setCollection("history")}>阅读历史</Button>
@@ -317,7 +336,7 @@ export function App() {
             {shelfState.loading ? <p role="status">正在读取书库…</p> : shelfState.error ? (
               <><p role="alert">{shelfState.error}</p><Button onClick={() => void loadShelf(!settingsInitialized.current)}>重试</Button></>
             ) : <Shelf books={books.filter((book) => (collection === "pinned" ? book.pinned : book.position) && `${book.title} ${book.author}`.toLowerCase().includes(filter.trim().toLowerCase()))}
-              onOpen={(book) => { setFindTarget(undefined); setRequest({ bookId: book.id, origin: book.origin ?? "local" }); setScene("reader"); }} />}
+              checking={!!updates.loading} onCheck={(book) => void checkUpdates(book.id)} onOpen={(book) => { setFindTarget(undefined); setRequest({ bookId: book.id, origin: book.origin ?? "local" }); setScene("reader"); }} />}
           </section>
         ) : null}
         <HongguoDiscover active={scene === "discover"} writable={writable} libraryError={shelfState.error} shelfBooks={books} onOpenCollection={() => setScene("collection")} onShelfChanged={() => void loadShelf(false)}
@@ -331,12 +350,13 @@ export function App() {
   );
 }
 
-function Shelf({ books, onOpen }: { books: ShelfBook[]; onOpen: (book: ShelfBook) => void }) {
+function Shelf({ books, onOpen, onCheck, checking }: { books: ShelfBook[]; onOpen: (book: ShelfBook) => void; onCheck: (book: ShelfBook) => void; checking: boolean }) {
   if (!books.length) return <p>没有符合条件的书籍。</p>;
   return <ul className="shelf-books">{books.map((book) => (
     <li key={book.id}>
       <BookCover bookId={book.id} title={book.title} coverUrl={book.cover_url} />
-      <div><h2>{book.title}</h2><p>{[book.origin === "hongguo" ? "红果" : "本地", book.author, book.position?.chapter_title].filter(Boolean).join(" · ")}</p></div>
+      <div><h2>{book.title}</h2><p>{[book.origin === "hongguo" ? "红果" : "本地", book.author, book.position?.chapter_title].filter(Boolean).join(" · ")}</p>{!!book.unread_updates?.length && <strong>新增 {book.unread_updates.length} 章未读</strong>}</div>
+      {book.origin === "hongguo" && <Button variant="ghost" disabled={checking} aria-label={`检查《${book.title}》更新`} onClick={() => onCheck(book)}>检查更新</Button>}
       <Button aria-label={`${book.position ? "继续阅读" : "开始阅读"}《${book.title}》`} onClick={() => onOpen(book)}>{book.position ? "继续阅读" : "开始阅读"}</Button>
     </li>
   ))}</ul>;

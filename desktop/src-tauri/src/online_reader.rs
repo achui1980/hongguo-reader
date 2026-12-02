@@ -17,12 +17,16 @@ use std::{
 pub mod discovery;
 #[path = "online_rankings.rs"]
 pub mod rankings;
+#[path = "online_updates.rs"]
+pub mod updates;
 
 const WORKER_TIMEOUT: Duration = Duration::from_secs(35);
 const MAX_CACHED_CHAPTERS: usize = 64;
 
 #[derive(Default)]
 pub struct OnlineSession {
+    // Covers fetch admission through disk/memory publication, not position saves.
+    catalog_transaction: Mutex<()>,
     worker: Mutex<Option<OnlineWorker>>,
     memory: Mutex<OnlineMemory>,
 }
@@ -156,12 +160,29 @@ impl OnlineWorker {
             book_id: book_id.into(),
         })? {
             WorkerEvent::BookLoaded { book, chapters } => {
+                validate_catalog(book_id, &book, &chapters)?;
                 self.active_book_id = Some(book.book_id.clone());
                 Ok((book, chapters))
             }
             _ => Err("在线书籍响应异常".into()),
         }
     }
+}
+
+fn validate_catalog(id: &str, book: &Book, chapters: &[ChapterItem]) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    if book.book_id != id
+        || book.title.trim().is_empty()
+        || book.author.trim().is_empty()
+        || chapters.iter().any(|item| {
+            item.title.trim().is_empty()
+                || !positive_id(&item.item_id)
+                || !seen.insert(item.item_id.as_str())
+        })
+    {
+        return Err("目录响应异常".into());
+    }
+    Ok(())
 }
 
 impl OnlineMemory {
@@ -284,25 +305,29 @@ fn upsert_online_book(
         }
     };
     if let Some(ids) = catalog_ids {
-        let entry = &mut books[index];
-        let known: HashSet<&str> = ids.iter().map(String::as_str).collect();
-        if let Some(previous) = entry["catalog_ids"].as_array().cloned() {
-            let previous: HashSet<&str> = previous.iter().filter_map(Value::as_str).collect();
-            let unread = ensure_array(entry, "unread_updates")?;
-            for id in ids {
-                if !previous.contains(id.as_str())
-                    && !unread.iter().any(|item| item.as_str() == Some(id))
-                {
-                    unread.push(json!(id));
-                }
-            }
-            unread.retain(|item| item.as_str().is_some_and(|id| known.contains(id)));
-        } else if let Some(unread) = entry["unread_updates"].as_array_mut() {
-            unread.retain(|item| item.as_str().is_some_and(|id| known.contains(id)));
-        }
-        entry["catalog_ids"] = json!(ids);
+        update_catalog(&mut books[index], ids)?;
     }
     Ok(index)
+}
+
+fn update_catalog(entry: &mut Value, ids: &[String]) -> Result<(), String> {
+    let known: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    if let Some(previous) = entry["catalog_ids"].as_array().cloned() {
+        let previous: HashSet<&str> = previous.iter().filter_map(Value::as_str).collect();
+        let unread = ensure_array(entry, "unread_updates")?;
+        for id in ids {
+            if !previous.contains(id.as_str())
+                && !unread.iter().any(|item| item.as_str() == Some(id))
+            {
+                unread.push(json!(id));
+            }
+        }
+        unread.retain(|item| item.as_str().is_some_and(|id| known.contains(id)));
+    } else if let Some(unread) = entry["unread_updates"].as_array_mut() {
+        unread.retain(|item| item.as_str().is_some_and(|id| known.contains(id)));
+    }
+    entry["catalog_ids"] = json!(ids);
+    Ok(())
 }
 
 impl PreviewLibrary {
@@ -400,6 +425,11 @@ impl PreviewLibrary {
     }
 
     pub fn online_book(&self, book_id: &str) -> Result<OnlineBookView, String> {
+        let _catalog_transaction = self
+            .online
+            .catalog_transaction
+            .lock()
+            .map_err(|_| "无法访问目录事务")?;
         if !positive_id(book_id) {
             return Err("无效的书籍编号".into());
         }
@@ -452,6 +482,11 @@ impl PreviewLibrary {
         book_id: &str,
         chapter_id: Option<&str>,
     ) -> Result<ReaderChapter, String> {
+        let _catalog_transaction = self
+            .online
+            .catalog_transaction
+            .lock()
+            .map_err(|_| "无法访问目录事务")?;
         if !positive_id(book_id) {
             return Err("无效的书籍编号".into());
         }

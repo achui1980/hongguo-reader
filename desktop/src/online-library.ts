@@ -52,6 +52,10 @@ export function saveOnlinePosition(bookId: string, position: Position) {
   return invoke<void>("save_online_position", { bookId, position });
 }
 
+export function checkOnlineUpdates(bookId: string) {
+  return invoke<{ book_id: string; unread: number; unread_ids: string[]; baseline: boolean }>("check_online_updates", { bookId });
+}
+
 export type DiscoveryQuery = { category_id: number; completed: boolean; hot: boolean; offset: number };
 export type DiscoveryPage = { query: DiscoveryQuery; books: OnlineCard[]; next_offset: number; has_more: boolean };
 export type DiscoveryCategory = { id: number; label: string };

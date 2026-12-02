@@ -123,7 +123,7 @@ impl fmt::Display for WorkerError {
             }
             Self::Unavailable => f.write_str("Background reader is unavailable"),
             Self::Busy => f.write_str("Background reader queue is full; try again"),
-            Self::Cache => f.write_str("无法清理阅读缓存"),
+            Self::Cache => f.write_str("无法保存或清理阅读缓存"),
         }
     }
 }
@@ -426,9 +426,17 @@ impl WorkerHandle {
                             stored
                                 .map(Ok)
                                 .unwrap_or_else(|| {
+                                    if refresh && cache_path.is_some() && disk.is_none() {
+                                        disk = cache_path.as_deref().and_then(ReaderCache::open);
+                                        if disk.is_none() {
+                                            return Err((Stage::Cache, WorkerError::Cache));
+                                        }
+                                    }
                                     let loaded = backend.load_book(&book_id, &emit);
                                     if let (Ok((b, c)), Some(db)) = (&loaded, &mut disk) {
-                                        db.put_book(b, c);
+                                        if !db.put_book(b, c) && refresh {
+                                            return Err((Stage::Cache, WorkerError::Cache));
+                                        }
                                     }
                                     loaded
                                 })
@@ -1160,6 +1168,179 @@ mod tests {
         .unwrap();
         assert_eq!(config.root, dir.path());
         assert_eq!(config.signer.args[1], jar.as_os_str());
+    }
+
+    #[test]
+    fn refresh_does_not_report_success_when_old_disk_catalog_cannot_be_replaced() {
+        struct Source;
+        impl Backend for Source {
+            fn load_book(
+                &mut self,
+                id: &str,
+                _: &dyn Fn(WorkerEvent),
+            ) -> Outcome<(Book, Vec<ChapterItem>)> {
+                Ok((
+                    Book {
+                        book_id: id.into(),
+                        title: "书".into(),
+                        author: "作者".into(),
+                    },
+                    ["10", "11"]
+                        .into_iter()
+                        .map(|id| ChapterItem {
+                            item_id: id.into(),
+                            title: id.into(),
+                            chapter_index: 0,
+                        })
+                        .collect(),
+                ))
+            }
+            fn load_chapter(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &dyn Fn(WorkerEvent),
+            ) -> Outcome<String> {
+                Ok("正文".into())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reader-cache.sqlite");
+        let book = Book {
+            book_id: "100".into(),
+            title: "旧书".into(),
+            author: "作者".into(),
+        };
+        {
+            let mut cache = ReaderCache::open(&path).unwrap();
+            cache.put_book(
+                &book,
+                &[ChapterItem {
+                    item_id: "10".into(),
+                    title: "旧章".into(),
+                    chapter_index: 0,
+                }],
+            );
+        }
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch("CREATE TRIGGER deny_catalog BEFORE INSERT ON reading_v1 WHEN NEW.item = '' BEGIN SELECT RAISE(FAIL,'fixture write failed'); END;").unwrap();
+        }
+        let worker = WorkerHandle::spawn_with_cache(|| Source, || {}, Some(path.clone()));
+        worker
+            .enqueue(WorkerRequest {
+                generation: 1,
+                command: WorkerCommand::RefreshBook {
+                    book_id: "100".into(),
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                worker.recv_timeout(Duration::from_secs(3)).unwrap().event,
+                WorkerEvent::Failed {
+                    stage: Stage::Cache,
+                    ..
+                }
+            ),
+            "failed cache publication must not report refreshed catalog success"
+        );
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch("DROP TRIGGER deny_catalog;").unwrap();
+        }
+        worker
+            .enqueue(WorkerRequest {
+                generation: 2,
+                command: WorkerCommand::RefreshBook {
+                    book_id: "100".into(),
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(
+            matches!(worker.recv_timeout(Duration::from_secs(3)).unwrap().event,WorkerEvent::BookLoaded{chapters,..} if chapters.len()==2)
+        );
+
+        // An unavailable handle can still hide an existing catalog. Make cache
+        // initialization fail without dropping its old book row, then recover it.
+        let blocked_path = dir.path().join("unopenable.sqlite");
+        let db = rusqlite::Connection::open(&blocked_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE reading_v1(book TEXT,item TEXT,payload BLOB,PRIMARY KEY(book,item));",
+        )
+        .unwrap();
+        let old = serde_json::to_vec(&(
+            book,
+            vec![ChapterItem {
+                item_id: "10".into(),
+                title: "旧章".into(),
+                chapter_index: 0,
+            }],
+        ))
+        .unwrap();
+        db.execute("INSERT INTO reading_v1 VALUES ('100','',?1)", [old])
+            .unwrap();
+        drop(db);
+        let worker = WorkerHandle::spawn_with_cache(|| Source, || {}, Some(blocked_path.clone()));
+        worker
+            .enqueue(WorkerRequest {
+                generation: 1,
+                command: WorkerCommand::RefreshBook {
+                    book_id: "100".into(),
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                worker.recv_timeout(Duration::from_secs(3)).unwrap().event,
+                WorkerEvent::Failed {
+                    stage: Stage::Cache,
+                    ..
+                }
+            ),
+            "unavailable cache handle must not permit false refresh success"
+        );
+        {
+            let db = rusqlite::Connection::open(&blocked_path).unwrap();
+            db.execute_batch("ALTER TABLE reading_v1 ADD COLUMN touched INTEGER DEFAULT 0;")
+                .unwrap();
+        }
+        worker
+            .enqueue(WorkerRequest {
+                generation: 2,
+                command: WorkerCommand::RefreshBook {
+                    book_id: "100".into(),
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(
+            matches!(worker.recv_timeout(Duration::from_secs(3)).unwrap().event,WorkerEvent::BookLoaded{chapters,..} if chapters.len()==2)
+        );
+        assert_eq!(
+            ReaderCache::open(&blocked_path)
+                .unwrap()
+                .book("100")
+                .unwrap()
+                .1
+                .len(),
+            2
+        );
+        worker
+            .enqueue(WorkerRequest {
+                generation: 3,
+                command: WorkerCommand::LoadBook {
+                    book_id: "100".into(),
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(
+            matches!(worker.recv_timeout(Duration::from_secs(3)).unwrap().event,WorkerEvent::BookLoaded{chapters,..} if chapters.len()==2)
+        );
     }
 
     #[test]

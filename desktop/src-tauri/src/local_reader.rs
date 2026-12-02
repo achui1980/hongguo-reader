@@ -209,6 +209,7 @@ pub struct ReadingPreferences {
 
 #[derive(Serialize)]
 pub struct ShelfBook {
+    pub(super) unread_updates: Vec<String>,
     pub(super) cover_url: String,
     pub(super) id: String,
     pub(super) title: String,
@@ -371,6 +372,7 @@ impl PreviewLibrary {
             .books
             .into_iter()
             .map(|saved| ShelfBook {
+                unread_updates: saved.unread_updates,
                 cover_url: saved
                     .listing
                     .as_ref()

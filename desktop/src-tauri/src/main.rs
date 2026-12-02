@@ -47,6 +47,7 @@ fn main() {
             online_reader::online_book,
             online_reader::online_chapter,
             online_reader::online_pin,
+            online_reader::updates::check_online_updates,
             online_reader::save_online_position
         ])
         .run(tauri::generate_context!())
