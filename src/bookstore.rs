@@ -146,6 +146,20 @@ pub struct AllBrowse {
     last_continuation: Option<(BrowseQuery, BrowsePage)>,
 }
 impl AllBrowse {
+    /// Same interleaving for provisional snapshots and the committed final page.
+    pub fn preview(pages: &[BrowsePage]) -> Vec<ListingBook> {
+        let mut books: Vec<ListingBook> = Vec::new();
+        for index in 0..8 {
+            for page in pages {
+                if let Some(book) = page.books.get(index) {
+                    if !books.iter().any(|b| b.book.book_id == book.book.book_id) {
+                        books.push(book.clone());
+                    }
+                }
+            }
+        }
+        books
+    }
     /// Recover the last committed continuation when delivery was interrupted.
     pub fn replay(&self, query: &BrowseQuery) -> Option<BrowsePage> {
         self.last_continuation
@@ -190,17 +204,7 @@ impl AllBrowse {
         for (request, page) in requests.iter().zip(&pages) {
             page.validate(request)?;
         }
-        let mut books: Vec<ListingBook> = Vec::new();
-        // Interleave categories so the first screen is genuinely cross-category.
-        for index in 0..8 {
-            for page in &pages {
-                if let Some(book) = page.books.get(index) {
-                    if !books.iter().any(|b| b.book.book_id == book.book.book_id) {
-                        books.push(book.clone());
-                    }
-                }
-            }
-        }
+        let books = Self::preview(&pages);
         let next: Vec<_> = requests
             .into_iter()
             .zip(pages)

@@ -113,6 +113,16 @@ impl OnlineWorker {
         command: WorkerCommand,
         timeout: Duration,
     ) -> Result<WorkerEvent, String> {
+        self.request_stream(command, timeout, &|_| Ok(()))
+    }
+
+    fn request_stream(
+        &mut self,
+        command: WorkerCommand,
+        timeout: Duration,
+        progress: &dyn Fn(WorkerEvent) -> Result<(), String>,
+    ) -> Result<WorkerEvent, String> {
+        let aggregate = matches!(&command,WorkerCommand::Browse {query} if query.category_id==0);
         self.generation = self.generation.saturating_add(1);
         let generation = self.generation;
         while self.worker.try_recv().is_ok() {}
@@ -123,7 +133,14 @@ impl OnlineWorker {
                 retry_target: None,
             })
             .map_err(|error| error.to_string())?;
-        let deadline = Instant::now() + timeout;
+        let mut deadline = Instant::now() + timeout;
+        let absolute_deadline = Instant::now()
+            + timeout
+                * if aggregate {
+                    hongguo_reader_demo::bookstore::CATEGORIES.len() as u32 + 1
+                } else {
+                    1
+                };
         loop {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
@@ -146,6 +163,21 @@ impl OnlineWorker {
             }
             match result.event {
                 WorkerEvent::Progress { .. } => continue,
+                event @ WorkerEvent::BrowsePartial { .. } => {
+                    if let Err(error) = progress(event) {
+                        self.generation = generation.saturating_add(1);
+                        self.worker.invalidate(self.generation);
+                        // An emitter can already be blocked in send after its
+                        // generation check. Emptying the bounded queue releases
+                        // it; subsequent old-generation emissions are suppressed.
+                        while self.worker.try_recv().is_ok() {}
+                        return Err(error);
+                    }
+                    if aggregate {
+                        deadline = (Instant::now() + timeout).min(absolute_deadline);
+                    }
+                    continue;
+                }
                 WorkerEvent::Failed { stage, message } => {
                     return Err(format!("{}: {message}", stage.label()));
                 }

@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, Channel } from "@tauri-apps/api/core";
 import type { LocalChapter, Position } from "./local-library";
 
 export type OnlineCard = {
@@ -58,14 +58,24 @@ export function checkOnlineUpdates(bookId: string) {
 
 export type DiscoveryQuery = { category_id: number; completed: boolean; hot: boolean; offset: number };
 export type DiscoveryPage = { query: DiscoveryQuery; books: OnlineCard[]; next_offset: number; has_more: boolean };
+export type DiscoveryProgress = { query: DiscoveryQuery; books: OnlineCard[]; completed: number; total: number };
 export type DiscoveryCategory = { id: number; label: string };
 export type TrendGroup = { title: string; entries: { keyword: string; heat: string }[] };
 
 export function discoveryOptions() {
   return invoke<DiscoveryCategory[]>("online_discovery_options");
 }
-export function browseOnlineBooks(query: DiscoveryQuery) {
-  return invoke<DiscoveryPage>("online_browse", { query });
+export async function browseOnlineBooks(query: DiscoveryQuery, progress?: (page: DiscoveryProgress) => void) {
+  const onProgress = new Channel<DiscoveryProgress>();
+  onProgress.onmessage = progress ?? (() => {});
+  try { return await invoke<DiscoveryPage>("online_browse", { query, onProgress }); }
+  finally {
+    onProgress.onmessage = () => {};
+    // Channel has no public dispose API. Its native end event normally unregisters
+    // this callback, but pre-dispatch rejection has no Rust Channel to send one.
+    const internals = (window as unknown as { __TAURI_INTERNALS__?: { unregisterCallback?: (id: number) => void } }).__TAURI_INTERNALS__;
+    internals?.unregisterCallback?.(onProgress.id);
+  }
 }
 export function readOnlineTrends() {
   return invoke<TrendGroup[]>("online_trends");

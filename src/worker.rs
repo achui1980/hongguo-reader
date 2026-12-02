@@ -143,6 +143,12 @@ pub enum WorkerEvent {
         query: BrowseQuery,
         page: BrowsePage,
     },
+    BrowsePartial {
+        query: BrowseQuery,
+        books: Vec<crate::bookstore::ListingBook>,
+        completed: usize,
+        total: usize,
+    },
     BookLoaded {
         book: Book,
         chapters: Vec<ChapterItem>,
@@ -612,6 +618,119 @@ struct Session {
     keys: KeyStore,
     all_browse: crate::bookstore::AllBrowse,
 }
+fn collect_browse_pages(
+    query: &BrowseQuery,
+    requests: &[BrowseQuery],
+    mut fetch: impl FnMut(&BrowseQuery) -> Outcome<BrowsePage>,
+    progress: &dyn Fn(WorkerEvent),
+) -> Outcome<Vec<BrowsePage>> {
+    let mut pages = Vec::new();
+    for request in requests {
+        let page = fetch(request)?;
+        page.validate(request)
+            .map_err(|error| (Stage::Browse, WorkerError::Api(error)))?;
+        pages.push(page);
+        progress(WorkerEvent::BrowsePartial {
+            query: query.clone(),
+            books: crate::bookstore::AllBrowse::preview(&pages),
+            completed: pages.len(),
+            total: requests.len(),
+        });
+    }
+    Ok(pages)
+}
+
+#[cfg(test)]
+mod progressive_browse_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn final_partial_uses_the_original_interleaving_and_does_not_advance_token_until_commit() {
+        let mut all = crate::bookstore::AllBrowse::default();
+        let query = BrowseQuery::default();
+        let requests = all.requests(&query).unwrap();
+        let last = RefCell::new(Vec::new());
+        let pages = collect_browse_pages(&query,&requests,|request| {
+            let books = [request.category_id.to_string(),"9999".into()].into_iter().map(|id| serde_json::from_value(serde_json::json!({"book_id":id,"book_name":"分类小说","author":"作者","genre_type":"0"})).unwrap()).collect();
+            Ok(BrowsePage {books,offset:8,has_more:true})
+        }, &|event| {
+            if let WorkerEvent::BrowsePartial {books,..}=event { *last.borrow_mut()=books.into_iter().map(|item|item.book.book_id).collect(); }
+        }).unwrap();
+        assert!(
+            all.requests(&BrowseQuery {
+                offset: 1,
+                ..query.clone()
+            })
+            .is_err()
+        );
+        let page = all.apply(&query, pages).unwrap();
+        assert_eq!(
+            *last.borrow(),
+            page.books
+                .iter()
+                .map(|item| item.book.book_id.clone())
+                .collect::<Vec<_>>()
+        );
+        let mut expected = requests
+            .iter()
+            .map(|request| request.category_id.to_string())
+            .collect::<Vec<_>>();
+        expected.push("9999".into());
+        assert_eq!(*last.borrow(), expected);
+        assert_eq!(
+            all.requests(&BrowseQuery {
+                offset: page.offset,
+                ..query
+            })
+            .unwrap()
+            .len(),
+            requests.len()
+        );
+    }
+
+    #[test]
+    fn first_category_is_visible_before_second_returns_and_partial_work_does_not_commit_cursor() {
+        let all = crate::bookstore::AllBrowse::default();
+        let query = BrowseQuery::default();
+        let requests = all.requests(&query).unwrap();
+        let partials = RefCell::new(Vec::new());
+        let mut fetched = 0;
+        let result = collect_browse_pages(
+            &query,
+            &requests,
+            |_| {
+                fetched += 1;
+                if fetched == 2 {
+                    assert_eq!(
+                        partials.borrow().len(),
+                        1,
+                        "first books must be visible before the next category finishes"
+                    );
+                    return Err((Stage::Browse, WorkerError::Unavailable));
+                }
+                Ok(BrowsePage { books:vec![serde_json::from_value(serde_json::json!({"book_id":"101","book_name":"首批","author":"作者","genre_type":"0"})).unwrap()], offset:8, has_more:true })
+            },
+            &|event| {
+                if let WorkerEvent::BrowsePartial {
+                    query: returned,
+                    books,
+                    completed,
+                    total,
+                } = event
+                {
+                    assert_eq!(returned, query);
+                    assert_eq!((completed, total), (1, requests.len()));
+                    assert_eq!(books[0].book.book_id, "101");
+                    partials.borrow_mut().push(books);
+                }
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(all.requests(&query).unwrap(), requests);
+        assert!(all.requests(&BrowseQuery { offset: 1, ..query }).is_err());
+    }
+}
 impl LiveBackend {
     fn register_once(
         &mut self,
@@ -955,10 +1074,12 @@ impl Backend for LiveBackend {
                 .all_browse
                 .requests(query)
                 .map_err(|e| (Stage::Browse, WorkerError::Api(e)))?;
-            let mut pages = Vec::new();
-            for request in requests {
-                pages.push(self.browse(&request, progress)?);
-            }
+            let pages = collect_browse_pages(
+                query,
+                &requests,
+                |request| self.browse(request, progress),
+                progress,
+            )?;
             return self
                 .session
                 .as_mut()

@@ -5,11 +5,72 @@ import { createServer } from "vite";
 import { chromium } from "playwright";
 
 let server, browser, url;
+test("aggregate books render before completion, partial failure retries and final pages replace provisional ordering", async()=>{
+  const {page,context,errors}=await fixture();
+  try {
+    await page.goto(url);
+    await page.evaluate(()=>{window.pauseBrowse=true;});
+    await page.getByRole("navigation",{name:"主导航"}).getByRole("button",{name:"发现",exact:true}).click();
+    await page.getByRole("button",{name:"书城",exact:true}).click();
+    await page.waitForFunction(()=>window.browseJobs.length===1);
+    await page.evaluate(()=>window.browseJobs[0].progress({books:[{id:"300",title:"首批已可见",author:"作者"}],completed:1,total:11}));
+    await page.waitForTimeout(80);
+    assert.equal(await page.getByRole("heading",{name:"首批已可见",exact:true}).count(),1,"first books must appear while aggregate IPC is still pending");
+    await page.getByText("正在汇总分类 1/11…",{exact:true}).waitFor();
+    assert.equal(await page.getByRole("button",{name:"加载更多书籍",exact:true}).count(),0);
+    await page.evaluate(()=>window.browseJobs[0].fail());
+    await page.getByText("汇总未完成，当前书籍仅为部分结果。",{exact:true}).waitFor();
+    await page.getByRole("button",{name:"重试书城",exact:true}).click();
+    await page.waitForFunction(()=>window.browseJobs.length===2);
+    await page.evaluate(()=>{window.browseJobs[0].progress({books:[{id:"999",title:"旧请求迟到",author:"作者"}],completed:2,total:11});window.browseJobs[1].progress({books:[{id:"300",title:"重新汇总",author:"作者"}],completed:1,total:11});});
+    await page.getByRole("heading",{name:"重新汇总",exact:true}).waitFor();
+    assert.equal(await page.getByRole("heading",{name:"旧请求迟到",exact:true}).count(),0);
+    await page.evaluate(()=>window.browseJobs[1]());
+    await page.getByRole("heading",{name:"书城首卷",exact:true}).waitFor();
+    assert.equal(await page.getByRole("heading",{name:"重新汇总",exact:true}).count(),0);
+    await page.getByRole("button",{name:"加载更多书籍",exact:true}).click();
+    await page.waitForFunction(()=>window.browseJobs.length===3);
+    await page.evaluate(()=>window.browseJobs[2].progress({books:[{id:"100",title:"重复首卷",author:"作者"},{id:"300",title:"续页暂存",author:"作者"}],completed:1,total:11}));
+    await page.getByRole("heading",{name:"续页暂存",exact:true}).waitFor();
+    assert.equal(await page.getByRole("heading",{name:"书城首卷",exact:true}).count(),1);
+    await page.evaluate(()=>window.browseJobs[2].fail());
+    await page.getByText("汇总未完成，当前书籍仅为部分结果。",{exact:true}).waitFor();
+    await page.evaluate(()=>{window.failBrowse=true;});
+    await page.getByRole("button",{name:"重试书城",exact:true}).click();
+    await page.getByText("Error: fixture browse failed",{exact:true}).waitFor();
+    assert.equal(await page.getByRole("heading",{name:"续页暂存",exact:true}).count(),0,"retry must restore committed books if it fails before another partial");
+    await page.evaluate(()=>{window.failBrowse=false;});
+    await page.getByRole("button",{name:"重试书城",exact:true}).click();
+    await page.waitForFunction(()=>window.browseJobs.length===4);
+    await page.evaluate(()=>{window.browseJobs[3].progress({books:[{id:"300",title:"续页重新暂存",author:"作者"}],completed:1,total:11});window.browseJobs[3]();});
+    await page.getByRole("heading",{name:"书城次卷",exact:true}).waitFor();
+    assert.equal(await page.getByRole("heading",{name:"续页暂存",exact:true}).count(),0);
+    await page.setViewportSize({width:520,height:720});
+    assert.ok(await page.locator(".workspace").evaluate(el=>el.scrollWidth<=el.clientWidth));
+    assert.deepEqual(errors,[]);
+  } finally {await context.close();}
+});
 before(async () => {
   server = await createServer({ root: fileURLToPath(new URL("../..", import.meta.url)), server: { host: "127.0.0.1", port: 0 } });
   await server.listen();
   url = server.resolvedUrls.local[0];
   browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || "chrome" });
+});
+test("browse channel callbacks are released even when IPC rejects before native channel construction",async()=>{
+  const {page,context,errors}=await fixture();
+  try {
+    await page.goto(url);
+    await page.getByRole("navigation",{name:"主导航"}).getByRole("button",{name:"发现",exact:true}).click();
+    await page.evaluate(()=>{window.failBrowse=true;});
+    const baseline=await page.evaluate(()=>window.callbackCount());
+    await page.getByRole("button",{name:"书城",exact:true}).click();
+    await page.getByText("Error: fixture browse failed",{exact:true}).waitFor();
+    assert.equal(await page.evaluate(()=>window.callbackCount()),baseline);
+    await page.getByRole("button",{name:"重试书城",exact:true}).click();
+    await page.waitForTimeout(60);
+    assert.equal(await page.evaluate(()=>window.callbackCount()),baseline);
+    assert.deepEqual(errors,[]);
+  } finally {await context.close();}
 });
 after(async () => { await browser?.close(); await server?.close(); });
 
@@ -256,6 +317,7 @@ async function fixture(writable = true) {
     window.releaseWrites = () => { window.pauseWrites = false; window.blockedWrites.splice(0).forEach((resolve) => resolve()); };
     window.destroyed = false;
     const callbacks = new Map(), listeners = new Map();
+    window.callbackCount=()=>callbacks.size;
     let callbackId = 0;
     window.triggerClose = async () => {
       for (const [id, handler] of [...listeners]) await callbacks.get(handler)?.({ event: "tauri://close-requested", id, payload: null });
@@ -265,6 +327,7 @@ async function fixture(writable = true) {
     window.__TAURI_INTERNALS__ = {
       metadata: { currentWindow: { label: "main" } },
       transformCallback: (callback) => { callbacks.set(++callbackId, callback); return callbackId; },
+      unregisterCallback: (id) => callbacks.delete(id),
       invoke: async (command, args) => {
         window.calls.push({ command, args });
         if (command === "plugin:event|listen") { listeners.set(args.handler, args.handler); return args.handler; }
@@ -343,7 +406,13 @@ async function fixture(writable = true) {
           const result = { query, books: query.offset ? [card("100", "书城首卷"), card("200", "书城次卷")] : [card("100", `书城${query.category_id === 10 ? "悬疑" : query.category_id === 1 ? "都市" : "首卷"}`)], next_offset: query.offset + 8, has_more: query.offset === 0 };
           if (window.longBrowse) result.books = Array.from({ length: 30 }, (_, i) => card(String(100 + i), `书城第${i}卷`));
           if (window.coversEverywhere) for (const book of result.books) book.cover_url = "https://example.com/cover.png";
-          if (window.pauseBrowse) return new Promise((resolve) => window.browseJobs.push(() => resolve(result)));
+          if (window.pauseBrowse) return new Promise((resolve,reject) => {
+            const finish=()=>resolve(result);
+            let index=0;
+            finish.progress=(progress)=>{ if(args.onProgress) callbacks.get(args.onProgress.id)?.({index:index++,message:{query,...progress}}); };
+            finish.fail=()=>reject(new Error("fixture partial browse failed"));
+            window.browseJobs.push(finish);
+          });
           return result;
         }
         if (command === "online_trends") {

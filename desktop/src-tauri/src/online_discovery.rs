@@ -18,6 +18,13 @@ pub struct DiscoveryPage {
     next_offset: u64,
     has_more: bool,
 }
+#[derive(Serialize)]
+pub struct DiscoveryProgress {
+    query: DiscoveryQuery,
+    books: Vec<OnlineCard>,
+    completed: usize,
+    total: usize,
+}
 
 #[derive(Serialize)]
 pub struct TrendGroup {
@@ -46,7 +53,16 @@ pub fn online_discovery_options() -> Vec<DiscoveryCategory> {
 }
 
 impl PreviewLibrary {
+    #[cfg(test)]
     pub fn online_browse(&self, input: DiscoveryQuery) -> Result<DiscoveryPage, String> {
+        self.online_browse_progress(input, &|_| Ok(()))
+    }
+
+    fn online_browse_progress(
+        &self,
+        input: DiscoveryQuery,
+        progress: &dyn Fn(DiscoveryProgress) -> Result<(), String>,
+    ) -> Result<DiscoveryPage, String> {
         let query = BrowseQuery {
             category_id: input.category_id,
             completed: input.completed,
@@ -57,10 +73,54 @@ impl PreviewLibrary {
         if query.offset >= 10_000 {
             return Err("已到达书城分页上限".into());
         }
+        let completed_so_far = std::cell::Cell::new(0);
         let event = self.with_online_worker_lock(|worker| {
-            worker.request(WorkerCommand::Browse {
-                query: query.clone(),
-            })
+            worker.request_stream(
+                WorkerCommand::Browse {
+                    query: query.clone(),
+                },
+                WORKER_TIMEOUT,
+                &|event| {
+                    let WorkerEvent::BrowsePartial {
+                        query: returned,
+                        books,
+                        completed,
+                        total,
+                    } = event
+                    else {
+                        return Ok(());
+                    };
+                    if query.category_id != 0
+                        || returned != query
+                        || completed <= completed_so_far.get()
+                        || completed > total
+                        || total > CATEGORIES.len()
+                        || books.len() > total * 8
+                        || books.iter().any(|item| !positive_id(&item.book.book_id))
+                    {
+                        return Err("书城汇总进度异常".into());
+                    }
+                    completed_so_far.set(completed);
+                    let cards = {
+                        let mut memory = self
+                            .online
+                            .memory
+                            .lock()
+                            .map_err(|_| "无法访问在线阅读会话")?;
+                        let cards = books.iter().map(card).collect();
+                        for item in books {
+                            memory.listings.insert(item.book.book_id.clone(), item);
+                        }
+                        cards
+                    };
+                    progress(DiscoveryProgress {
+                        query: input.clone(),
+                        books: cards,
+                        completed,
+                        total,
+                    })
+                },
+            )
         })?;
         let WorkerEvent::BrowseLoaded {
             query: returned,
@@ -121,11 +181,17 @@ impl PreviewLibrary {
 pub async fn online_browse(
     state: tauri::State<'_, Result<std::sync::Arc<PreviewLibrary>, String>>,
     query: DiscoveryQuery,
+    on_progress: tauri::ipc::Channel<DiscoveryProgress>,
 ) -> Result<DiscoveryPage, String> {
     let library = state.inner().clone()?;
-    tauri::async_runtime::spawn_blocking(move || library.online_browse(query))
-        .await
-        .map_err(|error| error.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        library.online_browse_progress(query, &|event| {
+            on_progress.send(event).map_err(|error| error.to_string())?;
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -141,6 +207,253 @@ pub async fn online_trends(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires isolated runtime assets and performs live aggregate discovery"]
+    fn live_aggregate_progress_arrives_before_completion() {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("QIDU_PREVIEW_LIBRARY_DIR").expect("isolated runtime copy"),
+        );
+        let root = root.canonicalize().unwrap();
+        assert_ne!(
+            hongguo_reader_demo::library::data_root().and_then(|path| path.canonicalize().ok()),
+            Some(root.clone())
+        );
+        if let Some(home) = std::env::var_os("HOME") {
+            assert_ne!(
+                std::path::PathBuf::from(home)
+                    .join("Library/Application Support/hongguo-reader-demo")
+                    .canonicalize()
+                    .ok(),
+                Some(root.clone())
+            );
+        }
+        let before = std::fs::read(root.join("library.json")).unwrap();
+        let library = PreviewLibrary::open(Some(&root), &[]).unwrap();
+        let started = Instant::now();
+        let first = std::cell::Cell::new(None);
+        let snapshots = std::cell::Cell::new(0);
+        let last_ids = std::cell::RefCell::new(Vec::new());
+        let page = library
+            .online_browse_progress(
+                DiscoveryQuery {
+                    category_id: 0,
+                    completed: false,
+                    hot: true,
+                    offset: 0,
+                },
+                &|snapshot| {
+                    if first.get().is_none() && !snapshot.books.is_empty() {
+                        first.set(Some(started.elapsed()));
+                    }
+                    snapshots.set(snapshots.get() + 1);
+                    *last_ids.borrow_mut() =
+                        snapshot.books.into_iter().map(|book| book.id).collect();
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let total = started.elapsed();
+        assert!(first.get().unwrap() < total);
+        assert!(snapshots.get() > 1);
+        assert_eq!(
+            *last_ids.borrow(),
+            page.books
+                .into_iter()
+                .map(|book| book.id)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(std::fs::read(root.join("library.json")).unwrap(), before);
+        println!(
+            "first_visible_ms={} complete_ms={} snapshots={}",
+            first.get().unwrap().as_millis(),
+            total.as_millis(),
+            snapshots.get()
+        );
+    }
+    #[test]
+    fn rejected_progress_abandons_its_generation_before_returning_to_the_caller() {
+        use hongguo_reader_demo::worker::{WorkerRequest, WorkerResult};
+        use std::{sync::mpsc, thread};
+        let (commands, requests) = mpsc::sync_channel::<WorkerRequest>(4);
+        let (results, events) = mpsc::sync_channel(4);
+        let mut worker = OnlineWorker::from_worker(WorkerHandle::from_channels(commands, events));
+        let query = BrowseQuery::default();
+        let server = thread::spawn(move || {
+            let request = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+            results
+                .send(WorkerResult {
+                    generation: request.generation,
+                    event: WorkerEvent::BrowsePartial {
+                        query,
+                        books: vec![],
+                        completed: 1,
+                        total: 11,
+                    },
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            worker
+                .request_stream(
+                    WorkerCommand::Browse {
+                        query: BrowseQuery::default()
+                    },
+                    Duration::from_secs(1),
+                    &|_| Err("consumer closed".into())
+                )
+                .err()
+                .as_deref(),
+            Some("consumer closed")
+        );
+        assert_eq!(
+            worker.generation, 2,
+            "a failed consumer must abandon the old request generation"
+        );
+        server.join().unwrap();
+    }
+    #[test]
+    fn rejected_slow_consumer_releases_an_already_blocked_event_sender() {
+        use hongguo_reader_demo::worker::{WorkerRequest, WorkerResult};
+        use std::{sync::mpsc, thread};
+        let (commands, requests) = mpsc::sync_channel::<WorkerRequest>(4);
+        let (results, events) = mpsc::sync_channel(8);
+        let (filled, ready) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        let mut worker = OnlineWorker::from_worker(WorkerHandle::from_channels(commands, events));
+        let server = thread::spawn(move || {
+            let request = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+            results
+                .send(WorkerResult {
+                    generation: request.generation,
+                    event: WorkerEvent::BrowsePartial {
+                        query: BrowseQuery::default(),
+                        books: vec![],
+                        completed: 1,
+                        total: 11,
+                    },
+                })
+                .unwrap();
+            for _ in 0..8 {
+                results
+                    .send(WorkerResult {
+                        generation: request.generation,
+                        event: WorkerEvent::Progress {
+                            stage: Stage::Browse,
+                        },
+                    })
+                    .unwrap();
+            }
+            filled.send(()).unwrap();
+            // This send has already passed the worker generation check and is
+            // blocked behind eight queued events when the consumer rejects.
+            if results
+                .send(WorkerResult {
+                    generation: request.generation,
+                    event: WorkerEvent::Progress {
+                        stage: Stage::Browse,
+                    },
+                })
+                .is_ok()
+            {
+                finished.send(()).unwrap();
+            }
+        });
+        let failure = worker.request_stream(
+            WorkerCommand::Browse {
+                query: BrowseQuery::default(),
+            },
+            Duration::from_secs(2),
+            &|_| {
+                ready.recv_timeout(Duration::from_secs(1)).unwrap();
+                Err("slow consumer rejected".into())
+            },
+        );
+        assert!(failure.is_err());
+        done.recv_timeout(Duration::from_millis(500))
+            .expect("blocked send must finish without another request or worker teardown");
+        server.join().unwrap();
+    }
+    #[test]
+    fn browse_progress_reaches_consumer_before_completion_without_saving_a_cursor() {
+        use hongguo_reader_demo::worker::{WorkerRequest, WorkerResult};
+        use std::{cell::RefCell, sync::mpsc, thread};
+        let dir = tempfile::tempdir().unwrap();
+        let library = PreviewLibrary::open(Some(dir.path()), &[]).unwrap();
+        let (commands, requests) = mpsc::sync_channel::<WorkerRequest>(4);
+        let (results, events) = mpsc::sync_channel(4);
+        *library.online.worker.lock().unwrap() = Some(OnlineWorker::from_worker(
+            WorkerHandle::from_channels(commands, events),
+        ));
+        let (release, released) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let req = requests.recv_timeout(Duration::from_secs(3)).unwrap();
+            let WorkerCommand::Browse { query } = req.command else {
+                panic!("browse")
+            };
+            let item = serde_json::from_value(
+                json!({"book_id":"101","book_name":"首批","author":"作者","genre_type":"0"}),
+            )
+            .unwrap();
+            results
+                .send(WorkerResult {
+                    generation: req.generation,
+                    event: WorkerEvent::BrowsePartial {
+                        query: query.clone(),
+                        books: vec![item],
+                        completed: 1,
+                        total: 11,
+                    },
+                })
+                .unwrap();
+            released
+                .recv_timeout(Duration::from_secs(2))
+                .expect("UI must receive partial before final event");
+            results
+                .send(WorkerResult {
+                    generation: req.generation,
+                    event: WorkerEvent::BrowseLoaded {
+                        query,
+                        page: BrowsePage {
+                            books: vec![],
+                            offset: 1,
+                            has_more: false,
+                        },
+                    },
+                })
+                .unwrap();
+        });
+        let seen = RefCell::new(Vec::new());
+        let page = library
+            .online_browse_progress(
+                DiscoveryQuery {
+                    category_id: 0,
+                    completed: false,
+                    hot: true,
+                    offset: 0,
+                },
+                &|progress| {
+                    assert_eq!((progress.completed, progress.total), (1, 11));
+                    assert_eq!(progress.books[0].id, "101");
+                    assert!(
+                        library
+                            .online
+                            .memory
+                            .lock()
+                            .unwrap()
+                            .listings
+                            .contains_key("101")
+                    );
+                    assert!(!dir.path().join("library.json").exists());
+                    seen.borrow_mut().push(progress.books.len());
+                    release.send(()).unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(seen.into_inner(), [1]);
+        assert!(page.books.is_empty());
+        server.join().unwrap();
+    }
     use hongguo_reader_demo::{
         bookstore::BrowsePage,
         worker::{Stage, WorkerError, WorkerResult},

@@ -1177,7 +1177,7 @@ impl ReaderApp {
             }
             match result.event {
                 // This command is currently consumed by the desktop discovery UI.
-                WorkerEvent::RankLoaded { .. } => {},
+                WorkerEvent::RankLoaded { .. } | WorkerEvent::BrowsePartial { .. } => {},
                 WorkerEvent::CacheCleared => {
                     if matches!(self.pending, Some(WorkerCommand::ClearCache)) {
                         self.loading = None;

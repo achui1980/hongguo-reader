@@ -12,7 +12,8 @@ export function HongguoBrowse({ active, writable, onDetail }: Props) {
   const [books, setBooks] = useState<OnlineCard[]>([]);
   const [nextOffset, setNextOffset] = useState(0);
   const [hasMore, setHasMore] = useState(false);
-  const [state, setState] = useState<{ busy?: boolean; error?: string; failedQuery?: DiscoveryQuery }>({});
+  const [state, setState] = useState<{ busy?: boolean; error?: string; failedQuery?: DiscoveryQuery; completed?: number; total?: number; partial?: boolean }>({});
+  const committedBooks = useRef<OnlineCard[]>([]);
   const initialized = useRef(false);
   const generation = useRef(0);
   const pending = useRef<{ request: DiscoveryQuery; version: number } | undefined>(undefined);
@@ -31,7 +32,8 @@ export function HongguoBrowse({ active, writable, onDetail }: Props) {
     if (!writable) return;
     const version = ++generation.current;
     setQuery({ ...request, offset: 0 });
-    if (!request.offset) { setBooks([]); setHasMore(false); setNextOffset(0); }
+    if (!request.offset) { committedBooks.current = []; setBooks([]); setHasMore(false); setNextOffset(0); }
+    else setBooks([...committedBooks.current]);
     setState({ busy: true });
     // Aggregate cursors are stateful: never dispatch competing filter jobs to
     // a non-FIFO backend mutex. Retain only the newest waiting selection.
@@ -49,19 +51,30 @@ export function HongguoBrowse({ active, writable, onDetail }: Props) {
             setCategories(options);
           }
           if (job.version !== generation.current) continue;
-          const page = await browseOnlineBooks(job.request);
-          if (job.version !== generation.current) continue;
-          setBooks((current) => {
-            const merged = job.request.offset > 0 ? [...current] : [];
-            const seen = new Set(merged.map((book) => book.id));
-            for (const book of page.books) if (!seen.has(book.id)) { seen.add(book.id); merged.push(book); }
+          const base = job.request.offset ? [...committedBooks.current] : [];
+          const merge = (incoming: OnlineCard[]) => {
+            const merged = [...base], seen = new Set(merged.map(book => book.id));
+            for (const book of incoming) if (!seen.has(book.id)) { seen.add(book.id); merged.push(book); }
             return merged;
+          };
+          let partial = false;
+          const page = await browseOnlineBooks(job.request, (snapshot) => {
+            if (job.version !== generation.current || (Object.keys(job.request) as (keyof DiscoveryQuery)[]).some(key => snapshot.query[key] !== job.request[key])) return;
+            partial = true;
+            setBooks(merge(snapshot.books));
+            setState({ busy: true, partial: true, completed: snapshot.completed, total: snapshot.total });
+          }).catch((error) => {
+            if (job.version === generation.current) setState({ error: String(error), failedQuery: job.request, partial });
+            throw error;
           });
+          if (job.version !== generation.current) continue;
+          committedBooks.current = merge(page.books);
+          setBooks(committedBooks.current);
           setNextOffset(page.next_offset);
           setHasMore(page.has_more);
           setState({});
         } catch (error) {
-          if (job.version === generation.current) setState({ error: String(error), failedQuery: job.request });
+          if (job.version === generation.current) setState(current => ({ ...current, busy: false, error: String(error), failedQuery: job.request }));
         }
       }
     } finally {
@@ -83,7 +96,8 @@ export function HongguoBrowse({ active, writable, onDetail }: Props) {
       </select></label>
     </div>
     {query.category_id === 0 && <p className="discover-meta">全部分类为本地聚合，不是全站排行榜。</p>}
-    {state.busy && <p role="status">正在加载书城…</p>}
+    {state.busy && <p role="status">{state.total ? `正在汇总分类 ${state.completed}/${state.total}…` : "正在加载书城…"}</p>}
+    {state.error && state.partial && <p role="status">汇总未完成，当前书籍仅为部分结果。</p>}
     {state.error && <div><p role="alert" className="save-error">{state.error}</p><Button onClick={() => void load(state.failedQuery ?? query)}>重试书城</Button></div>}
     {!state.busy && !state.error && !books.length && <p role="status">当前条件下暂无书籍。</p>}
     <ul className="shelf-books discover-books">{books.map((book) => <li key={book.id}>
