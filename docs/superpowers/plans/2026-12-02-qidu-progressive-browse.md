@@ -7,7 +7,7 @@
 - [x] 后端失败/通过测试：首个分类完成即通知；最后一个分类结束才提交完整分页游标；失败和重试不跳页。
 - [x] IPC/前端失败/通过测试：首批在请求结束前可见、汇总进度、最终排序、后续页不重复、旧响应忽略、失败明确标示不完整数据。
 - [x] 全量回归与独立审查；重建独立运行版，不改旧版启动路径和用户书库。
-- [ ] 提交并推送 qidu/new-ui，记录验证与限制。
+- [x] 提交并推送 qidu/new-ui，记录验证与限制。
 
 ## 实现与验证记录
 
@@ -18,3 +18,4 @@
 - 真实隔离副本验收：首批后端通知 6701ms，全部 22999ms，11 次快照；最后快照书籍顺序等于最终页。正式书库 SHA-256 未变，测试副本已删除。不是旧二进制与新 WebView 绘制耗时的严格对照，不能声称整个加载加速；浏览器模拟 IPC 验证实际首批 DOM 渲染，原生分批点击仍需人工验收。
 - 最终全量验证：根 Rust 200 通过/11 忽略，Tauri Rust 40 通过/3 忽略，前端单测 9 通过，浏览器 24 通过；TypeScript/Vite/Tauri debug/no-bundle 构建通过，格式与 diff 检查通过。独立复审确认全部发现已处理，无剩余阻断问题。
 - 独立产物 `desktop/src-tauri/target/standalone/qidu-desktop-preview` SHA-256：`dd127741fa45bac86b9d03aa0acbbe366e56e6b747d9a4fac35b79a6468e3f33`。无 Vite 原生启动验收在临时 HOME 中读取旧默认路径，显示测试书架且文件字节不变；仅终止本次自建测试进程。截图：`/private/var/folders/ty/lylqjp495yz68yv3l69vn5n00000gn/T/opencode/qidu-progress-final-7ecihkm2/startup.png`。未把启动截图当作原生分批 IPC 交互验收。
+- 功能提交 `f882f24`（`perf: display aggregate bookstore results progressively`）已推送 `qidu/new-ui`。保留原工作区及 `main`，不合并或改写其他分支。
