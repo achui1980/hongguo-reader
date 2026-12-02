@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { BookCover } from "./BookCover";
 import { Button } from "./components/ui/button";
 import { browseOnlineBooks, discoveryOptions, type DiscoveryCategory, type DiscoveryQuery, type OnlineCard } from "./online-library";
 
@@ -86,6 +87,7 @@ export function HongguoBrowse({ active, writable, onDetail }: Props) {
     {state.error && <div><p role="alert" className="save-error">{state.error}</p><Button onClick={() => void load(state.failedQuery ?? query)}>重试书城</Button></div>}
     {!state.busy && !state.error && !books.length && <p role="status">当前条件下暂无书籍。</p>}
     <ul className="shelf-books discover-books">{books.map((book) => <li key={book.id}>
+      <BookCover bookId={book.id} title={book.title} coverUrl={book.cover_url} />
       <div><h2>{book.title}</h2><p>{[book.author, book.category, book.status, book.rating].filter(Boolean).join(" · ")}</p>{book.description && <p className="discover-abstract">{book.description}</p>}</div>
       <Button aria-label={`查看《${book.title}》详情`} onClick={() => onDetail(book.id)}>详情</Button>
     </li>)}</ul>

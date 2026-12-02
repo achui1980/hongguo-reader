@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { BookCover } from "./BookCover";
 import { Button } from "./components/ui/button";
 import { discoveryOptions, readOnlineRankings, type DiscoveryCategory, type RankingQuery, type RankingView } from "./online-library";
 
@@ -50,6 +51,7 @@ export function HongguoRankings({ active, writable, onDetail }: { active: boolea
       <p className="discover-meta">榜单标称 {view.total} 项，本次展示 {view.books.length} 本小说。</p>
       {!view.books.length && <p role="status">该分类暂无可展示的榜单小说。</p>}
       <ol className="shelf-books discover-books">{view.books.map((book, index) => <li key={book.id}>
+        <BookCover bookId={book.id} title={book.title} coverUrl={book.cover_url} />
         <span className="trend-rank" aria-label={`小说顺序 ${index + 1}`}>{index + 1}</span><div><h3>{book.title}</h3><p>{[book.author, book.category, book.status, book.rating].filter(Boolean).join(" · ")}</p>{book.description && <p className="discover-abstract">{book.description}</p>}</div>
         <Button aria-label={`查看《${book.title}》详情`} onClick={() => onDetail(book.id)}>详情</Button>
       </li>)}</ol>

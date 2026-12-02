@@ -10,6 +10,7 @@ export type Position = {
 export type BookSource = "local" | "hongguo";
 
 export type ShelfBook = {
+  cover_url?: string;
   id: string;
   title: string;
   author: string;

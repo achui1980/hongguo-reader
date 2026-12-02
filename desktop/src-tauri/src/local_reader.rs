@@ -194,6 +194,7 @@ pub struct PreviewLibrary {
     pub(super) store: Option<crate::preview_store::PreviewStore>,
     pub(super) find_generation: std::sync::atomic::AtomicU64,
     pub(super) online: crate::online_reader::OnlineSession,
+    pub(super) covers: crate::cover_images::CoverImages,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -208,6 +209,7 @@ pub struct ReadingPreferences {
 
 #[derive(Serialize)]
 pub struct ShelfBook {
+    pub(super) cover_url: String,
     pub(super) id: String,
     pub(super) title: String,
     pub(super) author: String,
@@ -351,6 +353,7 @@ impl PreviewLibrary {
             store,
             find_generation: std::sync::atomic::AtomicU64::new(0),
             online: crate::online_reader::OnlineSession::default(),
+            covers: crate::cover_images::CoverImages::default(),
         })
     }
 
@@ -368,6 +371,11 @@ impl PreviewLibrary {
             .books
             .into_iter()
             .map(|saved| ShelfBook {
+                cover_url: saved
+                    .listing
+                    .as_ref()
+                    .map(|listing| listing.thumb_url.clone())
+                    .unwrap_or_default(),
                 id: saved.book.book_id,
                 title: saved.book.title,
                 author: saved.book.author,

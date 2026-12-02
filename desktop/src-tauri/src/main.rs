@@ -4,6 +4,7 @@
 )]
 
 mod bookmarks;
+mod cover_images;
 mod find;
 mod local_reader;
 mod online_reader;
@@ -42,6 +43,7 @@ fn main() {
             online_reader::discovery::online_browse,
             online_reader::discovery::online_trends,
             online_reader::rankings::online_rankings,
+            cover_images::cover_image,
             online_reader::online_book,
             online_reader::online_chapter,
             online_reader::online_pin,

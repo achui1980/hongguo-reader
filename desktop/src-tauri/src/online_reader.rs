@@ -42,6 +42,7 @@ struct OnlineMemory {
 
 #[derive(Clone, Serialize)]
 pub struct OnlineCard {
+    pub cover_url: String,
     pub id: String,
     pub title: String,
     pub author: String,
@@ -188,8 +189,22 @@ fn positive_id(value: &str) -> bool {
         && value.parse::<u64>().is_ok_and(|id| id > 0)
 }
 
+impl PreviewLibrary {
+    pub(super) fn known_cover_url(&self, id: &str) -> Result<Option<String>, String> {
+        Ok(self
+            .online
+            .memory
+            .lock()
+            .map_err(|_| "无法访问封面信息")?
+            .listings
+            .get(id)
+            .map(|listing| listing.thumb_url.clone()))
+    }
+}
+
 fn card(listing: &ListingBook) -> OnlineCard {
     OnlineCard {
+        cover_url: listing.thumb_url.clone(),
         id: listing.book.book_id.clone(),
         title: listing.book.title.clone(),
         author: listing.book.author.clone(),

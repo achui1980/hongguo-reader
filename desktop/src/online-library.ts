@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { LocalChapter, Position } from "./local-library";
 
 export type OnlineCard = {
+  cover_url?: string;
   id: string;
   title: string;
   author: string;

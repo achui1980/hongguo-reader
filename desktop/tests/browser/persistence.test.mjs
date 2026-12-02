@@ -63,6 +63,97 @@ test("rankings retain category/order and source position, retry errors and ignor
   } finally { await context.close(); }
 });
 
+test("covers show image results or placeholders without blocking discovery", async () => {
+  const { page, context, errors } = await fixture();
+  try {
+    await page.goto(url);
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "发现", exact: true }).click();
+    await page.evaluate(() => { window.pauseCovers = true; });
+    await page.getByRole("textbox", { name: "搜索红果小说" }).fill("渡江");
+    await page.getByRole("button", { name: "搜索", exact: true }).click();
+    await page.waitForFunction(() => window.coverJobs.length === 1);
+    await page.getByRole("button", { name: "查看《渡江录》详情", exact: true }).click();
+    await page.getByRole("heading", { name: "渡江录", exact: true }).waitFor();
+    await page.evaluate(() => { window.pauseCovers = false; window.coverJobs.splice(0).forEach((finish) => finish()); });
+    await page.getByRole("img", { name: "《渡江录》封面" }).waitFor();
+    await page.waitForFunction(() => [...document.images].some((img) => img.complete && img.naturalWidth > 0));
+    await page.getByRole("button", { name: "返回搜索结果", exact: true }).click();
+    await page.getByRole("button", { name: "加载更多", exact: true }).click();
+    await page.getByLabel("《远岸夜航》暂无封面").waitFor();
+    await page.setViewportSize({ width: 520, height: 720 });
+    assert.ok(await page.locator(".workspace").evaluate((el) => el.scrollWidth <= el.clientWidth));
+    assert.deepEqual(errors, []);
+    assert.ok(await page.evaluate(() => window.calls.filter((call) => call.command === "cover_image").every((call) => !('url' in call.args))));
+  } finally { await context.close(); }
+});
+
+test("cover pending polling stops when hidden and resumes when visible", async () => {
+  const { page, context } = await fixture();
+  try {
+    await page.goto(url);
+    await page.evaluate(() => { window.pendingCovers = true; });
+    const nav = page.getByRole("navigation", { name: "主导航" });
+    await nav.getByRole("button", { name: "发现", exact: true }).click();
+    await page.getByRole("textbox", { name: "搜索红果小说" }).fill("渡江");
+    await page.getByRole("button", { name: "搜索", exact: true }).click();
+    await page.waitForFunction(() => window.calls.some((call) => call.command === "cover_image"));
+    await nav.getByRole("button", { name: "收藏", exact: true }).click();
+    const before = await page.evaluate(() => window.calls.filter((call) => call.command === "cover_image").length);
+    await page.waitForTimeout(1100);
+    assert.equal(await page.evaluate(() => window.calls.filter((call) => call.command === "cover_image").length), before);
+    await page.evaluate(() => { window.pendingCovers = false; });
+    await nav.getByRole("button", { name: "发现", exact: true }).click();
+    await page.getByRole("img", { name: "《渡江录》封面" }).waitFor();
+  } finally { await context.close(); }
+});
+
+test("cover images work on shelf, bookstore and rankings and offscreen polling pauses", async () => {
+  const { page, context } = await fixture();
+  try {
+    await page.goto(url);
+    await page.evaluate(() => { window.fixture.books[0].cover_url = "https://example.com/cover.png"; localStorage.setItem("fixture", JSON.stringify(window.fixture)); });
+    await page.reload();
+    await page.getByRole("img", { name: "《测试手记》封面" }).waitFor();
+    const nav = page.getByRole("navigation", { name: "主导航" });
+    await nav.getByRole("button", { name: "发现", exact: true }).click();
+    await page.evaluate(() => { window.coversEverywhere = true; });
+    await page.getByRole("button", { name: "书城", exact: true }).click();
+    await page.getByRole("img", { name: "《书城首卷》封面" }).waitFor();
+    await page.evaluate(() => { window.pendingCovers = true; window.calls = []; });
+    await page.getByRole("button", { name: "排行榜", exact: true }).click();
+    await page.getByLabel("《榜单1-high_score-0》暂无封面").waitFor();
+    await page.waitForFunction(() => window.calls.some((call) => call.command === "cover_image" && call.args.bookId === "100"));
+    assert.equal(await page.evaluate(() => window.calls.filter((call) => call.command === "cover_image" && call.args.bookId === "119").length), 0);
+    const workspace = page.locator(".workspace");
+    await workspace.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+    await page.waitForFunction(() => window.calls.some((call) => call.command === "cover_image" && call.args.bookId === "119"));
+    const calls = await page.evaluate(() => window.calls.filter((call) => call.command === "cover_image" && call.args.bookId === "100").length);
+    await page.waitForTimeout(1100);
+    assert.equal(await page.evaluate(() => window.calls.filter((call) => call.command === "cover_image" && call.args.bookId === "100").length), calls);
+    await page.evaluate(() => { window.pendingCovers = false; });
+    await workspace.evaluate((el) => { el.scrollTop = 0; });
+    await page.getByRole("img", { name: "《榜单1-high_score-0》封面" }).waitFor();
+  } finally { await context.close(); }
+});
+
+test("late cover for another book cannot replace the current detail placeholder", async () => {
+  const { page, context } = await fixture();
+  try {
+    await page.goto(url);
+    await page.evaluate(() => { window.pauseCovers = true; window.fixture.books.push({ id:"200", title:"远岸夜航", author:"林舟", pinned:false, position:null, origin:"hongguo" }); });
+    await page.getByRole("navigation", { name:"主导航" }).getByRole("button", { name:"发现", exact:true }).click();
+    await page.getByRole("textbox", { name:"搜索红果小说" }).fill("渡江");
+    await page.getByRole("button", { name:"搜索", exact:true }).click();
+    await page.waitForFunction(() => window.coverJobs.some((job) => job.bookId === "100"));
+    await page.getByRole("button", { name:"加载更多", exact:true }).click();
+    await page.getByRole("button", { name:"查看《远岸夜航》详情", exact:true }).click();
+    await page.getByRole("heading", { name:"远岸夜航", exact:true }).waitFor();
+    await page.evaluate(() => { window.coverJobs.filter((job) => job.bookId === "100").forEach((finish) => finish()); });
+    await page.getByLabel("《远岸夜航》暂无封面").waitFor();
+    assert.equal(await page.getByRole("img", { name:"《渡江录》封面" }).count(), 0);
+  } finally { await context.close(); }
+});
+
 async function fixture(writable = true) {
   const context = await browser.newContext({ viewport: { width: 1000, height: 720 } });
   const page = await context.newPage();
@@ -94,6 +185,9 @@ async function fixture(writable = true) {
     window.emptyRankings = false;
     window.pauseRankings = false;
     window.rankingJobs = [];
+    window.pauseCovers = false;
+    window.pendingCovers = false;
+    window.coverJobs = [];
     window.longBrowse = false;
     window.pauseWrites = false;
     window.blockedWrites = [];
@@ -115,6 +209,12 @@ async function fixture(writable = true) {
         if (command === "plugin:event|unlisten") return;
         if (command === "plugin:window|destroy") { window.destroyed = true; return; }
         if (command === "local_shelf") return structuredClone(window.fixture);
+        if (command === "cover_image") {
+          if (window.pendingCovers) return { state: "pending" };
+          const reply = args.bookId === "200" ? { state: "missing" } : { state: "ready", data_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==" };
+          if (window.pauseCovers) return new Promise((resolve) => { const finish = () => resolve(reply); finish.bookId = args.bookId; window.coverJobs.push(finish); });
+          return reply;
+        }
         if (command === "cancel_local_find") return;
         if (command === "local_find") {
           if (window.failFind) throw new Error("fixture search failed");
@@ -160,6 +260,7 @@ async function fixture(writable = true) {
             : args.offset
               ? { query, books: [{ id: "200", title: "远岸夜航", author: "林舟", description: "第二页小说", status: "完结", rating: "8.8 分", category: "悬疑", words: "180000", reads: "8000" }], next_offset: 4, search_id: "sid-2", has_more: false }
               : { query, books: [{ id: "100", title: "渡江录", author: "林舟", description: "山雨欲来风满楼", status: "连载中", rating: "9.1 分", category: "悬疑", words: "320000", reads: "12000" }], next_offset: 3, search_id: "sid-1", has_more: true };
+          for (const book of page.books) book.cover_url = "https://example.com/cover.png";
           if (window.pauseOnlineSearch) return new Promise((resolve) => window.onlineSearchJobs.push(() => resolve(page)));
           return page;
         }
@@ -169,6 +270,7 @@ async function fixture(writable = true) {
           const query = args.query;
           const result = { query, title: query.kind === "new_book" ? "红果新书榜" : "红果高分榜", description: "来自红果分类榜单", total: 30,
             books: window.emptyRankings ? [] : Array.from({ length: 20 }, (_, i) => ({ id: String(100 + i), title: `榜单${query.category_id}-${query.kind}-${i}`, author: "林舟", description: "榜单小说", status: "连载中", rating: "9.1 分", category: "悬疑" })) };
+          if (window.coversEverywhere) for (const book of result.books) book.cover_url = "https://example.com/cover.png";
           if (window.pauseRankings) return new Promise((resolve) => window.rankingJobs.push(() => resolve(result)));
           return result;
         }
@@ -178,6 +280,7 @@ async function fixture(writable = true) {
           const card = (id, title) => ({ id, title, author: "林舟", description: "来自分类书城", status: "连载中", rating: "9.1 分", category: "悬疑", words: "320000", reads: "12000" });
           const result = { query, books: query.offset ? [card("100", "书城首卷"), card("200", "书城次卷")] : [card("100", `书城${query.category_id === 10 ? "悬疑" : query.category_id === 1 ? "都市" : "首卷"}`)], next_offset: query.offset + 8, has_more: query.offset === 0 };
           if (window.longBrowse) result.books = Array.from({ length: 30 }, (_, i) => card(String(100 + i), `书城第${i}卷`));
+          if (window.coversEverywhere) for (const book of result.books) book.cover_url = "https://example.com/cover.png";
           if (window.pauseBrowse) return new Promise((resolve) => window.browseJobs.push(() => resolve(result)));
           return result;
         }
@@ -193,7 +296,8 @@ async function fixture(writable = true) {
             window.fixture.books.push(book);
             localStorage.setItem("fixture", JSON.stringify(window.fixture));
           }
-          return { id: book.id, title: book.title, author: book.author, pinned: book.pinned, position: structuredClone(book.position), catalog: [{ id: "10", title: "第一章 雾起" }, { id: "11", title: "第二章 归舟" }], card: { id: book.id, title: book.title, author: book.author, description: "山雨欲来风满楼", status: "连载中", rating: "9.1 分", category: "悬疑", words: "320000", reads: "12000" } };
+          book.cover_url = "https://example.com/cover.png";
+          return { id: book.id, title: book.title, author: book.author, pinned: book.pinned, position: structuredClone(book.position), catalog: [{ id: "10", title: "第一章 雾起" }, { id: "11", title: "第二章 归舟" }], card: { id: book.id, title: book.title, author: book.author, description: "山雨欲来风满楼", status: "连载中", rating: "9.1 分", category: "悬疑", words: "320000", reads: "12000", cover_url: book.cover_url } };
         }
         if (command === "online_pin") {
           const book = window.fixture.books.find((item) => item.id === args.bookId);

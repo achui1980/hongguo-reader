@@ -10,6 +10,26 @@ use std::{
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CACHE: usize = 64;
 
+/// Encode an already bounded decoded thumbnail for a WebView, never raw remote content.
+pub fn thumbnail_png(decoded: ColorImage) -> Option<Vec<u8>> {
+    use image::ImageEncoder;
+    let pixels: Vec<u8> = decoded
+        .pixels
+        .iter()
+        .flat_map(|color| color.to_srgba_unmultiplied())
+        .collect();
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(
+            &pixels,
+            decoded.size[0] as u32,
+            decoded.size[1] as u32,
+            image::ExtendedColorType::Rgba8,
+        )
+        .ok()?;
+    Some(png)
+}
+
 pub fn decode_cover(bytes: &[u8]) -> Option<ColorImage> {
     if bytes.len() > MAX_BYTES {
         return None;
@@ -30,17 +50,16 @@ pub fn decode_cover(bytes: &[u8]) -> Option<ColorImage> {
 }
 
 fn client() -> Option<reqwest::blocking::Client> {
+    let root = crate::library::data_root()?;
+    client_in_directory(&root)
+}
+
+/// Build the unsigned cover client using the caller's selected library only.
+pub fn client_in_directory(root: &std::path::Path) -> Option<reqwest::blocking::Client> {
     let mut builder = reqwest::blocking::Client::builder()
         .https_only(true)
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::limited(5));
-    let root = std::env::var_os("HG_READER_DATA_DIR")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| {
-                std::path::PathBuf::from(h).join("Library/Application Support/hongguo-reader-demo")
-            })
-        })?;
     let config: HashMap<String, std::path::PathBuf> =
         match std::fs::File::open(root.join("runtime.json")) {
             Ok(file) => serde_json::from_reader(file.take(65537)).ok()?,
@@ -65,7 +84,7 @@ fn client() -> Option<reqwest::blocking::Client> {
     builder.build().ok()
 }
 
-fn fetch(client: &reqwest::blocking::Client, url: &str) -> Option<ColorImage> {
+pub fn fetch(client: &reqwest::blocking::Client, url: &str) -> Option<ColorImage> {
     let response = client.get(url).send().ok()?.error_for_status().ok()?;
     if response
         .content_length()

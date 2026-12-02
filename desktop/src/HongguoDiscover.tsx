@@ -4,6 +4,7 @@ import { Button } from "./components/ui/button";
 import { HongguoBrowse } from "./HongguoBrowse";
 import { HongguoTrends } from "./HongguoTrends";
 import { HongguoRankings } from "./HongguoRankings";
+import { BookCover } from "./BookCover";
 import type { ShelfBook } from "./local-library";
 import { pinOnlineBook, readOnlineBook, searchOnlineBooks, type OnlineBookView, type OnlineCard } from "./online-library";
 
@@ -166,6 +167,7 @@ export function HongguoDiscover({ active, writable, libraryError, shelfBooks, on
             <div><p role="alert" className="save-error">{detailState.error}</p><Button onClick={() => void openDetail(selectedId)}>重试详情</Button></div>
           ) : detail && <>
             <h2>{detail.title}</h2>
+            <BookCover bookId={detail.id} title={detail.title} coverUrl={detail.card?.cover_url} />
             <p className="discover-meta">{[detail.author, detail.card?.category, detail.card?.status, detail.card?.rating].filter(Boolean).join(" · ")}</p>
             {detail.card?.description && <p className="discover-abstract">{detail.card.description}</p>}
             {detailState.error && <p role="alert" className="save-error">{detailState.error}</p>}
@@ -187,6 +189,7 @@ export function HongguoDiscover({ active, writable, libraryError, shelfBooks, on
         {!searchState.busy && !searchState.error && searched && !books.length && <p role="status">没有找到匹配的小说。</p>}
         {Boolean(books.length) && <ul className="shelf-books discover-books">{books.map((book) => (
           <li key={book.id}>
+            <BookCover bookId={book.id} title={book.title} coverUrl={book.cover_url} />
             <div>
               <h2>{book.title}</h2>
               <p>{[book.author, book.category, book.status, book.rating].filter(Boolean).join(" · ")}</p>

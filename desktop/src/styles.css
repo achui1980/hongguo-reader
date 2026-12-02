@@ -69,6 +69,11 @@
 .shelf-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 22px; }
 .shelf-filters input { padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; min-width: 0; flex: 1 1 180px; }
 .shelf-books li { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 0; border-top: 1px solid var(--line); }
+.shelf-books li > div { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.book-cover { display: inline-flex; width: 56px; height: 84px; flex: 0 0 56px; overflow: hidden; border-radius: 4px; background: var(--tint); }
+.book-cover img { width: 100%; height: 100%; object-fit: cover; }
+.cover-placeholder { display: grid; place-items: center; width: 100%; height: 100%; color: var(--forest); font: 24px var(--reading-serif); border: 1px solid var(--line); }
+.online-detail > .book-cover { width: 96px; height: 144px; }
 .shelf-books h2 { font: 700 20px var(--reading-serif); overflow-wrap: anywhere; }
 [aria-label="红果排行榜"] .shelf-books li > div { min-width: 0; flex: 1; overflow-wrap: anywhere; }
 [aria-label="红果排行榜"] h2, [aria-label="红果排行榜"] h3 { overflow-wrap: anywhere; }

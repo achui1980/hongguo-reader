@@ -9,6 +9,7 @@ import { ReaderFind } from "./ReaderFind";
 import { matchStillValid, type TextMatch } from "./text-find";
 import { HongguoDiscover } from "./HongguoDiscover";
 import { Bookmarks } from "./Bookmarks";
+import { BookCover } from "./BookCover";
 import { defaultReadingSettings, readChapter, readShelf, savePosition, saveSettings, type BookSource, type LocalChapter, type Position, type ReadingSettings, type ShelfBook } from "./local-library";
 import { readOnlineChapter, saveOnlinePosition } from "./online-library";
 import { SaveQueue, type SaveState } from "./persistence";
@@ -334,6 +335,7 @@ function Shelf({ books, onOpen }: { books: ShelfBook[]; onOpen: (book: ShelfBook
   if (!books.length) return <p>没有符合条件的书籍。</p>;
   return <ul className="shelf-books">{books.map((book) => (
     <li key={book.id}>
+      <BookCover bookId={book.id} title={book.title} coverUrl={book.cover_url} />
       <div><h2>{book.title}</h2><p>{[book.origin === "hongguo" ? "红果" : "本地", book.author, book.position?.chapter_title].filter(Boolean).join(" · ")}</p></div>
       <Button aria-label={`${book.position ? "继续阅读" : "开始阅读"}《${book.title}》`} onClick={() => onOpen(book)}>{book.position ? "继续阅读" : "开始阅读"}</Button>
     </li>
