@@ -62,3 +62,38 @@ export function visiblePosition(body: HTMLElement, viewport: Element, lineHeight
   }
   return { scroll, text_anchor: [0, 0] };
 }
+
+export function followScrollDelta(rectTop: number, rectBottom: number, viewportTop: number, viewportHeight: number): number {
+  if (viewportHeight <= 0 || rectBottom <= rectTop) return 0;
+  const top = rectTop - viewportTop;
+  const required = Math.min(rectBottom - rectTop, viewportHeight);
+  return top < 0 || top + required > viewportHeight ? top : 0;
+}
+
+export function selectionStartUtf8(body: HTMLElement, selection: Selection | null): number | undefined {
+  if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return undefined;
+  const range = selection.getRangeAt(0);
+  if (!body.contains(range.startContainer)) return undefined;
+  const paragraphs = [...body.children];
+  if (range.startContainer === body) {
+    let bytes = 0;
+    const limit = Math.min(range.startOffset, paragraphs.length);
+    for (let i = 0; i < limit; i++) bytes += encoder.encode(paragraphs[i].textContent ?? "").length + 1;
+    return bytes;
+  }
+  let bytes = 0;
+  for (const paragraph of paragraphs) {
+    const text = paragraph.textContent ?? "";
+    if (paragraph === range.startContainer) {
+      return range.startOffset === 0 ? bytes : bytes + encoder.encode(text).length;
+    }
+    if (paragraph.contains(range.startContainer)) {
+      if (range.startContainer.nodeType === 3) {
+        return bytes + utf8Offset(text, range.startOffset);
+      }
+      return bytes;
+    }
+    bytes += encoder.encode(text).length + 1;
+  }
+  return undefined;
+}

@@ -95,7 +95,52 @@ impl PreviewLibrary {
             .ok_or_else(|| "请先打开这本红果书籍的目录".into())
     }
 
+    pub(super) fn online_loaded_chapter_text(
+        &self,
+        book_id: &str,
+        item_id: &str,
+    ) -> Result<String, String> {
+        if !positive_id(book_id) || !positive_id(item_id) {
+            return Err("无效的章节编号".into());
+        }
+        if let Some(text) = self
+            .online
+            .memory
+            .lock()
+            .map_err(|_| "无法访问在线阅读会话")?
+            .chapter_text(book_id, item_id)
+            .map(str::to_owned)
+        {
+            return Ok(text);
+        }
+        if let Some(root) = &self.root {
+            let path = root.join("reader-cache.sqlite");
+            if path.try_exists().unwrap_or(false)
+                && let Ok(db) = rusqlite::Connection::open_with_flags(
+                    &path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+            {
+                let payload: Option<Vec<u8>> = db
+                    .query_row(
+                        "SELECT COALESCE((SELECT payload FROM offline_v1 WHERE book=?1 AND item=?2), (SELECT payload FROM reading_v1 WHERE book=?1 AND item=?2))",
+                        (book_id, item_id),
+                        |row| row.get(0),
+                    )
+                    .ok()
+                    .flatten();
+                if let Some(bytes) = payload
+                    && let Ok(text) = String::from_utf8(bytes)
+                {
+                    return Ok(text);
+                }
+            }
+        }
+        Err("章节尚未加载，请重新打开本章后再试".into())
+    }
+
     pub(super) fn reset_online_book_memory(&self, id: &str) {
+        self.stop_read_aloud_for_book(id);
         self.online.state_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut memory) = self.online.memory.lock() {
             memory.books.remove(id);
@@ -658,6 +703,7 @@ impl PreviewLibrary {
         let position = saved
             .and_then(|saved| saved.position)
             .filter(|position| position.item_id == target_id);
+        self.stop_read_aloud_if_not_chapter(&book.book_id, &target_id);
         Ok(ReaderChapter {
             book_id: book.book_id,
             book_title: book.title,
@@ -1700,6 +1746,8 @@ mod tests {
                 preload: Some(false),
                 auto_next_chapter: None,
                 shelf_sort: None,
+                read_aloud_voice: None,
+                read_aloud_follow: None,
             })
             .expect("preload preference must persist");
         assert!(!preview.shelf().unwrap().settings.preload);

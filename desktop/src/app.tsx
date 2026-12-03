@@ -1,17 +1,18 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { BookOpen, List, Maximize2, Minimize2, Moon, Search, Sun, Type, X } from "lucide-react";
+import { BookOpen, List, Maximize2, Minimize2, Moon, Search, Sun, Type, Volume2, X } from "lucide-react";
 import { Dialog, Popover } from "radix-ui";
 import { Button } from "./components/ui/button";
 import { LocalReader, type ReaderHandle } from "./LocalReader";
+import { ReaderAloud } from "./ReaderAloud";
 import { ReaderFind } from "./ReaderFind";
 import { matchStillValid, type TextMatch } from "./text-find";
 import { HongguoDiscover } from "./HongguoDiscover";
 import { Bookmarks } from "./Bookmarks";
 import { BookCover } from "./BookCover";
 import { BackupRestoreDialog, BookImportDialog, GroupManager, RemovalConfirmDialog, SourceConfigDialog, type GroupFilter } from "./ShelfTools";
-import { defaultReadingSettings, moveShelfBookGroup, readChapter, readShelf, savePosition, saveSettings, setShelfPin, type BookSource, type LocalChapter, type Position, type ReadingSettings, type ShelfBook } from "./local-library";
+import { defaultReadingSettings, moveShelfBookGroup, readAloudOptions, readAloudState, readChapter, readShelf, savePosition, saveSettings, setReadAloudSleepTimer, setReadAloudVoice, setShelfPin, startReadAloud, stopReadAloud, toggleReadAloudPause, type BookSource, type LocalChapter, type Position, type ReadAloudSnapshot, type ReadingSettings, type ShelfBook, type SleepTimerMode, type VoiceOption } from "./local-library";
 import { checkOnlineUpdates, clearOnlineCache, readOnlineChapter, saveOnlinePosition } from "./online-library";
 import { SaveQueue, type SaveState } from "./persistence";
 
@@ -55,6 +56,13 @@ export function App() {
   const [findFocus, setFindFocus] = useState(0);
   const [findTarget, setFindTarget] = useState<{ bookId: string; chapterId: string; match: TextMatch }>();
   const findButton = useRef<HTMLButtonElement>(null);
+  const aloudButton = useRef<HTMLButtonElement>(null);
+  const [aloudVoices, setAloudVoices] = useState<VoiceOption[]>([]);
+  const [aloudOpen, setAloudOpen] = useState(false);
+  const [aloudStarting, setAloudStarting] = useState(false);
+  const [aloudState, setAloudState] = useState<ReadAloudSnapshot>({ supported: false, status: "idle", sleep_timer: "off" });
+  const aloudRevision = useRef(0);
+  const aloudTarget = useRef<{ bookId: string; chapterId: string } | undefined>(undefined);
   const shelfRequest = useRef(0);
   const settingsInitialized = useRef(false);
   const workspaceRef = useRef<HTMLElement>(null);
@@ -149,6 +157,7 @@ export function App() {
       try {
         reader.current?.capture();
         flushSettings();
+        await stopReadAloud().catch(() => {});
         await saves.flush();
         await window.destroy();
       } catch (error) {
@@ -196,9 +205,24 @@ export function App() {
     await saves.retry();
   }, [flushSettings, saves]);
 
+  const stopAloud = useCallback((closeBar = false) => {
+    aloudRevision.current += 1;
+    aloudTarget.current = undefined;
+    setAloudStarting(false);
+    setAloudState((prev) => ({ supported: prev.supported, status: "idle", sleep_timer: "off" }));
+    if (closeBar) setAloudOpen(false);
+    if (isTauri()) void stopReadAloud().catch(() => {});
+  }, []);
+
   useEffect(() => {
+    let active = true;
+    void readAloudOptions().then((options) => {
+      if (!active) return;
+      setAloudVoices(options.voices);
+      setAloudState((prev) => ({ ...prev, supported: options.supported }));
+    }).catch(() => {});
     void loadShelf(true);
-    return () => { shelfRequest.current += 1; };
+    return () => { active = false; shelfRequest.current += 1; };
   }, []);
 
   useEffect(() => {
@@ -221,11 +245,97 @@ export function App() {
   const chapterError = result?.request === request ? result?.error : undefined;
   const reading = scene === "reader" && chapter;
   const focusedReader = scene === "reader" && focusMode;
+  const idleAloudOpen = aloudOpen && aloudState.status === "idle";
+
+  async function beginReadAloud(targetChapter = chapter) {
+    if (!targetChapter || aloudStarting || !targetChapter.chapter_text.trim()) return;
+    const anchor = reader.current?.speechStartAnchor() ?? 0;
+    const rev = ++aloudRevision.current;
+    aloudTarget.current = { bookId: targetChapter.book_id, chapterId: targetChapter.chapter_id };
+    setAloudOpen(true);
+    setAloudStarting(true);
+    setAloudState((prev) => ({
+      supported: prev.supported,
+      status: "loading",
+      book_id: targetChapter.book_id,
+      chapter_id: targetChapter.chapter_id,
+      sleep_timer: "off",
+    }));
+    try {
+      const snap = await startReadAloud({
+        book_id: targetChapter.book_id,
+        chapter_id: targetChapter.chapter_id,
+        origin: targetChapter.origin ?? request?.origin,
+        anchor,
+        voice: settings.read_aloud_voice,
+      });
+      if (aloudRevision.current === rev) {
+        setAloudState(snap);
+      } else if (!aloudTarget.current && snap.status !== "idle" && isTauri()) {
+        void stopReadAloud().catch(() => {});
+      }
+    } catch (error) {
+      if (aloudRevision.current === rev) {
+        setAloudState((prev) => ({ supported: prev.supported, status: "idle", sleep_timer: "off", error: String(error) }));
+      }
+    } finally {
+      if (aloudRevision.current === rev) setAloudStarting(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!request) {
+      if (aloudState.status !== "idle" || aloudState.error || aloudOpen) stopAloud(true);
+      return;
+    }
+    const target = aloudTarget.current;
+    if (
+      (aloudState.status !== "idle" || Boolean(aloudState.error))
+      && target
+      && (request.bookId !== target.bookId || (request.chapterId && request.chapterId !== target.chapterId))
+    ) {
+      stopAloud(false);
+    }
+  }, [request, aloudState.status, aloudState.error, aloudOpen, stopAloud]);
+
+  useEffect(() => {
+    const target = aloudTarget.current;
+    if (
+      chapter
+      && (aloudState.status !== "idle" || Boolean(aloudState.error))
+      && target
+      && (chapter.book_id !== target.bookId || chapter.chapter_id !== target.chapterId)
+    ) {
+      stopAloud(false);
+    }
+  }, [chapter, aloudState.status, aloudState.error, stopAloud]);
+
+  useEffect(() => {
+    if (scene !== "reader" || !isTauri() || aloudState.status === "idle") return;
+    const rev = aloudRevision.current;
+    let inFlight = false;
+    const timer = setInterval(() => {
+      if (inFlight || aloudRevision.current !== rev) return;
+      inFlight = true;
+      void readAloudState()
+        .then((snap) => {
+          if (aloudRevision.current === rev) setAloudState(snap);
+        })
+        .catch((error: unknown) => {
+          if (aloudRevision.current === rev) {
+            setAloudState((prev) => ({ supported: prev.supported, status: "idle", sleep_timer: "off", error: String(error) }));
+          }
+        })
+        .finally(() => { inFlight = false; });
+    }, 120);
+    return () => clearInterval(timer);
+  }, [scene, aloudState.status]);
 
   function closeFind() { setFindOpen(false); setFindTarget(undefined); reader.current?.locate(undefined); findButton.current?.focus(); }
 
   useEffect(() => {
     if (scene !== "reader") {
+      stopAloud(true);
       setFocusMode(false);
       setCatalogOpen(false);
       setBookmarksOpen(false);
@@ -244,10 +354,10 @@ export function App() {
     };
     window.addEventListener("keydown", onF11);
     return () => window.removeEventListener("keydown", onF11);
-  }, [scene]);
+  }, [scene, stopAloud]);
 
   useEffect(() => {
-    if (!focusedReader || findOpen || catalogOpen || layoutOpen || bookmarksOpen) return;
+    if (!focusedReader || findOpen || idleAloudOpen || catalogOpen || layoutOpen || bookmarksOpen) return;
     const onEscape = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !event.defaultPrevented && !document.body.inert) {
         event.preventDefault();
@@ -256,7 +366,20 @@ export function App() {
     };
     window.addEventListener("keydown", onEscape);
     return () => window.removeEventListener("keydown", onEscape);
-  }, [focusedReader, findOpen, catalogOpen, layoutOpen, bookmarksOpen]);
+  }, [focusedReader, findOpen, idleAloudOpen, catalogOpen, layoutOpen, bookmarksOpen]);
+
+  useEffect(() => {
+    if (!idleAloudOpen || scene !== "reader" || findOpen || catalogOpen || layoutOpen || bookmarksOpen) return;
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented && !document.body.inert) {
+        event.preventDefault();
+        setAloudOpen(false);
+        aloudButton.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", onEscape);
+    return () => window.removeEventListener("keydown", onEscape);
+  }, [idleAloudOpen, scene, findOpen, catalogOpen, layoutOpen, bookmarksOpen]);
 
   useEffect(() => {
     if (!findOpen || scene !== "reader" || catalogOpen || layoutOpen || bookmarksOpen) return;
@@ -361,6 +484,24 @@ export function App() {
         </nav>
         <div className="actions">
           {reading && <>
+            {aloudState.supported && (
+              <Button
+                ref={aloudButton}
+                aria-label="听书"
+                title="听书：从当前段落或选中文字开始（Edge TTS 需要联网）"
+                size="icon"
+                variant="ghost"
+                aria-pressed={aloudOpen || aloudState.status !== "idle"}
+                disabled={!chapter.chapter_text.trim() && aloudState.status === "idle" && !aloudOpen}
+                onClick={() => {
+                  if (aloudState.status !== "idle") stopAloud(true);
+                  else if (aloudOpen) setAloudOpen(false);
+                  else void beginReadAloud(chapter);
+                }}
+              >
+                <Volume2 />
+              </Button>
+            )}
             <Button ref={findButton} aria-label="查找" title="查找 (⌘/Ctrl+F)" size="icon" variant="ghost" aria-pressed={findOpen} onClick={() => {
               if (findOpen) closeFind(); else { setFindOpen(true); setFindFocus((value) => value + 1); }
             }}><Search /></Button>
@@ -391,6 +532,42 @@ export function App() {
           <Button aria-label="退出专注" title="退出专注 (F11 / Esc)" size="icon" variant="ghost" onClick={() => { setLayoutOpen(false); setFocusMode(false); }}><Minimize2 /></Button>
         </div>
       )}
+      {scene === "reader" && request && aloudState.supported && (
+        <ReaderAloud
+          open={aloudOpen || aloudState.status !== "idle"}
+          voices={aloudVoices}
+          voice={settings.read_aloud_voice}
+          follow={settings.read_aloud_follow}
+          canStart={Boolean(chapter?.chapter_text.trim())}
+          starting={aloudStarting}
+          state={aloudState}
+          onVoiceChange={(voice) => {
+            changeSettings({ ...settings, read_aloud_voice: voice });
+            if (isTauri()) {
+              const rev = aloudRevision.current;
+              void setReadAloudVoice(voice)
+                .then((snap) => { if (aloudRevision.current === rev) setAloudState(snap); })
+                .catch(() => {});
+            }
+          }}
+          onFollowChange={(follow) => changeSettings({ ...settings, read_aloud_follow: follow })}
+          onStart={() => void beginReadAloud()}
+          onTogglePause={() => {
+            const rev = aloudRevision.current;
+            void toggleReadAloudPause()
+              .then((snap) => { if (aloudRevision.current === rev) setAloudState(snap); })
+              .catch(() => {});
+          }}
+          onSleepTimerChange={(timer: SleepTimerMode) => {
+            const rev = aloudRevision.current;
+            void setReadAloudSleepTimer(timer)
+              .then((snap) => { if (aloudRevision.current === rev) setAloudState(snap); })
+              .catch(() => {});
+          }}
+          onStop={() => stopAloud(false)}
+          onClose={() => { setAloudOpen(false); aloudButton.current?.focus(); }}
+        />
+      )}
       {scene === "reader" && request && <ReaderFind key={request.bookId} bookId={request.bookId} chapter={chapter} cachedOnly={request.origin === "hongguo"} open={findOpen} focusKey={findFocus} onClose={closeFind}
         jumpError={result?.request === request ? result.findError : undefined}
         onLocate={(match) => { if (!match) setFindTarget(undefined); reader.current?.locate(match); }} onJump={(hit, query) => {
@@ -401,7 +578,7 @@ export function App() {
       </header>
 
       <main className="workspace" ref={workspaceRef}>
-        {reading ? <LocalReader key={`${chapter.book_id}/${chapter.chapter_id}`} ref={reader} chapter={chapter} settings={settings} overlayOpen={catalogOpen || layoutOpen || bookmarksOpen || findOpen} initialMatch={findOpen && !result?.findError && findTarget?.bookId === chapter.book_id && findTarget.chapterId === chapter.chapter_id ? findTarget.match : undefined} onSelect={selectChapter} onPosition={onPosition} /> : scene === "reader" && request ? (
+        {reading ? <LocalReader key={`${chapter.book_id}/${chapter.chapter_id}`} ref={reader} chapter={chapter} settings={settings} overlayOpen={catalogOpen || layoutOpen || bookmarksOpen || findOpen} spokenRange={aloudState.status !== "idle" && aloudState.book_id === chapter.book_id && aloudState.chapter_id === chapter.chapter_id ? aloudState.active_range : undefined} followSpoken={Boolean(aloudState.status === "playing" && settings.read_aloud_follow && !catalogOpen && !layoutOpen && !bookmarksOpen && aloudState.book_id === chapter.book_id && aloudState.chapter_id === chapter.chapter_id)} initialMatch={findOpen && !result?.findError && findTarget?.bookId === chapter.book_id && findTarget.chapterId === chapter.chapter_id ? findTarget.match : undefined} onSelect={selectChapter} onPosition={onPosition} /> : scene === "reader" && request ? (
           <section className="empty-scene" aria-busy={!chapterError}>
             <h1>{chapterError ? "章节加载失败" : "正在读取章节"}</h1>
             {chapterError && <><p role="alert">{chapterError}</p><Button onClick={() => setRequest({ ...request })}>重试</Button></>}

@@ -116,6 +116,11 @@ mod tests {
         assert_eq!(shelf.settings.font_size, 24.0);
         assert!(shelf.settings.night);
         assert!(!shelf.settings.auto_next_chapter);
+        assert_eq!(
+            shelf.settings.read_aloud_voice,
+            hongguo_reader_demo::read_aloud::Voice::Yunxi
+        );
+        assert!(!shelf.settings.read_aloud_follow);
         let position = reader.read(&id, None).unwrap().position.unwrap();
         assert_eq!(position.chapter_title, "第一章 起点");
         assert_eq!(position.text_anchor, Some((3, 0.5)));
@@ -140,6 +145,8 @@ mod tests {
             preload: None,
             auto_next_chapter: Some(false),
             shelf_sort: Some(2),
+            read_aloud_voice: Some("yunxi".into()),
+            read_aloud_follow: Some(false),
         }
     }
 
@@ -173,6 +180,9 @@ mod tests {
         let mut invalid = preferences();
         invalid.font_size = 100.0;
         assert!(reader.save_settings(invalid).is_err());
+        let mut invalid_voice = preferences();
+        invalid_voice.read_aloud_voice = Some("invalid-voice".into());
+        assert!(reader.save_settings(invalid_voice).is_err());
         assert_eq!(std::fs::read(file).unwrap(), original);
         assert!(
             PreviewLibrary::open(None, &[])
@@ -234,6 +244,7 @@ pub struct PreviewLibrary {
     pub(super) online: crate::online_reader::OnlineSession,
     pub(super) covers: crate::cover_images::CoverImages,
     pub(super) imports: crate::shelf_tools::ImportSession,
+    pub(super) read_aloud: crate::read_aloud_bridge::ReadAloudSession,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -250,6 +261,10 @@ pub struct ReadingPreferences {
     pub(super) auto_next_chapter: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) shelf_sort: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) read_aloud_voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) read_aloud_follow: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -363,6 +378,11 @@ impl PreviewLibrary {
         if settings.shelf_sort.is_some_and(|sort| sort > 2) {
             return Err("无效的书架排序选项".into());
         }
+        if let Some(voice_id) = &settings.read_aloud_voice
+            && hongguo_reader_demo::read_aloud::Voice::parse_id(voice_id).is_none()
+        {
+            return Err("不支持的朗读音色".into());
+        }
         let patch = serde_json::to_value(settings).map_err(|e| e.to_string())?;
         self.store
             .as_ref()
@@ -409,6 +429,7 @@ impl PreviewLibrary {
             online: crate::online_reader::OnlineSession::default(),
             covers: crate::cover_images::CoverImages::default(),
             imports: crate::shelf_tools::ImportSession::default(),
+            read_aloud: crate::read_aloud_bridge::ReadAloudSession::default(),
         })
     }
 
@@ -556,9 +577,28 @@ impl PreviewLibrary {
         })
     }
 
+    fn open_local_chapter(
+        &self,
+        id: &str,
+        chapter_id: Option<&str>,
+    ) -> Result<ReaderChapter, String> {
+        let chapter = self.read(id, chapter_id)?;
+        self.stop_read_aloud_if_not_chapter(id, &chapter.chapter_id);
+        Ok(chapter)
+    }
+
     #[cfg(test)]
     pub(super) fn read_for_test(&self, id: &str) -> Result<ReaderChapter, String> {
-        self.read(id, None)
+        self.open_local_chapter(id, None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_chapter_for_test(
+        &self,
+        id: &str,
+        chapter_id: &str,
+    ) -> Result<ReaderChapter, String> {
+        self.open_local_chapter(id, Some(chapter_id))
     }
 
     #[cfg(test)]
@@ -588,9 +628,11 @@ pub async fn local_chapter(
     chapter_id: Option<String>,
 ) -> Result<ReaderChapter, String> {
     let library = state.inner().clone()?;
-    tauri::async_runtime::spawn_blocking(move || library.read(&book_id, chapter_id.as_deref()))
-        .await
-        .map_err(|error| error.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        library.open_local_chapter(&book_id, chapter_id.as_deref())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]

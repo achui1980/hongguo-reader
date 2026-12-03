@@ -21,7 +21,7 @@ pub enum Voice {
 }
 
 impl Voice {
-    pub(crate) const ALL: [Self; 6] = [
+    pub const ALL: [Self; 6] = [
         Self::Xiaoxiao,
         Self::Xiaoyi,
         Self::Yunxi,
@@ -30,7 +30,30 @@ impl Voice {
         Self::Yunyang,
     ];
 
-    pub(crate) fn label(self) -> &'static str {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Xiaoxiao => "xiaoxiao",
+            Self::Xiaoyi => "xiaoyi",
+            Self::Yunxi => "yunxi",
+            Self::Yunjian => "yunjian",
+            Self::Yunxia => "yunxia",
+            Self::Yunyang => "yunyang",
+        }
+    }
+
+    pub fn parse_id(id: &str) -> Option<Self> {
+        match id {
+            "xiaoxiao" => Some(Self::Xiaoxiao),
+            "xiaoyi" => Some(Self::Xiaoyi),
+            "yunxi" => Some(Self::Yunxi),
+            "yunjian" => Some(Self::Yunjian),
+            "yunxia" => Some(Self::Yunxia),
+            "yunyang" => Some(Self::Yunyang),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
         match self {
             Self::Xiaoxiao => "晓晓 · 女声",
             Self::Xiaoyi => "晓伊 · 女声",
@@ -41,8 +64,7 @@ impl Voice {
         }
     }
 
-    #[cfg(any(target_os = "macos", windows, all(test, unix)))]
-    pub(crate) fn provider_id(self) -> &'static str {
+    pub fn provider_id(self) -> &'static str {
         match self {
             Self::Xiaoxiao => "zh-CN-XiaoxiaoNeural",
             Self::Xiaoyi => "zh-CN-XiaoyiNeural",
@@ -54,6 +76,8 @@ impl Voice {
     }
 }
 
+use std::time::{Duration, Instant};
+
 #[cfg(any(target_os = "macos", windows, all(test, unix)))]
 use std::{
     ffi::OsString,
@@ -61,7 +85,6 @@ use std::{
     io::{self, BufRead, BufReader, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
 };
 
 fn paragraph_start(text: &str, anchor: usize) -> usize {
@@ -465,15 +488,57 @@ mod export_tests {
 
 type PlaybackResult = Result<(), String>;
 
+pub trait SpeechSink {
+    fn play(&self);
+    fn pause(&self);
+    fn stop(&self);
+    fn empty(&self) -> bool;
+}
+
+pub trait SpeechOutput {
+    type Audio: Send + 'static;
+    type Sink: SpeechSink;
+
+    fn open_sink(&mut self, audio: Self::Audio) -> Result<Self::Sink, String>;
+}
+
+pub trait SpeechBackend: Send + Sync + 'static {
+    type Output: SpeechOutput;
+
+    fn synthesize(
+        &self,
+        text: &str,
+        voice: Voice,
+        interrupted: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<<Self::Output as SpeechOutput>::Audio, String>;
+
+    fn create_output(&self) -> Self::Output;
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SleepTimer {
+    #[default]
+    Off,
+    Minutes15,
+    Minutes30,
+    ChapterEnd,
+}
+
+type RunnerFn = dyn Fn(Vec<NarrationChunk>, &Arc<Controls>) -> PlaybackResult + Send + Sync;
+
 #[derive(Default)]
-pub(crate) struct ReadAloud {
+pub struct ReadAloud {
     session: Option<Session>,
-    pub(crate) error: Option<String>,
+    sleep_timer: SleepTimer,
+    runner: Option<Arc<RunnerFn>>,
+    pub error: Option<String>,
 }
 
 #[derive(Default)]
 struct Controls {
     cancelled: AtomicBool,
+    sleep_deadline: Mutex<Option<Instant>>,
     paused: AtomicBool,
     playing: AtomicBool,
     active_range: Mutex<Option<std::ops::Range<usize>>>,
@@ -486,7 +551,6 @@ struct VoiceSelection {
     revision: u64,
 }
 
-#[cfg(any(target_os = "macos", windows, all(test, unix)))]
 #[derive(Debug, PartialEq, Eq)]
 enum ChunkAction {
     Stop,
@@ -497,6 +561,17 @@ enum ChunkAction {
 }
 
 impl Controls {
+    fn sleep_expired(&self, now: Instant) -> bool {
+        self.sleep_deadline
+            .lock()
+            .unwrap()
+            .is_some_and(|end| now >= end)
+    }
+
+    fn should_stop(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed) || self.sleep_expired(Instant::now())
+    }
+
     fn set_voice(&self, voice: Voice) {
         let mut current = self.voice.lock().unwrap();
         if current.voice != voice {
@@ -505,14 +580,12 @@ impl Controls {
         }
     }
 
-    #[cfg(any(target_os = "macos", windows, all(test, unix)))]
     fn selection(&self) -> VoiceSelection {
         *self.voice.lock().unwrap()
     }
 
-    #[cfg(any(target_os = "macos", windows, all(test, unix)))]
     fn chunk_action(&self, selection: VoiceSelection, finished: bool) -> ChunkAction {
-        if self.cancelled.load(Ordering::Relaxed) {
+        if self.should_stop() {
             ChunkAction::Stop
         } else if finished {
             ChunkAction::Advance
@@ -526,11 +599,9 @@ impl Controls {
     }
 }
 
-#[cfg(any(target_os = "macos", windows, all(test, unix)))]
 type SynthesisJob<T> = Result<thread::JoinHandle<Result<T, String>>, String>;
 
 /// A change invalidates both audio and errors from the old attempt for this chunk.
-#[cfg(any(target_os = "macos", windows, all(test, unix)))]
 fn current_audio<T>(
     controls: &Controls,
     mut attempt: (VoiceSelection, SynthesisJob<T>),
@@ -540,7 +611,7 @@ fn current_audio<T>(
         let (selection, job) = attempt;
         let result =
             job.and_then(|worker| worker.join().map_err(|_| "语音合成意外中断".to_owned())?);
-        if controls.cancelled.load(Ordering::Relaxed) {
+        if controls.should_stop() {
             return Ok(None);
         }
         let current = controls.selection();
@@ -556,8 +627,9 @@ struct Session {
     finished: mpsc::Receiver<PlaybackResult>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Status {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
     Idle,
     Loading,
     Playing,
@@ -565,9 +637,21 @@ pub(crate) enum Status {
 }
 
 impl ReadAloud {
-    pub(crate) const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
+    pub const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
 
-    pub(crate) fn start(&mut self, text: &str, anchor: usize, voice: Voice) {
+    pub fn with_backend<B: SpeechBackend>(backend: B) -> Self {
+        let backend = Arc::new(backend);
+        Self {
+            session: None,
+            sleep_timer: SleepTimer::Off,
+            runner: Some(Arc::new(move |chunks, controls| {
+                drive_chunks(chunks, controls, Arc::clone(&backend))
+            })),
+            error: None,
+        }
+    }
+
+    pub fn start(&mut self, text: &str, anchor: usize, voice: Voice) {
         self.stop();
         let chunks = narration_chunks(text, anchor);
         if chunks.is_empty() {
@@ -577,11 +661,15 @@ impl ReadAloud {
         let controls = Arc::new(Controls::default());
         controls.set_voice(voice);
         let worker_controls = Arc::clone(&controls);
+        let runner = self.runner.clone();
         let (send, finished) = mpsc::channel();
         match thread::Builder::new()
             .name("read-aloud".into())
             .spawn(move || {
-                let result = play(chunks, &worker_controls);
+                let result = match runner {
+                    Some(run) => run(chunks, &worker_controls),
+                    None => play(chunks, &worker_controls),
+                };
                 worker_controls.cancelled.store(true, Ordering::Relaxed);
                 let _ = send.send(result);
             }) {
@@ -590,8 +678,16 @@ impl ReadAloud {
         }
     }
 
-    pub(crate) fn poll(&mut self) {
+    pub fn poll(&mut self) {
+        self.poll_at(Instant::now());
+    }
+
+    pub fn poll_at(&mut self, now: Instant) {
         let Some(session) = &self.session else { return };
+        if session.controls.sleep_expired(now) {
+            self.stop();
+            return;
+        }
         let error = match session.finished.try_recv() {
             Ok(result) => result.err(),
             Err(mpsc::TryRecvError::Disconnected) => Some("朗读意外中断".into()),
@@ -601,7 +697,29 @@ impl ReadAloud {
         self.error = error;
     }
 
-    pub(crate) fn status(&self) -> Status {
+    pub fn set_sleep_timer(&mut self, timer: SleepTimer, now: Instant) {
+        let Some(session) = &self.session else { return };
+        let minutes = match timer {
+            SleepTimer::Minutes15 => Some(15),
+            SleepTimer::Minutes30 => Some(30),
+            SleepTimer::Off | SleepTimer::ChapterEnd => None,
+        };
+        *session.controls.sleep_deadline.lock().unwrap() =
+            minutes.map(|minutes| now + Duration::from_secs(minutes * 60));
+        self.sleep_timer = timer;
+    }
+
+    pub fn sleep_timer(&self) -> SleepTimer {
+        self.sleep_timer
+    }
+
+    pub fn sleep_remaining(&self, now: Instant) -> Option<Duration> {
+        let session = self.session.as_ref()?;
+        let deadline = *session.controls.sleep_deadline.lock().unwrap();
+        deadline.map(|end| end.saturating_duration_since(now))
+    }
+
+    pub fn status(&self) -> Status {
         match &self.session {
             None => Status::Idle,
             Some(session) if session.controls.paused.load(Ordering::Relaxed) => Status::Paused,
@@ -610,7 +728,7 @@ impl ReadAloud {
         }
     }
 
-    pub(crate) fn active_range(&self) -> Option<std::ops::Range<usize>> {
+    pub fn active_range(&self) -> Option<std::ops::Range<usize>> {
         self.session
             .as_ref()?
             .controls
@@ -620,22 +738,23 @@ impl ReadAloud {
             .clone()
     }
 
-    pub(crate) fn toggle_pause(&self) {
+    pub fn toggle_pause(&self) {
         if let Some(session) = &self.session {
             session.controls.paused.fetch_xor(true, Ordering::Relaxed);
         }
     }
 
-    pub(crate) fn set_voice(&self, voice: Voice) {
+    pub fn set_voice(&self, voice: Voice) {
         if let Some(session) = &self.session {
             session.controls.set_voice(voice);
         }
     }
 
-    pub(crate) fn stop(&mut self) {
+    pub fn stop(&mut self) {
         if let Some(session) = self.session.take() {
             session.controls.cancelled.store(true, Ordering::Relaxed);
         }
+        self.sleep_timer = SleepTimer::Off;
         self.error = None;
     }
 }
@@ -646,20 +765,200 @@ impl Drop for ReadAloud {
     }
 }
 
-#[cfg(any(target_os = "macos", windows))]
-fn play(chunks: Vec<NarrationChunk>, controls: &Arc<Controls>) -> PlaybackResult {
-    use rodio::{Decoder, OutputStreamBuilder, Sink};
+#[cfg(test)]
+mod sleep_timer_and_driver_tests {
+    use super::*;
 
-    let cli = installed_cli();
+    fn active_read_aloud() -> (ReadAloud, Arc<Controls>, mpsc::Sender<PlaybackResult>) {
+        let controls = Arc::new(Controls::default());
+        let (send, finished) = mpsc::channel();
+        let mut reader = ReadAloud::default();
+        reader.session = Some(Session {
+            controls: controls.clone(),
+            finished,
+        });
+        (reader, controls, send)
+    }
+
+    #[test]
+    fn voice_ids_round_trip_and_reject_unknown_values() {
+        for voice in Voice::ALL {
+            assert_eq!(Voice::parse_id(voice.id()), Some(voice));
+        }
+        assert_eq!(Voice::parse_id("unknown"), None);
+        assert_eq!(Voice::parse_id(""), None);
+    }
+
+    #[test]
+    fn sleep_timer_stops_at_deadline_even_while_paused() {
+        let (mut reader, controls, _send) = active_read_aloud();
+        let start = Instant::now();
+        reader.set_sleep_timer(SleepTimer::Minutes15, start);
+        reader.toggle_pause();
+
+        reader.poll_at(start + Duration::from_secs(899));
+        assert_eq!(reader.status(), Status::Paused);
+        assert!(!controls.cancelled.load(Ordering::Relaxed));
+        reader.poll_at(start + Duration::from_secs(900));
+        assert_eq!(reader.status(), Status::Idle);
+        assert!(controls.cancelled.load(Ordering::Relaxed));
+        assert_eq!(reader.sleep_timer(), SleepTimer::Off);
+    }
+
+    #[test]
+    fn turning_off_sleep_timer_keeps_playback_active() {
+        let (mut reader, controls, _send) = active_read_aloud();
+        let start = Instant::now();
+        reader.set_sleep_timer(SleepTimer::Minutes30, start);
+        assert_eq!(
+            reader.sleep_remaining(start),
+            Some(Duration::from_secs(1800))
+        );
+        reader.set_sleep_timer(SleepTimer::Off, start);
+
+        reader.poll_at(start + Duration::from_secs(1800));
+        assert!(!controls.cancelled.load(Ordering::Relaxed));
+        assert_eq!(reader.sleep_remaining(start), None);
+    }
+
+    #[test]
+    fn chapter_end_timer_waits_for_playback_completion_and_clears() {
+        let (mut reader, controls, send) = active_read_aloud();
+        let start = Instant::now();
+        reader.set_sleep_timer(SleepTimer::ChapterEnd, start);
+        reader.poll_at(start + Duration::from_secs(3600));
+        assert_eq!(reader.sleep_timer(), SleepTimer::ChapterEnd);
+        assert!(!controls.cancelled.load(Ordering::Relaxed));
+
+        send.send(Ok(())).unwrap();
+        reader.poll_at(start + Duration::from_secs(3601));
+        assert_eq!(reader.status(), Status::Idle);
+        assert_eq!(reader.sleep_timer(), SleepTimer::Off);
+    }
+
+    struct SilentSink {
+        done: Arc<AtomicBool>,
+    }
+    impl SpeechSink for SilentSink {
+        fn play(&self) {}
+        fn pause(&self) {}
+        fn stop(&self) {
+            self.done.store(true, Ordering::Relaxed);
+        }
+        fn empty(&self) -> bool {
+            self.done.load(Ordering::Relaxed)
+        }
+    }
+
+    struct SilentOutput {
+        gates: Arc<Mutex<Vec<(String, Voice, Arc<AtomicBool>)>>>,
+    }
+    impl SpeechOutput for SilentOutput {
+        type Audio = (String, Voice);
+        type Sink = SilentSink;
+
+        fn open_sink(&mut self, (text, voice): Self::Audio) -> Result<Self::Sink, String> {
+            let done = Arc::new(AtomicBool::new(false));
+            self.gates
+                .lock()
+                .unwrap()
+                .push((text, voice, Arc::clone(&done)));
+            Ok(SilentSink { done })
+        }
+    }
+
+    struct SilentBackend {
+        gates: Arc<Mutex<Vec<(String, Voice, Arc<AtomicBool>)>>>,
+    }
+    impl SpeechBackend for SilentBackend {
+        type Output = SilentOutput;
+
+        fn synthesize(
+            &self,
+            text: &str,
+            voice: Voice,
+            _interrupted: &(dyn Fn() -> bool + Send + Sync),
+        ) -> Result<(String, Voice), String> {
+            Ok((text.to_owned(), voice))
+        }
+
+        fn create_output(&self) -> Self::Output {
+            SilentOutput {
+                gates: Arc::clone(&self.gates),
+            }
+        }
+    }
+
+    #[test]
+    fn headless_backend_drives_paragraph_anchor_voice_retry_pause_and_completion() {
+        let gates = Arc::new(Mutex::new(Vec::new()));
+        let mut reader = ReadAloud::with_backend(SilentBackend {
+            gates: Arc::clone(&gates),
+        });
+        let text = "第一段跳过。\n第二段甲😀乙。\n第三段结尾。";
+        let anchor = text.find("甲").unwrap();
+        reader.start(text, anchor, Voice::Xiaoxiao);
+
+        let wait_until = |predicate: &dyn Fn(&ReadAloud) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if predicate(&reader) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for ReadAloud state");
+        };
+
+        wait_until(&|r| r.status() == Status::Playing);
+        let first_range = reader.active_range().expect("first chunk range");
+        assert_eq!(&text[first_range], "第二段甲😀乙。");
+
+        reader.toggle_pause();
+        assert_eq!(reader.status(), Status::Paused);
+        reader.set_voice(Voice::Yunxi);
+        wait_until(&|_| gates.lock().unwrap().len() >= 2);
+        assert_eq!(
+            gates.lock().unwrap()[1].1,
+            Voice::Yunxi,
+            "voice switch must resynthesize current chunk with new voice"
+        );
+        reader.toggle_pause();
+        wait_until(&|r| r.status() == Status::Playing);
+
+        gates.lock().unwrap()[1].2.store(true, Ordering::Relaxed);
+        wait_until(&|r| {
+            r.active_range()
+                .is_some_and(|range| &text[range] == "第三段结尾。")
+        });
+        gates.lock().unwrap()[2].2.store(true, Ordering::Relaxed);
+        wait_until(&|r| {
+            let mut probe = false;
+            if let Some(s) = &r.session {
+                probe = s.controls.cancelled.load(Ordering::Relaxed);
+            }
+            probe
+        });
+        reader.poll();
+        assert_eq!(reader.status(), Status::Idle);
+        assert_eq!(reader.error, None);
+    }
+}
+
+fn drive_chunks<B: SpeechBackend>(
+    chunks: Vec<NarrationChunk>,
+    controls: &Arc<Controls>,
+    backend: Arc<B>,
+) -> PlaybackResult {
     let prefetch = |text: &str, selection: VoiceSelection| {
-        let cli = cli.clone();
+        let backend = Arc::clone(&backend);
         let text = text.to_owned();
         let controls = Arc::clone(controls);
         thread::Builder::new()
             .name("edge-tts".into())
             .spawn(move || {
-                synthesize(&cli, &text, selection.voice, || {
-                    controls.cancelled.load(Ordering::Relaxed) || controls.selection() != selection
+                backend.synthesize(&text, selection.voice, &|| {
+                    controls.should_stop() || controls.selection() != selection
                 })
             })
             .map_err(|err| format!("无法启动语音合成：{err}"))
@@ -670,27 +969,18 @@ fn play(chunks: Vec<NarrationChunk>, controls: &Arc<Controls>) -> PlaybackResult
     };
     let mut remaining = chunks.iter().peekable();
     let mut next = None;
-    let mut stream = None;
+    let mut output = backend.create_output();
     while let Some(chunk) = remaining.next() {
         let mut attempt = next.take().unwrap_or_else(|| begin(chunk));
         'retry: loop {
-            let Some((selection, file)) = current_audio(controls, attempt, |selection| {
+            let Some((selection, audio)) = current_audio(controls, attempt, |selection| {
                 prefetch(&chunk.text, selection)
             })?
             else {
                 return Ok(());
             };
-            let decoded =
-                Decoder::try_from(file).map_err(|err| format!("无法解码朗读音频：{err}"))?;
-            if stream.is_none() {
-                stream = Some(
-                    OutputStreamBuilder::open_default_stream()
-                        .map_err(|err| format!("无法打开音频输出：{err}"))?,
-                );
-            }
-            let sink = Sink::connect_new(stream.as_ref().unwrap().mixer());
+            let sink = output.open_sink(audio)?;
             sink.pause();
-            sink.append(decoded);
             if next.is_none() {
                 next = remaining.peek().map(|chunk| begin(chunk));
             }
@@ -724,6 +1014,76 @@ fn play(chunks: Vec<NarrationChunk>, controls: &Arc<Controls>) -> PlaybackResult
         }
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn play(chunks: Vec<NarrationChunk>, controls: &Arc<Controls>) -> PlaybackResult {
+    use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink};
+
+    struct RodioSink(Sink);
+    impl SpeechSink for RodioSink {
+        fn play(&self) {
+            self.0.play();
+        }
+        fn pause(&self) {
+            self.0.pause();
+        }
+        fn stop(&self) {
+            self.0.stop();
+        }
+        fn empty(&self) -> bool {
+            self.0.empty()
+        }
+    }
+
+    struct RodioOutput(Option<OutputStream>);
+    impl SpeechOutput for RodioOutput {
+        type Audio = File;
+        type Sink = RodioSink;
+
+        fn open_sink(&mut self, file: File) -> Result<Self::Sink, String> {
+            let decoded =
+                Decoder::try_from(file).map_err(|err| format!("无法解码朗读音频：{err}"))?;
+            if self.0.is_none() {
+                self.0 = Some(
+                    OutputStreamBuilder::open_default_stream()
+                        .map_err(|err| format!("无法打开音频输出：{err}"))?,
+                );
+            }
+            let sink = Sink::connect_new(self.0.as_ref().unwrap().mixer());
+            sink.pause();
+            sink.append(decoded);
+            Ok(RodioSink(sink))
+        }
+    }
+
+    struct RodioBackend {
+        cli: PathBuf,
+    }
+    impl SpeechBackend for RodioBackend {
+        type Output = RodioOutput;
+
+        fn synthesize(
+            &self,
+            text: &str,
+            voice: Voice,
+            interrupted: &(dyn Fn() -> bool + Send + Sync),
+        ) -> Result<File, String> {
+            crate::read_aloud::synthesize(&self.cli, text, voice, interrupted)
+        }
+
+        fn create_output(&self) -> Self::Output {
+            RodioOutput(None)
+        }
+    }
+
+    drive_chunks(
+        chunks,
+        controls,
+        Arc::new(RodioBackend {
+            cli: installed_cli(),
+        }),
+    )
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]

@@ -9,6 +9,7 @@ mod find;
 mod local_reader;
 mod online_reader;
 mod preview_store;
+mod read_aloud_bridge;
 mod shelf_tools;
 mod startup;
 
@@ -64,7 +65,14 @@ fn main() {
             shelf_tools::prepare_source_config,
             shelf_tools::save_source_name,
             shelf_tools::export_library_backup,
-            shelf_tools::restore_library_backup
+            shelf_tools::restore_library_backup,
+            read_aloud_bridge::read_aloud_options,
+            read_aloud_bridge::read_aloud_state,
+            read_aloud_bridge::read_aloud_start,
+            read_aloud_bridge::read_aloud_toggle_pause,
+            read_aloud_bridge::read_aloud_set_voice,
+            read_aloud_bridge::read_aloud_set_sleep_timer,
+            read_aloud_bridge::read_aloud_stop
         ])
         .run(tauri::generate_context!())
         .expect("could not start the Qidu desktop preview");

@@ -1,17 +1,23 @@
 import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { Button } from "./components/ui/button";
 import { BottomLatch } from "./bottom-latch";
-import type { BookSource, LocalChapter, Position, ReadingSettings } from "./local-library";
-import { utf16Offset, visiblePosition } from "./reading-position";
+import type { BookSource, LocalChapter, Position, ReadingSettings, SpokenRange } from "./local-library";
+import { followScrollDelta, selectionStartUtf8, utf16Offset, visiblePosition } from "./reading-position";
 import { rangeForBytes } from "./reader-range";
 import type { TextMatch } from "./text-find";
 
-export type ReaderHandle = { capture: () => Position | undefined; locate: (match: TextMatch | undefined) => void };
+export type ReaderHandle = {
+  capture: () => Position | undefined;
+  locate: (match: TextMatch | undefined) => void;
+  speechStartAnchor: () => number;
+};
 
 type Props = {
   chapter: LocalChapter;
   settings: ReadingSettings;
   overlayOpen?: boolean;
+  spokenRange?: SpokenRange;
+  followSpoken?: boolean;
   onSelect: (id: string) => void;
   onPosition: (bookId: string, position: Position, origin?: BookSource) => void;
   initialMatch?: TextMatch;
@@ -20,15 +26,17 @@ type Props = {
 
 let lastAutoNextAt = 0;
 
-export function LocalReader({ chapter, settings, overlayOpen = false, onSelect, onPosition, initialMatch, ref }: Props) {
+export function LocalReader({ chapter, settings, overlayOpen = false, spokenRange, followSpoken = false, onSelect, onPosition, initialMatch, ref }: Props) {
   const text = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const layout = useRef(settings);
   const overlay = useRef(overlayOpen);
+  const following = useRef(followSpoken);
   const select = useRef(onSelect);
   const [latch] = useState(() => new BottomLatch());
   const [activeMatch, setActiveMatch] = useState(initialMatch);
   const [highlights, setHighlights] = useState<{ left: number; top: number; width: number; height: number }[]>([]);
+  const [spokenHighlights, setSpokenHighlights] = useState<{ left: number; top: number; width: number; height: number }[]>([]);
   const scrollToMatch = useRef(Boolean(initialMatch));
   const index = chapter.catalog.findIndex(({ id }) => id === chapter.chapter_id);
   const title = chapter.catalog[index]?.title;
@@ -39,9 +47,10 @@ export function LocalReader({ chapter, settings, overlayOpen = false, onSelect, 
   useLayoutEffect(() => {
     report.current = onPosition;
     overlay.current = overlayOpen;
+    following.current = followSpoken;
     select.current = onSelect;
     nextId.current = next?.id;
-  }, [onPosition, overlayOpen, onSelect, next]);
+  }, [onPosition, overlayOpen, followSpoken, onSelect, next]);
 
   function capture() {
     const body = text.current;
@@ -54,7 +63,19 @@ export function LocalReader({ chapter, settings, overlayOpen = false, onSelect, 
     report.current(chapter.book_id, position, chapter.origin);
     return position;
   }
-  useImperativeHandle(ref, () => ({ capture, locate: (match) => { scrollToMatch.current = Boolean(match); setActiveMatch(match ? { ...match } : undefined); } }));
+  function speechStartAnchor() {
+    const body = text.current;
+    const viewport = body?.closest(".workspace");
+    if (!body || !viewport) return 0;
+    const selected = selectionStartUtf8(body, window.getSelection());
+    if (selected !== undefined) return selected;
+    return visiblePosition(body, viewport, layout.current.font_size * layout.current.line_height).text_anchor?.[0] ?? 0;
+  }
+  useImperativeHandle(ref, () => ({
+    capture,
+    locate: (match) => { scrollToMatch.current = Boolean(match); setActiveMatch(match ? { ...match } : undefined); },
+    speechStartAnchor,
+  }));
 
   useLayoutEffect(() => {
     layout.current = settings;
@@ -66,12 +87,13 @@ export function LocalReader({ chapter, settings, overlayOpen = false, onSelect, 
     const allowed = Boolean(
       !document.body.inert
       && !overlayOpen
+      && !followSpoken
       && settings.auto_next_chapter
       && hasContent
       && next?.id,
     );
     latch.update(revision, isBottom, false, allowed);
-  }, [chapter.book_id, chapter.chapter_id, chapter.chapter_text, latch, next?.id, overlayOpen, settings]);
+  }, [chapter.book_id, chapter.chapter_id, chapter.chapter_text, latch, next?.id, overlayOpen, followSpoken, settings]);
 
   useLayoutEffect(() => {
     const body = text.current;
@@ -144,6 +166,42 @@ export function LocalReader({ chapter, settings, overlayOpen = false, onSelect, 
   }, [activeMatch, settings]);
 
   useLayoutEffect(() => {
+    const body = text.current, article = body?.closest("article"), viewport = body?.closest<HTMLElement>(".workspace");
+    if (!spokenRange || spokenRange.end <= spokenRange.start || !body || !article || !viewport) {
+      setSpokenHighlights([]);
+      return;
+    }
+    const { start, end } = spokenRange;
+    function measureSpoken() {
+      if (!body || !article || !viewport) return;
+      let rects = [...rangeForBytes(body, start, end).getClientRects()];
+      if (rects.length > 0 && followSpoken) {
+        const viewportRect = viewport.getBoundingClientRect();
+        const minTop = Math.min(...rects.map((r) => r.top));
+        const maxBottom = Math.max(...rects.map((r) => r.bottom));
+        const delta = followScrollDelta(minTop, maxBottom, viewportRect.top, viewport.clientHeight);
+        if (Math.abs(delta) >= 1) {
+          viewport.scrollTop += delta;
+          rects = [...rangeForBytes(body, start, end).getClientRects()];
+        }
+      }
+      const origin = article.getBoundingClientRect();
+      setSpokenHighlights(rects.map((rect) => ({
+        left: rect.left - origin.left,
+        top: rect.top - origin.top,
+        width: rect.width,
+        height: rect.height,
+      })));
+    }
+    measureSpoken();
+    const observer = new ResizeObserver(measureSpoken);
+    observer.observe(body);
+    observer.observe(article);
+    window.addEventListener("resize", measureSpoken);
+    return () => { observer.disconnect(); window.removeEventListener("resize", measureSpoken); };
+  }, [spokenRange?.start, spokenRange?.end, followSpoken, settings]);
+
+  useLayoutEffect(() => {
     const viewport = text.current?.closest<HTMLElement>(".workspace");
     if (!viewport) return;
     const revision = `${chapter.book_id}:${chapter.chapter_id}`;
@@ -152,12 +210,13 @@ export function LocalReader({ chapter, settings, overlayOpen = false, onSelect, 
     const isAllowed = () => Boolean(
       !document.body.inert
       && !overlay.current
+      && !following.current
       && layout.current.auto_next_chapter
       && hasContent
       && nextId.current,
     );
     const checkBottom = (downward: boolean) => {
-      if (latch.update(revision, isBottom(), downward, isAllowed()) && nextId.current) {
+      if (latch.update(revision, isBottom(), downward && !following.current, isAllowed()) && nextId.current) {
         lastAutoNextAt = performance.now();
         select.current(nextId.current);
       }
@@ -217,6 +276,7 @@ export function LocalReader({ chapter, settings, overlayOpen = false, onSelect, 
           <p key={number} style={{ marginTop: number ? settings.paragraph_gap : 0 }}>{line || <br />}</p>
         ))}
       </div>
+      <div className="spoken-highlight-layer" aria-hidden="true">{spokenHighlights.map((style, index) => <span key={index} data-spoken-highlight style={style} />)}</div>
       <div className="find-highlight-layer" aria-hidden="true">{highlights.map((style, index) => <span key={index} data-find-highlight style={style} />)}</div>
       <nav className="chapter-controls" aria-label="章节导航">
         <Button variant="ghost" disabled={!previous} onClick={() => previous && onSelect(previous.id)}>上一章</Button>

@@ -30,6 +30,8 @@ export type ReadingSettings = {
   preload: boolean;
   auto_next_chapter: boolean;
   shelf_sort: number;
+  read_aloud_voice: string;
+  read_aloud_follow: boolean;
 };
 
 export type LocalChapter = {
@@ -51,6 +53,8 @@ export const defaultReadingSettings: ReadingSettings = {
   preload: true,
   auto_next_chapter: true,
   shelf_sort: 0,
+  read_aloud_voice: "xiaoxiao",
+  read_aloud_follow: true,
 };
 
 export type ShelfReply = {
@@ -73,8 +77,8 @@ export function savePosition(bookId: string, position: Position) {
 
 export function saveSettings(settings: ReadingSettings) {
   // Shelf responses also include legacy preferences: send only this command's contract.
-  const { font_size, line_height, text_width, paragraph_gap, night, preload, auto_next_chapter, shelf_sort } = settings;
-  return invoke<void>("save_reading_settings", { settings: { font_size, line_height, text_width, paragraph_gap, night, preload, auto_next_chapter, shelf_sort } });
+  const { font_size, line_height, text_width, paragraph_gap, night, preload, auto_next_chapter, shelf_sort, read_aloud_voice, read_aloud_follow } = settings;
+  return invoke<void>("save_reading_settings", { settings: { font_size, line_height, text_width, paragraph_gap, night, preload, auto_next_chapter, shelf_sort, read_aloud_voice, read_aloud_follow } });
 }
 
 export function readChapter(bookId: string, chapterId?: string) {
@@ -143,4 +147,43 @@ export function exportLibraryBackup(path: string) {
 }
 export function restoreLibraryBackup(path: string) {
   return invoke<void>("restore_library_backup", { path });
+}
+
+export type ReadAloudStatus = "idle" | "loading" | "playing" | "paused";
+export type SleepTimerMode = "off" | "minutes15" | "minutes30" | "chapter_end";
+export type VoiceOption = { id: string; label: string };
+export type ReadAloudOptions = { supported: boolean; voices: VoiceOption[] };
+export type SpokenRange = { start: number; end: number };
+export type ReadAloudSnapshot = {
+  supported: boolean;
+  status: ReadAloudStatus;
+  book_id?: string;
+  chapter_id?: string;
+  active_range?: SpokenRange;
+  sleep_timer: SleepTimerMode;
+  sleep_remaining_secs?: number;
+  error?: string;
+};
+
+export async function readAloudOptions(): Promise<ReadAloudOptions> {
+  if (!isTauri()) return { supported: false, voices: [] };
+  return invoke<ReadAloudOptions>("read_aloud_options");
+}
+export function readAloudState() {
+  return invoke<ReadAloudSnapshot>("read_aloud_state");
+}
+export function startReadAloud(request: { book_id: string; chapter_id: string; origin?: BookSource; anchor: number; voice?: string }) {
+  return invoke<ReadAloudSnapshot>("read_aloud_start", { request });
+}
+export function toggleReadAloudPause() {
+  return invoke<ReadAloudSnapshot>("read_aloud_toggle_pause");
+}
+export function setReadAloudVoice(voice: string) {
+  return invoke<ReadAloudSnapshot>("read_aloud_set_voice", { voice });
+}
+export function setReadAloudSleepTimer(timer: SleepTimerMode) {
+  return invoke<ReadAloudSnapshot>("read_aloud_set_sleep_timer", { timer });
+}
+export function stopReadAloud() {
+  return invoke<ReadAloudSnapshot>("read_aloud_stop");
 }

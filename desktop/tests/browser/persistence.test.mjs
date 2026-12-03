@@ -288,6 +288,17 @@ async function fixture(writable = true) {
     window.fixture.hongguo_name ??= "红果";
     window.fixture.default_backup_path ??= "/tmp/qidu-backup.json";
     window.fixture.settings.shelf_sort ??= 0;
+    window.fixture.settings.read_aloud_voice ??= "xiaoxiao";
+    window.fixture.settings.read_aloud_follow ??= true;
+    window.readAloudSupported = true;
+    window.failReadAloud = "";
+    window.pauseReadAloudStart = false;
+    window.readAloudStartJobs = [];
+    window.readAloudState = {
+      supported: true,
+      status: "idle",
+      sleep_timer: "off",
+    };
     window.backups = JSON.parse(localStorage.getItem("backups") || "{}");
     window.failImportCommit = false;
     window.failBackup = false;
@@ -554,8 +565,81 @@ async function fixture(writable = true) {
           const saved = window.backups[args.path.trim()];
           if (!saved || window.failBackup) throw new Error("恢复失败，原记录保持不变");
           window.fixture = structuredClone(saved);
+          window.readAloudState = { supported: window.readAloudSupported, status: "idle", sleep_timer: "off" };
           localStorage.setItem("fixture", JSON.stringify(window.fixture));
           return;
+        }
+        if (command === "read_aloud_options") {
+          return {
+            supported: window.readAloudSupported,
+            voices: [
+              { id: "xiaoxiao", label: "晓晓 · 女声" },
+              { id: "xiaoyi", label: "晓伊 · 女声" },
+              { id: "yunxi", label: "云希 · 男声" },
+              { id: "yunjian", label: "云健 · 男声" },
+              { id: "yunxia", label: "云夏 · 男声" },
+              { id: "yunyang", label: "云扬 · 男声" },
+            ],
+          };
+        }
+        if (command === "read_aloud_state") {
+          return structuredClone(window.readAloudState);
+        }
+        if (command === "read_aloud_start") {
+          window.readAloudGeneration = (window.readAloudGeneration ?? 0) + 1;
+          const ticket = window.readAloudGeneration;
+          const runStart = () => {
+            if (ticket !== window.readAloudGeneration) {
+              return structuredClone(window.readAloudState);
+            }
+            const { book_id, chapter_id, anchor, voice } = args.request;
+            if (window.failReadAloud) {
+              window.readAloudState = { supported: window.readAloudSupported, status: "idle", sleep_timer: "off", error: window.failReadAloud };
+              return structuredClone(window.readAloudState);
+            }
+            const body = window.shortChapter ? "合成短章节。" : (window.changedText ? text.replaceAll("第20段", "第XX段") : text);
+            const encoder = new TextEncoder();
+            const bytes = encoder.encode(body);
+            let start = Math.min(anchor, bytes.length);
+            while (start > 0 && bytes[start - 1] !== 10) start--;
+            while (start < bytes.length && bytes[start] === 10) start++;
+            let end = start;
+            while (end < bytes.length && bytes[end] !== 10) end++;
+            window.lastReadAloudVoice = voice ?? window.fixture.settings.read_aloud_voice;
+            window.readAloudState = {
+              supported: window.readAloudSupported,
+              status: "playing",
+              book_id,
+              chapter_id,
+              active_range: { start, end },
+              sleep_timer: "off",
+            };
+            return structuredClone(window.readAloudState);
+          };
+          if (window.pauseReadAloudStart) {
+            return new Promise((resolve) => window.readAloudStartJobs.push(() => resolve(runStart())));
+          }
+          return runStart();
+        }
+        if (command === "read_aloud_toggle_pause") {
+          if (window.readAloudState.status === "playing") window.readAloudState.status = "paused";
+          else if (window.readAloudState.status === "paused") window.readAloudState.status = "playing";
+          return structuredClone(window.readAloudState);
+        }
+        if (command === "read_aloud_set_voice") {
+          window.lastReadAloudVoice = args.voice;
+          return structuredClone(window.readAloudState);
+        }
+        if (command === "read_aloud_set_sleep_timer") {
+          window.readAloudState.sleep_timer = args.timer;
+          window.readAloudState.sleep_remaining_secs =
+            args.timer === "minutes15" ? 900 : args.timer === "minutes30" ? 1800 : undefined;
+          return structuredClone(window.readAloudState);
+        }
+        if (command === "read_aloud_stop") {
+          window.readAloudGeneration = (window.readAloudGeneration ?? 0) + 1;
+          window.readAloudState = { supported: window.readAloudSupported, status: "idle", sleep_timer: "off" };
+          return structuredClone(window.readAloudState);
         }
         if (command.startsWith("save_")) {
           if (window.pauseWrites) await new Promise((resolve) => window.blockedWrites.push(resolve));
@@ -1554,6 +1638,178 @@ test("shelf sort, groups, pin/remove confirmations, local import, source config,
     await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "沉浸阅读", exact: true }).click();
     await page.getByRole("heading", { name: "江南来的雨" }).waitFor();
     assert.equal(await page.evaluate(() => fixture.books.find((b) => b.id === "local:test").position.item_id), "local-chapter:0", "stale reader state must not overwrite restored chapter 1");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("read-aloud starts from current paragraph or selection, highlights and follows spoken chunks without triggering auto-next, persists voice/follow, handles timers/errors, and stops on chapter/scene/close", async () => {
+  const { page, context, errors } = await fixture();
+  try {
+    await openBook(page);
+    await page.getByRole("heading", { name: "第一章 起点" }).waitFor();
+
+    // 1. Scroll down to paragraph ~15 and click 听书 -> starts from current visible paragraph!
+    await page.locator(".workspace").evaluate((el) => { el.scrollTop = 1600; el.dispatchEvent(new Event("scroll")); });
+    await page.getByRole("button", { name: "听书", exact: true }).click();
+    await page.getByText("正在朗读", { exact: true }).waitFor();
+    const firstStart = await page.evaluate(() => calls.findLast((c) => c.command === "read_aloud_start")?.args?.request);
+    assert.ok(firstStart && firstStart.anchor > 800, `expected anchor > 800 from scroll position, got ${JSON.stringify(firstStart)}`);
+    assert.ok(await page.locator("[data-spoken-highlight]").count() >= 1, "active spoken chunk must render non-invasive highlight");
+
+    // 2. Follow-along scrolling moves viewport to offscreen chunk AND reaching bottom does NOT trigger auto-next chapter!
+    const lastParagraphRange = await page.evaluate(() => {
+      const body = document.querySelector(".chapter-text");
+      const paragraphs = [...body.children];
+      const encoder = new TextEncoder();
+      let offset = 0;
+      for (let i = 0; i < paragraphs.length - 1; i++) offset += encoder.encode(paragraphs[i].textContent).length + 1;
+      const lastLen = encoder.encode(paragraphs.at(-1).textContent).length;
+      window.readAloudState = {
+        ...window.readAloudState,
+        active_range: { start: offset, end: offset + lastLen },
+      };
+      return { offset, lastLen };
+    });
+    assert.ok(lastParagraphRange.lastLen > 0);
+    await page.waitForFunction(() => {
+      const ws = document.querySelector(".workspace");
+      return ws && ws.scrollTop + ws.clientHeight >= ws.scrollHeight - 200;
+    });
+    // Even if user scrolls slightly at bottom while follow-along is playing, auto-next must stay suppressed!
+    await page.mouse.move(400, 360);
+    await page.mouse.wheel(0, 120);
+    await page.waitForTimeout(160);
+    assert.equal(await page.getByRole("heading", { name: "第一章 起点" }).count(), 1, "follow-along playback at bottom must not trigger auto-next chapter");
+
+    // 3. Unchecking 跟读滚动 stops pulling viewport back even when active_range advances to a new offscreen chunk, and persists read_aloud_follow + voice
+    const prevHighlightTop = await page.locator("[data-spoken-highlight]").first().evaluate((el) => el.style.top);
+    await page.getByRole("checkbox", { name: "跟读滚动" }).click();
+    await page.locator(".workspace").evaluate((el) => { el.scrollTop = 100; el.dispatchEvent(new Event("scroll")); });
+    await page.evaluate(() => {
+      const body = document.querySelector(".chapter-text");
+      const paragraphs = [...body.children];
+      const encoder = new TextEncoder();
+      const targetIdx = paragraphs.length - 5;
+      let offset = 0;
+      for (let i = 0; i < targetIdx; i++) offset += encoder.encode(paragraphs[i].textContent).length + 1;
+      const len = encoder.encode(paragraphs[targetIdx].textContent).length;
+      window.readAloudState = { ...window.readAloudState, active_range: { start: offset, end: offset + len } };
+    });
+    await page.waitForFunction((oldTop) => {
+      const el = document.querySelector("[data-spoken-highlight]");
+      return el && el.style.top !== oldTop;
+    }, prevHighlightTop);
+    assert.ok((await page.locator(".workspace").evaluate((el) => el.scrollTop)) < 300, "with follow unchecked, advancing active_range to offscreen paragraph must not pull scrollTop");
+
+    await page.getByRole("combobox", { name: "朗读声音" }).selectOption("yunxi");
+    assert.equal(await page.evaluate(() => window.lastReadAloudVoice), "yunxi", "voice change must notify backend immediately");
+    await page.waitForFunction(() => fixture.settings.read_aloud_voice === "yunxi" && fixture.settings.read_aloud_follow === false);
+
+    // 4. Pause/Resume + SleepTimer (15m countdown & chapter_end)
+    await page.getByRole("button", { name: "暂停", exact: true }).click();
+    await page.getByText("朗读已暂停", { exact: true }).waitFor();
+    await page.getByRole("combobox", { name: "定时停止" }).selectOption("minutes15");
+    await page.getByText("定时 15:00", { exact: true }).waitFor();
+    await page.getByRole("combobox", { name: "定时停止" }).selectOption("chapter_end");
+    await page.getByText("定时：本章结束", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "继续", exact: true }).click();
+    await page.getByText("正在朗读", { exact: true }).waitFor();
+
+    // 5. Focus Mode + narrow windows (480px, 520px, AND 530px breakpoint region) keep controls accessible without horizontal overflow!
+    for (const width of [480, 520, 530]) {
+      await page.setViewportSize({ width, height: 720 });
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `toolbar/aloud overflowed at ${width}px`);
+    }
+    await page.keyboard.press("F11");
+    await page.getByRole("button", { name: "退出专注" }).waitFor();
+    await page.getByText("正在朗读", { exact: true }).waitFor();
+    for (const width of [480, 530]) {
+      await page.setViewportSize({ width, height: 720 });
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `focus mode overflowed at ${width}px`);
+    }
+    await page.keyboard.press("Escape");
+    await page.getByRole("navigation", { name: "主导航" }).waitFor();
+    await page.getByText("正在朗读", { exact: true }).waitFor();
+
+    // 6. Stop + Pending start race + Text selection start (mid-paragraph emoji & trailing endContainer) + Error clearing on chapter nav
+    await page.getByRole("button", { name: "停止", exact: true }).click();
+    assert.equal(await page.locator("[data-spoken-highlight]").count(), 0);
+
+    // Pending start: 暂停 and 定时停止 must be disabled while starting, and clicking 停止 before start resolves must keep backend & UI idle!
+    await page.evaluate(() => { window.pauseReadAloudStart = true; });
+    await page.getByRole("button", { name: "开始朗读", exact: true }).click();
+    await page.waitForFunction(() => window.readAloudStartJobs.length === 1);
+    assert.equal(await page.getByRole("button", { name: "暂停", exact: true }).isDisabled(), true, "暂停 must be disabled while start IPC is pending");
+    assert.equal(await page.getByRole("combobox", { name: "定时停止" }).isDisabled(), true, "定时停止 must be disabled while start IPC is pending");
+    await page.getByRole("button", { name: "停止", exact: true }).click();
+    await page.evaluate(() => { window.pauseReadAloudStart = false; window.readAloudStartJobs.splice(0).forEach((fn) => fn()); });
+    await page.waitForTimeout(80);
+    assert.equal(await page.evaluate(() => window.readAloudState.status), "idle", "stopped pending start must remain idle on late resolve");
+    await page.getByRole("button", { name: "开始朗读", exact: true }).waitFor();
+
+    // Superseded pending start (#1) resolving after a newer start (#2) is active must NOT call stopReadAloud() on #2!
+    await page.evaluate(() => { window.pauseReadAloudStart = true; });
+    await page.getByRole("button", { name: "开始朗读", exact: true }).click();
+    await page.waitForFunction(() => window.readAloudStartJobs.length === 1);
+    await page.getByRole("button", { name: "停止", exact: true }).click();
+    await page.evaluate(() => { window.pauseReadAloudStart = false; });
+    await page.getByRole("button", { name: "开始朗读", exact: true }).click();
+    await page.getByRole("button", { name: "暂停", exact: true }).waitFor();
+    await page.evaluate(() => { window.readAloudStartJobs.splice(0).forEach((fn) => fn()); });
+    await page.waitForTimeout(80);
+    assert.equal(await page.evaluate(() => window.readAloudState.status), "playing", "late superseded start (#1) must not stop active newer start (#2)");
+    await page.getByRole("button", { name: "停止", exact: true }).click();
+
+    // Select mid-paragraph TEXT_NODE after emoji in paragraph 4 and extending onto .chapter-controls
+    const expectedMidOffset = await page.evaluate(() => {
+      const ps = [...document.querySelectorAll(".chapter-text p")];
+      const p4 = ps[4];
+      const textNode = p4.firstChild;
+      const idx = p4.textContent.indexOf("乙"); // right after "第4段 甲😀"
+      const range = document.createRange();
+      range.setStart(textNode, idx);
+      range.setEnd(document.querySelector(".chapter-controls"), 0);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      const enc = new TextEncoder();
+      const prefix = ps.slice(0, 4).reduce((sum, p) => sum + enc.encode(p.textContent).length + 1, 0);
+      return prefix + enc.encode(p4.textContent.slice(0, idx)).length;
+    });
+    await page.getByRole("button", { name: "开始朗读", exact: true }).click();
+    const selStart = await page.evaluate(() => calls.findLast((c) => c.command === "read_aloud_start")?.args?.request?.anchor);
+    assert.equal(selStart, expectedMidOffset, "mid-paragraph emoji selection extending past body must compute exact UTF-8 anchor");
+    await page.evaluate(() => window.getSelection()?.removeAllRanges());
+
+    // Chapter switch stops playback automatically
+    await page.keyboard.press("ArrowRight");
+    await page.getByRole("heading", { name: "第二章 渡口" }).waitFor();
+    await page.waitForFunction(() => window.readAloudState.status === "idle");
+
+    // Provider error surfaces alert in read-aloud bar AND clears when navigating to another chapter
+    await page.evaluate(() => { window.failReadAloud = "找不到朗读组件，请重新打开完整的栖读应用。"; });
+    await page.getByRole("button", { name: "开始朗读", exact: true }).click();
+    await page.getByRole("alert").filter({ hasText: "找不到朗读组件" }).waitFor();
+    await page.keyboard.press("ArrowLeft");
+    await page.getByRole("heading", { name: "第一章 起点" }).waitFor();
+    assert.equal(await page.getByRole("alert").filter({ hasText: "找不到朗读组件" }).count(), 0, "chapter switch must clear stale idle read-aloud error");
+    await page.keyboard.press("ArrowRight");
+    await page.getByRole("heading", { name: "第二章 渡口" }).waitFor();
+
+    // Scene switch & window close stop active playback
+    await page.evaluate(() => { window.failReadAloud = ""; });
+    await page.getByRole("button", { name: "开始朗读", exact: true }).click();
+    await page.getByText("正在朗读", { exact: true }).waitFor();
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "收藏", exact: true }).click();
+    await page.waitForFunction(() => window.readAloudState.status === "idle");
+
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "沉浸阅读", exact: true }).click();
+    await page.getByRole("heading", { name: "第二章 渡口" }).waitFor();
+    await page.getByRole("button", { name: "听书", exact: true }).click();
+    await page.getByText("正在朗读", { exact: true }).waitFor();
+    await page.evaluate(() => window.triggerClose());
+    await page.waitForFunction(() => window.destroyed === true);
+    assert.equal(await page.evaluate(() => window.readAloudState.status), "idle");
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
