@@ -95,9 +95,13 @@
 
 下载与导出增量记录（`7f20a53`）：根项目 Rust 210 通过 / 11 忽略，Tauri Rust 53 通过 / 3 忽略，Node 单测 13 通过，Playwright 浏览器回归 30 通过；Tauri debug/no-bundle 构建通过并原子更新 `standalone/qidu-desktop-preview`（SHA-256 `971a50b5df280ee7a57c6444db345833fe26f2b65a7f70e544c6aa5a560500f4`），隔离 `HOME` 无 Vite 原生启动通过，正式书库 `library.json` SHA-256 未变。独立审查（`ses_dc5051b1cffehtM5CN32X6ddCZ`）两轮复核 0 Critical / 0 Important / 0 Minor。
 
-## 第 5 批：设置与辅助功能（已完成阅读统计与周报，其余按指令不再继续）
+## 第 5 批：设置与辅助功能
 
 - [x] 对齐阅读/朗读时长统计与书架「阅读周报」（本周/上周切换、周一至周日本地日历、前台 5 分钟活动窗口、后台真实朗读输出优先去重、跨午夜拆分、休眠/时钟跳变防补记、移出书架保留书名快照、备份导出恢复与落盘容错）；详见 [阅读统计与周报增量](2026-12-03-qidu-reading-weekly-report.md)。
-- [-] 第 5 批剩余项（AI 设置与整本书章节热度图）及第 6 批（打包发布收口）：按用户指令暂不继续实施。
+- [x] 对齐 AI 模型设置、章节已读标记与章节张力热力图，并新增「关于栖读」；详见 [AI 设置与章节热力图增量](2026-12-03-qidu-ai-heatmap-about.md)。
+- [x] 将正式桌面发布入口切换为 Tauri，并保留 `--legacy-egui` 回退；详见 [Tauri 发布计划](2026-12-03-qidu-tauri-release.md)。
+- [ ] 完成 macOS DMG 与 Windows/Linux 发布归档核验；macOS `.app` 中的回退与朗读资源已验证，DMG 创建在本机 Finder AppleEvent 阶段超时（`-1712`），Windows/Linux 产物待 CI。
 
 阅读统计与周报增量记录：根项目 Rust 220 通过 / 11 忽略，Tauri Rust 58 通过 / 3 忽略，Node 单测 13 通过，Playwright 浏览器回归 31 通过，`npm --prefix desktop run build` 构建通过；Tauri debug/no-bundle 构建通过并原子更新 `standalone/qidu-desktop-preview`（SHA-256 `2a1c094576220404aba48a1ce97abf5f1dd13054aa8a11934e65c6c342282e40`），隔离 `HOME` 无 Vite 原生启动通过，正式书库 `library.json` SHA-256 未变。
+
+AI 设置、章节热力图与 Tauri 发布增量记录：根项目 Rust 226 通过 / 11 忽略，Tauri Rust 64 通过 / 3 忽略，前端单测 13 通过、浏览器回归 35 通过、前端构建与 Python 打包 helper 测试通过。macOS release `.app` 已核验 arm64、签名、`qidu-legacy` 和主/回退朗读 helper 的目录结构及启动；完整 DMG 步骤因本机 Finder AppleEvent 超时而未完成。正式书库 `library.json` SHA-256 仍为基线 `028c5140ff3ba316175f2c54a9d83fd9429f677484d3b8ef957bb1996c6bee8a`。

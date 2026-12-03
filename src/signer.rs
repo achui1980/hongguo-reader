@@ -52,6 +52,57 @@ impl Default for SignerConfig {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_signer_program(config: &SignerConfig) -> OsString {
+    use std::{ffi::OsStr, os::unix::fs::PermissionsExt, path::Path};
+
+    if config.program != "java" {
+        return config.program.clone();
+    }
+    let environment = |key: &str| {
+        config
+            .env
+            .get(OsStr::new(key))
+            .cloned()
+            .or_else(|| std::env::var_os(key))
+            .filter(|value| !value.is_empty())
+    };
+    let executable = |path: &Path| {
+        path.metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    };
+    if let Some(path) = environment("PATH") {
+        for directory in std::env::split_paths(&path) {
+            let java = directory.join("java");
+            // Finder sees Apple's launcher stub, not shell-managed JDKs.
+            if executable(&java)
+                && !java
+                    .canonicalize()
+                    .is_ok_and(|path| path == Path::new("/usr/bin/java"))
+            {
+                return java.into_os_string();
+            }
+        }
+    }
+    if let Some(home) = environment("JAVA_HOME") {
+        let java = Path::new(&home).join("bin/java");
+        if executable(&java) {
+            return java.into_os_string();
+        }
+    }
+    let sdkman = environment("SDKMAN_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| environment("HOME").map(|home| Path::new(&home).join(".sdkman")));
+    if let Some(sdkman) = sdkman {
+        let java = sdkman.join("candidates/java/current/bin/java");
+        if executable(&java) {
+            return java.into_os_string();
+        }
+    }
+    // Keep the system launcher for JDKs registered with macOS.
+    config.program.clone()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignerError {
     Config,
@@ -200,7 +251,11 @@ impl Signer {
         {
             return Err(SignerError::Config);
         }
-        let mut command = Command::new(&config.program);
+        #[cfg(target_os = "macos")]
+        let program = macos_signer_program(&config);
+        #[cfg(not(target_os = "macos"))]
+        let program = config.program.clone();
+        let mut command = Command::new(program);
         // Freeze exactly the identity environment delivered to this child,
         // including inherited values. Later config/env changes cannot rebind it.
         let device = config

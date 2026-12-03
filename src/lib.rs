@@ -1,6 +1,8 @@
+pub mod ai_model;
 pub mod api;
 pub mod app;
 pub mod bookstore;
+pub mod chapter_heatmap;
 pub mod covers;
 pub mod crypto;
 pub mod identity;
@@ -21,5 +23,5 @@ pub mod worker;
 mod app_tests;
 pub mod book_download;
 pub mod read_aloud;
-pub mod reading_stats;
 mod reader_cache;
+pub mod reading_stats;

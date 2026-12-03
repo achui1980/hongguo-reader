@@ -18,7 +18,7 @@ type Props = {
   overlayOpen?: boolean;
   spokenRange?: SpokenRange;
   followSpoken?: boolean;
-  onSelect: (id: string) => void;
+  onSelect: (id: string, markCurrentRead?: boolean) => void;
   onPosition: (bookId: string, position: Position, origin?: BookSource) => void;
   onHumanScroll?: () => void;
   initialMatch?: TextMatch;
@@ -35,6 +35,7 @@ export function LocalReader({ chapter, settings, overlayOpen = false, spokenRang
   const following = useRef(followSpoken);
   const select = useRef(onSelect);
   const humanScroll = useRef(onHumanScroll);
+  const previousId = useRef<string | undefined>(undefined);
   const programmaticScrollTop = useRef<number | undefined>(undefined);
   const lastScrollTop = useRef(0);
   const lastHumanScrollReportAt = useRef(0);
@@ -55,8 +56,9 @@ export function LocalReader({ chapter, settings, overlayOpen = false, spokenRang
     following.current = followSpoken;
     select.current = onSelect;
     humanScroll.current = onHumanScroll;
+    previousId.current = previous?.id;
     nextId.current = next?.id;
-  }, [onPosition, overlayOpen, followSpoken, onSelect, onHumanScroll, next]);
+  }, [onPosition, overlayOpen, followSpoken, onSelect, onHumanScroll, previous, next]);
 
   function capture() {
     const body = text.current;
@@ -225,6 +227,7 @@ export function LocalReader({ chapter, settings, overlayOpen = false, spokenRang
     const revision = `${chapter.book_id}:${chapter.chapter_id}`;
     const hasContent = chapter.chapter_text.trim().length > 0;
     const isBottom = () => viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 8;
+    const isTop = () => viewport.scrollTop <= 8;
     const isAllowed = () => Boolean(
       !document.body.inert
       && !overlay.current
@@ -236,8 +239,16 @@ export function LocalReader({ chapter, settings, overlayOpen = false, spokenRang
     const checkBottom = (downward: boolean) => {
       if (latch.update(revision, isBottom(), downward && !following.current, isAllowed()) && nextId.current) {
         lastAutoNextAt = performance.now();
-        select.current(nextId.current);
+        select.current(nextId.current, true);
       }
+    };
+    const checkPrevious = (upward: boolean) => {
+      const previousChapterId = previousId.current;
+      if (!upward || !isTop() || !previousChapterId || !hasContent || document.body.inert || overlay.current || following.current) return;
+      const now = performance.now();
+      if (now - lastAutoNextAt < 140) return;
+      lastAutoNextAt = now;
+      select.current(previousChapterId);
     };
     let timer: ReturnType<typeof setTimeout> | undefined;
     let rafId: number | undefined;
@@ -279,7 +290,12 @@ export function LocalReader({ chapter, settings, overlayOpen = false, spokenRang
       lastBlockedWheelAt = 0;
       const lineHeight = layout.current.font_size * layout.current.line_height;
       const scale = event.deltaMode === 1 ? lineHeight : event.deltaMode === 2 ? viewport.clientHeight : 1;
-      if (event.deltaY * scale < 4) return;
+      const delta = event.deltaY * scale;
+      if (delta <= -4) {
+        checkPrevious(true);
+        return;
+      }
+      if (delta < 4) return;
       checkBottom(true);
     };
     const onTouchMove = () => {
@@ -342,7 +358,12 @@ export function LocalReader({ chapter, settings, overlayOpen = false, spokenRang
       <div className="find-highlight-layer" aria-hidden="true">{highlights.map((style, index) => <span key={index} data-find-highlight style={style} />)}</div>
       <nav className="chapter-controls" aria-label="章节导航">
         <Button variant="ghost" disabled={!previous} onClick={() => previous && onSelect(previous.id)}>上一章</Button>
-        <Button variant="ghost" disabled={!next} onClick={() => next && onSelect(next.id)}>下一章</Button>
+        <Button variant="ghost" disabled={!next} onClick={() => {
+          if (!next) return;
+          const viewport = text.current?.closest<HTMLElement>(".workspace");
+          const atBottom = Boolean(viewport && viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 8);
+          onSelect(next.id, atBottom && chapter.chapter_text.trim().length > 0);
+        }}>下一章</Button>
       </nav>
     </article>
   );

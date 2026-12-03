@@ -1,4 +1,4 @@
-# 栖读桌面开发预览
+# 栖读桌面端开发说明
 
 从仓库根目录运行（需要 Rust、Node.js 22.12+ 及 [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/)）：
 
@@ -10,6 +10,8 @@ npm --prefix desktop run tauri dev
 `npm --prefix desktop run build` 单独检查 TypeScript 并构建前端。
 
 正常启动与旧版相同：自动读取 `HG_READER_DATA_DIR` 指定的目录，未指定时读取 `~/Library/Application Support/hongguo-reader-demo`，使用原有 `library.json`、`runtime.json`、身份、密钥及缓存。首次显示已有书架；打开「发现」即可使用旧版已配置好的红果书源。**不需要设置预览环境变量、复制书库或重新配置书源。** 请先关闭旧版或另一个新界面窗口，避免两个入口同时修改书库。
+
+macOS 从 Finder 启动时不会读取终端的 shell 配置。签名器保留显式程序路径与 PATH 中实际 Java 的优先级，随后检查 `JAVA_HOME`、SDKMAN 当前 JDK（`SDKMAN_DIR` 或 `~/.sdkman`），最后使用 macOS 系统 Java 启动器；无需为 Finder 手动配置全局 PATH。
 
 只有开发、自动化或并行验收需要独立测试目录时，才使用以下可选覆盖（目录必须已存在，不能指向在用目录）：
 
@@ -51,6 +53,8 @@ QIDU_PREVIEW_LIBRARY_DIR="/绝对路径/预览书库副本" npm --prefix desktop
 - **下载本章正文 / 下载整本正文**（仅红果在线书籍；本地导入书籍正文已在本机，菜单项保持禁用提示）：将当前章或全书章节固定写入 `reader-cache.sqlite` 的 `offline_v1` 表并登记书架目录（保留未知字段，执行「清除阅读缓存」仍继续离线可读）。整本下载在后台单飞执行并显示已完成章数进度，期间可继续阅读、切章或切换到书架查看进度；点击「取消任务」保留已完成章节，重新启动「下载整本正文」自动跳过已存离线章节继续断点下载。
 - **导出本章听书 MP3 / 导出整本听书 MP3**（macOS / Windows，支持本地与红果书籍）：可选择 6 种朗读音色与保存路径（macOS 支持「浏览…」原生选择文件或文件夹，自动补齐 `.mp3` 后缀并拒绝覆盖已有文件/符号链接或写入阅读器内部数据目录）。单章导出以临时文件写入并显示分段合成进度，取消时不残留半成品文件；整本导出生成 `栖读 - <书名> - <哈希> - <音色>` 子目录并按 `0001 - <章名> - <哈希>.mp3` 逐章落盘，取消后保留已完成章节，以同一父目录和音色再次导出自动跳过已有非空 MP3 文件实现断点续传。删除关联书籍、清理未收藏记录、恢复备份或关闭窗口时自动取消正在进行的关联下载/导出任务。
 
+阅读章节时，点击「更多」可手动标记/撤销本章已读、打开 AI 模型设置、章节热力图和「关于栖读」。AI 配置独立保存在本机 `ai-settings.json`（Unix 权限 `0600`），不进入书库备份；连接测试只发送固定短句。热力图只分析已读章节与本机已有正文，红果书籍只读正文缓存，不会为了分析而联网下载章节；分析正文会发送到已配置的模型服务。读完章节并从章末「下一章」或触底自动翻章时会自动标记已读，目录、方向键、书签与查找跳转不会标记。
+
 ## 无需 npm 常驻的启动方式（macOS）
 
 从仓库根目录构建内嵌前端资源的可执行文件，并复制到独立位置：
@@ -58,11 +62,11 @@ QIDU_PREVIEW_LIBRARY_DIR="/绝对路径/预览书库副本" npm --prefix desktop
 ```sh
 npm --prefix desktop run tauri build -- --debug --no-bundle
 mkdir -p desktop/src-tauri/target/standalone
-cp desktop/src-tauri/target/debug/qidu-desktop-preview desktop/src-tauri/target/standalone/qidu-desktop-preview
-./desktop/src-tauri/target/standalone/qidu-desktop-preview
+cp desktop/src-tauri/target/debug/qidu desktop/src-tauri/target/standalone/qidu
+./desktop/src-tauri/target/standalone/qidu
 ```
 
-运行这份独立产物不需要 Node.js、Rust 或 Vite 服务；构建仍需开发工具。可直接打开 `standalone/qidu-desktop-preview`，自动读取旧版配置和书架。不要直接把 `target/debug/` 下的可执行文件当作稳定入口：后续 `tauri dev` 或普通 Cargo 构建可能将它替换成依赖端口 1420 的开发产物，导致脱离开发服务器时白屏。`standalone/` 下的副本只在手动更新时更换。
+运行这份独立产物不需要 Node.js、Rust 或 Vite 服务；构建仍需开发工具。它自动读取旧版配置和书架。不要直接把 `target/debug/` 下的可执行文件当作稳定入口：后续 `tauri dev` 或普通 Cargo 构建可能将它替换成依赖端口 1420 的开发产物，导致脱离开发服务器时白屏。
 
 ## 自动保存与兼容性
 
@@ -71,7 +75,7 @@ cp desktop/src-tauri/target/debug/qidu-desktop-preview desktop/src-tauri/target/
 - 按字段修改 `library.json`，保留当前界面暂不认识的数据（如 AI 已读章节与未来扩展字段）。通过同目录临时文件原子替换，每次保存前在 `preview-backups/` 中轮换保留最近五份完整旧文件；这不是五个会话或五天的备份。
 - 同一书库只允许一个新界面进程持有 `.qidu-preview.lock`。请勿同时用旧版 egui 或其他程序编辑该书库，旧版不识别此锁。锁文件在退出后可以保留，不代表仍有进程占用。
 - 书架工具栏提供「阅读周报」：默认展示本周（周一至周日，本地日历），可切换查看上周，汇总总时长、阅读天数、阅读/朗读分项时长、七天每日明细及按时长降序的书籍列表（不足 1 分钟的非零时长显示「不到 1 分钟」，无记录显示「暂无记录」；已移出书架的书籍保留历史书名快照）。阅读仅在窗口前台、正文成功展示且存在真实打开/切章或人工滚动时开启 5 分钟计时窗口（失焦或离开阅读页立即结束，重新聚焦后需操作正文才恢复；程序化恢复位置与朗读跟读自动滚动不续期）；朗读仅累计实际音频输出时段（合成等待与暂停不计朗读），后台失焦仍累计且重叠时段优先归入朗读；跨午夜按本地日期拆分，休眠或时钟跳变超过阈值时不补记未知时长；落盘失败时保留内存累计待重试，备份导出与恢复完整同步统计记录。
-- 书架支持：收藏/阅读历史/全部记录切换、书架排序（最近阅读/书名排序/作者排序）持久化、自定义分组管理（新建/重命名/删除确认及单书移动分组）、单书收藏开关、单书「移除…」确认与「清理未收藏记录…」确认、「导入书籍…」（支持 TXT / EPUB / MOBI 系统选文件、路径或 HTTP(S) 下载链接预览、改名确认及保存失败回滚新副本）、「书源管理…」（红果 v1 配置读取与显示名修改）以及「备份与恢复…」（`qidu-library` v1 导出与兼容旧版 `library.json` 恢复确认）。AI 设置与章节热度将在后续增量补齐。
+- 书架支持：收藏/阅读历史/全部记录切换、书架排序（最近阅读/书名排序/作者排序）持久化、自定义分组管理（新建/重命名/删除确认及单书移动分组）、单书收藏开关、单书「移除…」确认与「清理未收藏记录…」确认、「导入书籍…」（支持 TXT / EPUB / MOBI 系统选文件、路径或 HTTP(S) 下载链接预览、改名确认及保存失败回滚新副本）、「书源管理…」（红果 v1 配置读取与显示名修改）以及「备份与恢复…」（`qidu-library` v1 导出与兼容旧版 `library.json` 恢复确认）。发布包默认启动 Tauri；传入 `--legacy-egui` 会启动随包提供的旧 egui 阅读器以便回退。
 
 ## 验证
 

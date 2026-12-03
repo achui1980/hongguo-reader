@@ -50,6 +50,37 @@ test("aggregate books render before completion, partial failure retries and fina
     assert.deepEqual(errors,[]);
   } finally {await context.close();}
 });
+
+test("search results automatically load the next page when the discovery scroller reaches the bottom", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await page.getByRole("button", { name: "发现", exact: true }).click();
+    await page.evaluate(() => { window.longSearch = true; });
+    await page.getByLabel("搜索红果小说").fill("长搜索");
+    await page.getByRole("button", { name: "搜索", exact: true }).click();
+    await page.getByRole("heading", { name: "长搜索第30本", exact: true }).waitFor();
+    const workspace = page.locator(".workspace");
+    await workspace.evaluate((element) => { element.scrollTop = element.scrollHeight; });
+    await page.getByRole("heading", { name: "长搜索续页", exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.calls.filter((call) => call.command === "online_search" && call.args.offset === 3).length), 1);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("bookstore automatically loads the next page when the discovery scroller reaches the bottom", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await page.getByRole("button", { name: "发现", exact: true }).click();
+    await page.evaluate(() => { window.longBrowse = true; });
+    await page.getByRole("navigation", { name: "红果发现入口" }).getByRole("button", { name: "书城", exact: true }).click();
+    await page.getByRole("heading", { name: "书城第29卷", exact: true }).waitFor();
+    const workspace = page.locator(".workspace");
+    await workspace.evaluate((element) => { element.scrollTop = element.scrollHeight; });
+    await page.getByRole("heading", { name: "书城续页", exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.calls.filter((call) => call.command === "online_browse" && call.args.query.offset === 8).length), 1);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
 before(async () => {
   server = await createServer({ root: fileURLToPath(new URL("../..", import.meta.url)), server: { host: "127.0.0.1", port: 0 } });
   await server.listen();
@@ -290,6 +321,12 @@ async function fixture(writable = true) {
     window.fixture.settings.shelf_sort ??= 0;
     window.fixture.settings.read_aloud_voice ??= "xiaoxiao";
     window.fixture.settings.read_aloud_follow ??= true;
+    window.fixture.read_chapters ??= {};
+    window.aiConfig = JSON.parse(localStorage.getItem("aiConfig") || "null");
+    window.aiProbeConfig = null;
+    window.heatmapRunning = false;
+    window.heatmapSnapshotOverride = null;
+    window.lastHeatmapBookId = "";
     window.readAloudSupported = true;
     window.failReadAloud = "";
     window.pauseReadAloudStart = false;
@@ -308,6 +345,8 @@ async function fixture(writable = true) {
     window.failWrites = false;
     window.failFind = false;
     window.changedText = false;
+    window.longSearch = false;
+    window.longCatalog = localStorage.getItem("longCatalog") === "1";
     window.pauseFind = false;
     window.findJobs = [];
     window.failOnlineSearch = false;
@@ -370,6 +409,77 @@ async function fixture(writable = true) {
         if (command === "plugin:event|unlisten") return;
         if (command === "plugin:window|destroy") { window.destroyed = true; return; }
         if (command === "local_shelf") return structuredClone(window.fixture);
+        if (command === "ai_settings_get") return {
+          ...(window.fixture.ai_config || { base_url: "", model: "", api_key: "" }),
+          configured: Boolean(window.fixture.ai_config?.base_url && window.fixture.ai_config?.model),
+          endpoint: window.fixture.ai_config?.base_url ? `${window.fixture.ai_config.base_url.replace(/\/+$/, "")}/chat/completions` : undefined,
+        };
+        if (command === "ai_settings_save") {
+          window.fixture.ai_config = structuredClone(args.config);
+          localStorage.setItem("fixture", JSON.stringify(window.fixture));
+          return {
+            ...structuredClone(args.config),
+            configured: Boolean(args.config.base_url && args.config.model),
+            endpoint: `${args.config.base_url.replace(/\/+$/, "")}/chat/completions`,
+          };
+        }
+        if (command === "ai_settings_probe") {
+          window.aiProbeConfig = structuredClone(args.config);
+          return "连接测试通过";
+        }
+        if (command === "set_chapter_read") {
+          const ids = window.fixture.read_chapters[args.bookId] || [];
+          window.fixture.read_chapters[args.bookId] = args.read
+            ? [...new Set([...ids, args.chapterId])]
+            : ids.filter((id) => id !== args.chapterId);
+          if (!window.fixture.read_chapters[args.bookId].length) delete window.fixture.read_chapters[args.bookId];
+          localStorage.setItem("fixture", JSON.stringify(window.fixture));
+          return true;
+        }
+        if (command === "heatmap_state" || command === "heatmap_start") {
+          window.lastHeatmapBookId = args.bookId;
+          if (window.heatmapSnapshotOverride && !window.holdHeatmap) return structuredClone(window.heatmapSnapshotOverride);
+          const catalog = args.bookId === "100"
+            ? [{ id: "10", title: "第一章 雾起" }, { id: "11", title: "第二章 归舟" }]
+            : [{ id: "local-chapter:0", title: "第一章 起点" }, { id: "local-chapter:1", title: "第二章 渡口" }, ...(window.threeChapters ? [{ id: "local-chapter:2", title: "第三章 远行" }] : [])];
+          const read = window.fixture.read_chapters[args.bookId] || [];
+          const configured = Boolean(window.fixture.ai_config?.base_url && window.fixture.ai_config?.model);
+          const started = command === "heatmap_start" && !window.holdHeatmap;
+          if (command === "heatmap_start") window.heatmapRunning = Boolean(window.holdHeatmap);
+          return {
+            book_id: args.bookId,
+            configured,
+            endpoint: configured ? `${window.fixture.ai_config.base_url.replace(/\/+$/, "")}/chat/completions` : undefined,
+            running: window.heatmapRunning,
+            completed: started ? read.length : 0,
+            skipped: 0,
+            failed: 0,
+            chapters: catalog.map((item) => ({
+              ...item,
+              is_read: read.includes(item.id),
+              status: !read.includes(item.id) ? "unread" : started ? "rated" : "pending",
+              ...(started && read.includes(item.id) ? { score: 3 } : {}),
+            })),
+          };
+        }
+        if (command === "heatmap_cancel") {
+          window.heatmapRunning = false;
+          const config = window.fixture.ai_config;
+          const read = window.fixture.read_chapters[window.lastHeatmapBookId] || [];
+          const catalog = [{ id: "local-chapter:0", title: "第一章 起点" }, { id: "local-chapter:1", title: "第二章 渡口" }, ...(window.threeChapters ? [{ id: "local-chapter:2", title: "第三章 远行" }] : [])];
+          return {
+            book_id: window.lastHeatmapBookId,
+            configured: Boolean(config?.base_url && config?.model),
+            endpoint: config?.base_url ? `${config.base_url.replace(/\/+$/, "")}/chat/completions` : undefined,
+            running: false,
+            completed: 0,
+            skipped: 0,
+            failed: 0,
+            notice: "已取消；已发送的请求无法撤回",
+            chapters: catalog.map((item) => ({ ...item, is_read: read.includes(item.id), status: read.includes(item.id) ? "pending" : "unread" })),
+          };
+        }
+        if (command === "heatmap_shutdown") return;
         if (command === "cover_image") {
           if (window.pendingCovers) return { state: "pending" };
           const reply = args.bookId === "200" ? { state: "missing" } : { state: "ready", data_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==" };
@@ -413,9 +523,11 @@ async function fixture(writable = true) {
           const position = book.position;
           const id = args.chapterId || position?.item_id || "local-chapter:0";
           const body = window.shortChapter ? "合成短章节。" : (window.changedText ? text.replaceAll("第20段", "第XX段") : text);
-          const catalog = [{ id: "local-chapter:0", title: "第一章 起点" }, { id: "local-chapter:1", title: "第二章 渡口" }];
-          if (window.threeChapters) catalog.push({ id: "local-chapter:2", title: "第三章 远行" });
-          return { book_id: book.id, book_title: book.title, chapter_id: id, chapter_text: body, catalog, position: position?.item_id === id ? position : null, origin: "local" };
+          const catalog = window.longCatalog
+            ? Array.from({ length: 500 }, (_, index) => ({ id: `local-chapter:${index}`, title: `第${index + 1}章 ${index === 499 ? "远行" : "起点"}` }))
+            : [{ id: "local-chapter:0", title: "第一章 起点" }, { id: "local-chapter:1", title: "第二章 渡口" }];
+          if (!window.longCatalog && window.threeChapters) catalog.push({ id: "local-chapter:2", title: "第三章 远行" });
+          return { book_id: book.id, book_title: book.title, chapter_id: id, chapter_text: body, is_read: (window.fixture.read_chapters[book.id] || []).includes(id), catalog, position: position?.item_id === id ? position : null, origin: "local" };
         }
         if (command === "online_search") {
           if (!writable) throw new Error("尚未连接预览书库");
@@ -423,6 +535,10 @@ async function fixture(writable = true) {
           const query = args.query.trim();
           const page = query === "无结果"
             ? { query, books: [], next_offset: 0, search_id: "", has_more: false }
+            : window.longSearch && query === "长搜索" && args.offset
+              ? { query, books: [{ id: "399", title: "长搜索续页", author: "林舟", description: "续页小说", status: "完结", rating: "8.8 分", category: "悬疑", words: "180000", reads: "8000" }], next_offset: 6, search_id: "sid-long-2", has_more: false }
+              : window.longSearch && query === "长搜索"
+                ? { query, books: Array.from({ length: 30 }, (_, index) => ({ id: String(300 + index), title: `长搜索第${index + 1}本`, author: "林舟", description: "首屏小说", status: "连载中", rating: "9.1 分", category: "悬疑", words: "320000", reads: "12000" })), next_offset: 3, search_id: "sid-long-1", has_more: true }
             : args.offset
               ? { query, books: [{ id: "200", title: "远岸夜航", author: "林舟", description: "第二页小说", status: "完结", rating: "8.8 分", category: "悬疑", words: "180000", reads: "8000" }], next_offset: 4, search_id: "sid-2", has_more: false }
               : { query, books: [{ id: "100", title: "渡江录", author: "林舟", description: "山雨欲来风满楼", status: "连载中", rating: "9.1 分", category: "悬疑", words: "320000", reads: "12000" }], next_offset: 3, search_id: "sid-1", has_more: true };
@@ -445,7 +561,9 @@ async function fixture(writable = true) {
           const query = args.query;
           const card = (id, title) => ({ id, title, author: "林舟", description: "来自分类书城", status: "连载中", rating: "9.1 分", category: "悬疑", words: "320000", reads: "12000" });
           const result = { query, books: query.offset ? [card("100", "书城首卷"), card("200", "书城次卷")] : [card("100", `书城${query.category_id === 10 ? "悬疑" : query.category_id === 1 ? "都市" : "首卷"}`)], next_offset: query.offset + 8, has_more: query.offset === 0 };
-          if (window.longBrowse) result.books = Array.from({ length: 30 }, (_, i) => card(String(100 + i), `书城第${i}卷`));
+          if (window.longBrowse) result.books = query.offset
+            ? [card("130", "书城续页")]
+            : Array.from({ length: 30 }, (_, i) => card(String(100 + i), `书城第${i}卷`));
           if (window.coversEverywhere) for (const book of result.books) book.cover_url = "https://example.com/cover.png";
           if (window.pauseBrowse) return new Promise((resolve,reject) => {
             const finish=()=>resolve(result);
@@ -496,7 +614,7 @@ async function fixture(writable = true) {
           const book = window.fixture.books.find((item) => item.id === args.bookId) || { position: null };
           const id = args.chapterId || book.position?.item_id || "10";
           window.lastOnlineChapterPreload = window.fixture.settings.preload;
-          return { book_id: args.bookId, book_title: "渡江录", chapter_id: id, chapter_text: window.changedText ? text.replaceAll("第20段", "第XX段") : text, catalog: [{ id: "10", title: "第一章 雾起" }, { id: "11", title: "第二章 归舟" }], position: book.position?.item_id === id ? structuredClone(book.position) : null, origin: "hongguo" };
+          return { book_id: args.bookId, book_title: "渡江录", chapter_id: id, chapter_text: window.changedText ? text.replaceAll("第20段", "第XX段") : text, is_read: (window.fixture.read_chapters[args.bookId] || []).includes(id), catalog: [{ id: "10", title: "第一章 雾起" }, { id: "11", title: "第二章 归舟" }], position: book.position?.item_id === id ? structuredClone(book.position) : null, origin: "hongguo" };
         }
         if (command === "shelf_pin_book") {
           if (window.failWrites) throw new Error("fixture disk full");
@@ -902,6 +1020,80 @@ test("normal startup opens the existing shelf and discovery needs no preview-dir
     assert.equal(await page.getByRole("button", { name: "搜索", exact: true }).isDisabled(), false);
     await page.getByRole("button", { name: "书城", exact: true }).click();
     await page.getByRole("heading", { name: "书城首卷", exact: true }).waitFor();
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("discovery book cards retain legacy metadata and cover proportions", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await page.getByRole("button", { name: "发现", exact: true }).click();
+    await page.getByLabel("搜索红果小说").fill("渡江录");
+    await page.getByRole("button", { name: "搜索", exact: true }).click();
+    const searchCard = page.locator(".discover-books li").first();
+    await searchCard.getByRole("heading", { name: "渡江录", exact: true }).waitFor();
+    await searchCard.getByText("近14天阅读人数：12000", { exact: true }).waitFor();
+    const cover = await searchCard.locator(".book-cover").boundingBox();
+    assert.equal(Math.round(cover.width), 96);
+    assert.equal(Math.round(cover.height), 144);
+
+    await page.getByRole("navigation", { name: "红果发现入口" }).getByRole("button", { name: "书城", exact: true }).click();
+    const browseCard = page.locator(".discover-books li").first();
+    await browseCard.getByText("近14天阅读人数：12000", { exact: true }).waitFor();
+    assert.equal(await browseCard.getByRole("heading", { name: "书城首卷", exact: true }).count(), 1);
+
+    await page.getByRole("navigation", { name: "红果发现入口" }).getByRole("button", { name: "排行榜", exact: true }).click();
+    const rankingCard = page.locator(".discover-books li").first();
+    await rankingCard.getByText("近14天阅读人数：暂无数据", { exact: true }).waitFor();
+    assert.equal(await rankingCard.getByRole("heading", { name: "榜单1-high_score-0", exact: true }).count(), 1);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("opening the chapter catalog selects and scrolls the current deep chapter into view", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await page.evaluate(() => {
+      localStorage.setItem("longCatalog", "1");
+      window.fixture.books[0].position = { item_id: "local-chapter:499", chapter_title: "第500章 远行", scroll: 0 };
+      localStorage.setItem("fixture", JSON.stringify(window.fixture));
+    });
+    await page.reload();
+    assert.equal(await page.evaluate(() => window.fixture.books[0].position?.item_id), "local-chapter:499");
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "收藏", exact: true }).click();
+    await page.getByRole("button", { name: /继续阅读/ }).click();
+    await page.getByRole("heading", { name: "第500章 远行", exact: true }).waitFor();
+    await page.getByRole("button", { name: "目录", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "目录", exact: true });
+    const selected = dialog.locator('button[aria-current="true"]');
+    await selected.getByText("第500章 远行", { exact: true }).waitFor();
+    const catalogGeometry = await page.evaluate(() => {
+      const list = document.querySelector(".catalog-panel ol");
+      const row = list?.querySelector('button[aria-current="true"]');
+      if (!list || !row) return null;
+      const listRect = list.getBoundingClientRect();
+      const rowRect = row.getBoundingClientRect();
+      return { scrollTop: list.scrollTop, scrollHeight: list.scrollHeight, listTop: listRect.top, listBottom: listRect.bottom, rowTop: rowRect.top, rowBottom: rowRect.bottom };
+    });
+    assert.ok(catalogGeometry && catalogGeometry.rowTop >= catalogGeometry.listTop && catalogGeometry.rowBottom <= catalogGeometry.listBottom, JSON.stringify(catalogGeometry));
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("scrolling upward at the top opens the previous chapter but does nothing at the first chapter", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await page.evaluate(() => { window.shortChapter = true; window.threeChapters = true; });
+    await openBook(page);
+    await page.mouse.move(400, 350);
+    await page.mouse.wheel(0, -120);
+    await page.waitForTimeout(80);
+    assert.equal(await page.getByRole("heading", { name: "第一章 起点", exact: true }).count(), 1);
+
+    await page.getByRole("button", { name: "下一章", exact: true }).click();
+    await page.getByRole("heading", { name: "第二章 渡口", exact: true }).waitFor();
+    await page.mouse.wheel(0, -120);
+    await page.getByRole("heading", { name: "第一章 起点", exact: true }).waitFor();
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
@@ -1567,6 +1759,7 @@ test("auto next chapter advances once on deliberate bottom gesture, respects set
     // Deliberate downward wheel at bottom advances to chapter 2 once.
     await page.mouse.wheel(0, 120);
     await page.getByRole("heading", { name: "第二章 渡口" }).waitFor();
+    await page.waitForFunction(() => fixture.read_chapters?.["local:test"]?.includes("local-chapter:0"));
     // Last chapter has no next chapter; scrolling further must stay on chapter 2 without errors.
     await page.mouse.wheel(0, 120);
     await page.waitForTimeout(60);
@@ -1596,12 +1789,14 @@ test("auto next chapter advances once on deliberate bottom gesture, respects set
     await page.getByRole("checkbox", { name: "触底自动下一章", exact: true }).check();
     await page.keyboard.press("Escape");
     await page.getByRole("slider", { name: "字号", exact: true }).waitFor({ state: "hidden" });
+    await page.waitForFunction(() => window.fixture.settings.auto_next_chapter === true);
 
     // Long chapter: scroll near bottom and press PageDown to advance.
     await page.getByRole("heading", { name: "第一章 起点" }).focus();
     await workspace.evaluate((el) => { el.scrollTop = el.scrollHeight - el.clientHeight; });
     await page.keyboard.press("PageDown");
     await page.getByRole("heading", { name: "第二章 渡口" }).waitFor();
+    await page.waitForFunction(() => fixture.read_chapters?.["local:test"]?.includes("local-chapter:0"));
 
     // Focus mode: button and F11 hide top/bottom chrome while keeping layout popover & layered Escape.
     await page.getByRole("button", { name: "专注阅读", exact: true }).click();
@@ -2216,6 +2411,167 @@ test("single-chapter and whole-book text/MP3 downloads support progress, concurr
     const shutdownIdx = await page.evaluate(() => calls.findIndex((c) => c.command === "download_task_shutdown"));
     const destroyIdx = await page.evaluate(() => calls.findIndex((c) => c.command === "plugin:window|destroy"));
     assert.equal(shutdownIdx >= 0 && shutdownIdx < destroyIdx, true, "window close must await download_task_shutdown before destroy");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("reader more menu opens About with privacy and shortcut details and restores focus on Escape", async () => {
+  const { page, context, errors } = await fixture();
+  try {
+    await openBook(page);
+    const more = page.getByRole("button", { name: "更多", exact: true });
+    await more.click();
+    await page.getByRole("button", { name: "关于栖读", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "关于栖读" });
+    await dialog.waitFor();
+    await dialog.getByText(/隐私/).waitFor();
+    await dialog.getByText(/快捷键/).waitFor();
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "更多");
+    await page.evaluate(() => window.triggerClose());
+    await page.waitForFunction(() => window.destroyed);
+    assert.ok(await page.evaluate(() => calls.some((call) => call.command === "heatmap_shutdown")));
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("only chapter-end Next marks read automatically; arrow navigation does not, and More toggles it manually", async () => {
+  const { page, context, errors } = await fixture();
+  try {
+    await page.evaluate(() => { window.threeChapters = true; });
+    await openBook(page);
+    await page.getByRole("button", { name: "下一章", exact: true }).click();
+    await page.getByRole("heading", { name: "第二章 渡口" }).waitFor();
+    await page.waitForFunction(() => fixture.read_chapters?.["local:test"]?.includes("local-chapter:0"));
+    await page.keyboard.press("ArrowRight");
+    await page.waitForFunction(() => document.querySelector(".chapter h1")?.textContent === "第三章 远行");
+    assert.equal(await page.evaluate(() => fixture.read_chapters?.["local:test"]?.includes("local-chapter:1") ?? false), false);
+
+    await page.getByRole("button", { name: "更多", exact: true }).click();
+    await page.getByRole("button", { name: "标记本章已读", exact: true }).click();
+    await page.waitForFunction(() => fixture.read_chapters?.["local:test"]?.includes("local-chapter:2"));
+    await page.getByRole("button", { name: "更多", exact: true }).click();
+    await page.getByRole("button", { name: "撤销本章已读", exact: true }).click();
+    await page.waitForFunction(() => !fixture.read_chapters?.["local:test"]?.includes("local-chapter:2"));
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("AI settings keep unsaved drafts private, probe without chapter text, save endpoint, and heatmap jumps by chapter id", async () => {
+  const { page, context, errors } = await fixture();
+  try {
+    await page.evaluate(() => { window.threeChapters = true; });
+    await openBook(page);
+    await page.getByRole("button", { name: "更多", exact: true }).click();
+    await page.getByRole("button", { name: "系统设置", exact: true }).click();
+    let settings = page.getByRole("dialog", { name: "系统设置 · AI 模型" });
+    await settings.waitFor();
+    await settings.getByRole("textbox", { name: "API 基础地址" }).fill("https://api.example.test/v1");
+    await settings.getByRole("textbox", { name: "模型名称" }).fill("fixture-model");
+    await settings.getByRole("textbox", { name: "API Key" }).fill("fixture-secret");
+    await settings.getByRole("button", { name: "测试连接（不发送小说正文）", exact: true }).click();
+    await settings.getByText("连接测试通过", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.fixture.ai_config), undefined, "probing must not save settings");
+    assert.deepEqual(await page.evaluate(() => Object.keys(window.aiProbeConfig).sort()), ["api_key", "base_url", "model"]);
+    assert.equal(await page.evaluate(() => JSON.stringify(window.aiProbeConfig).includes("第0段")), false);
+    await page.keyboard.press("Escape");
+    await settings.waitFor({ state: "hidden" });
+
+    await page.getByRole("button", { name: "更多", exact: true }).click();
+    await page.getByRole("button", { name: "系统设置", exact: true }).click();
+    settings = page.getByRole("dialog", { name: "系统设置 · AI 模型" });
+    await settings.waitFor();
+    assert.equal(await settings.getByRole("textbox", { name: "API Key" }).inputValue(), "", "closing an unsaved draft must discard it");
+    await settings.getByRole("textbox", { name: "API 基础地址" }).fill("https://api.example.test/v1");
+    await settings.getByRole("textbox", { name: "模型名称" }).fill("fixture-model");
+    await settings.getByRole("textbox", { name: "API Key" }).fill("fixture-secret");
+    await settings.getByRole("button", { name: "保存", exact: true }).click();
+    await settings.waitFor({ state: "hidden" });
+
+    await page.getByRole("button", { name: "更多", exact: true }).click();
+    await page.getByRole("button", { name: "章节热力图", exact: true }).click();
+    const heatmap = page.getByRole("dialog", { name: "章节热力图 · 测试手记" });
+    await heatmap.getByText("发送到：https://api.example.test/v1/chat/completions", { exact: true }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "更多", exact: true }).click();
+    await page.getByRole("button", { name: "标记本章已读", exact: true }).click();
+    await page.getByRole("button", { name: "更多", exact: true }).click();
+    await page.getByRole("button", { name: "章节热力图", exact: true }).click();
+    await page.getByRole("button", { name: "分析已读章节", exact: true }).click();
+    await heatmap.getByRole("button", { name: "张力 3/5", exact: true }).waitFor();
+    await heatmap.getByRole("button", { name: "跳转到《第一章 起点》", exact: true }).click();
+    await page.getByRole("heading", { name: "第一章 起点" }).waitFor();
+    assert.ok(await page.evaluate(() => calls.some((call) => call.command === "heatmap_start")));
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("heatmap exposes all states, five score levels, cancellation notice, and stays within narrow themed dialogs", async () => {
+  const { page, context, errors } = await fixture();
+  try {
+    await page.evaluate(() => {
+      window.fixture.ai_config = { base_url: "https://api.example.test/v1", model: "fixture-model", api_key: "" };
+      const states = ["rated", "rated", "rated", "rated", "rated", "unread", "pending", "missing", "failed", "too_long"];
+      window.heatmapSnapshotOverride = {
+        book_id: "local:test",
+        configured: true,
+        endpoint: "https://api.example.test/v1/chat/completions",
+        running: false,
+        completed: 3,
+        skipped: 2,
+        failed: 1,
+        chapters: states.map((status, index) => ({
+          id: `chapter-${index}`,
+          title: `热力图章节${index + 1}`,
+          is_read: status !== "unread",
+          status,
+          ...(status === "rated" ? { score: index + 1 } : {}),
+        })),
+      };
+    });
+    await openBook(page);
+    await page.getByRole("button", { name: "更多", exact: true }).click();
+    await page.getByRole("button", { name: "章节热力图", exact: true }).click();
+    const heatmap = page.getByRole("dialog", { name: "章节热力图 · 测试手记" });
+    await heatmap.getByText("完成 3 · 跳过 2 · 失败 1", { exact: true }).waitFor();
+    for (const status of ["未读", "待分析", "缺正文", "分析失败", "正文过长，未分析"]) {
+      await heatmap.getByText(status, { exact: true }).waitFor();
+    }
+    for (let score = 1; score <= 5; score++) {
+      const scored = heatmap.getByRole("button", { name: `张力 ${score}/5`, exact: true });
+      await scored.waitFor();
+      assert.ok(await scored.evaluate((button) => button.classList.contains(`heatmap-score-${button.getAttribute("aria-label").match(/\d/)[0]}`)));
+    }
+    for (const width of [480, 520, 660, 661, 1024]) {
+      await page.setViewportSize({ width, height: 720 });
+      for (const theme of ["paper", "night"]) {
+        await page.evaluate((value) => { document.documentElement.dataset.theme = value; }, theme);
+        const overflow = await page.evaluate(() => ({
+          width: document.documentElement.scrollWidth,
+          toolbar: [...document.querySelector(".toolbar").children].map((el) => `${el.className}:${Math.round(el.getBoundingClientRect().left)}-${Math.round(el.getBoundingClientRect().right)}:${el.scrollWidth}/${el.clientWidth}`),
+          elements: [...document.querySelectorAll("body *")].filter((el) => {
+            const rect = el.getBoundingClientRect();
+            return rect.width && (rect.left < -1 || rect.right > innerWidth + 1);
+          }).slice(0, 8).map((el) => `${el.tagName.toLowerCase()}.${el.className?.baseVal ?? el.className}:${Math.round(el.getBoundingClientRect().left)}-${Math.round(el.getBoundingClientRect().right)}`),
+        }));
+        assert.ok(overflow.width <= width, `document overflowed at ${width}px in ${theme} theme: ${JSON.stringify(overflow)}`);
+        assert.ok(await page.locator(".toolbar").evaluate((el) => el.scrollWidth <= el.clientWidth), `toolbar overflowed at ${width}px in ${theme} theme`);
+        assert.ok(await heatmap.evaluate((el) => el.scrollWidth <= el.clientWidth), `dialog overflowed at ${width}px in ${theme} theme`);
+      }
+    }
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => {
+      window.heatmapSnapshotOverride = null;
+      window.holdHeatmap = true;
+      window.fixture.read_chapters["local:test"] = ["local-chapter:0"];
+    });
+    await page.getByRole("button", { name: "更多", exact: true }).click();
+    await page.getByRole("button", { name: "章节热力图", exact: true }).click();
+    await page.getByRole("button", { name: "分析已读章节", exact: true }).click();
+    await page.getByRole("button", { name: "取消", exact: true }).waitFor();
+    await page.getByRole("button", { name: "取消", exact: true }).click();
+    await heatmap.getByText("已取消；已发送的请求无法撤回", { exact: true }).waitFor();
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

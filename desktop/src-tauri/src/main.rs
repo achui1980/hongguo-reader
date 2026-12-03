@@ -7,6 +7,7 @@ mod bookmarks;
 mod cover_images;
 mod downloads_bridge;
 mod find;
+mod heatmap_bridge;
 mod local_reader;
 mod online_reader;
 mod preview_store;
@@ -15,11 +16,39 @@ mod reading_stats_bridge;
 mod shelf_tools;
 mod startup;
 
+fn legacy_launch_args(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Option<Vec<std::ffi::OsString>> {
+    let mut args = args.into_iter().collect::<Vec<_>>();
+    if !args.iter().any(|arg| arg == "--legacy-egui") {
+        return None;
+    }
+    args.retain(|arg| arg != "--legacy-egui");
+    Some(args)
+}
+
 fn main() {
     use tauri::Manager;
 
     tauri::Builder::default()
         .setup(|app| {
+            if let Some(args) = legacy_launch_args(std::env::args_os().skip(1)) {
+                let legacy = app
+                    .path()
+                    .resource_dir()?
+                    .join("bin")
+                    .join(format!("qidu-legacy{}", std::env::consts::EXE_SUFFIX));
+                if !legacy.is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "bundled legacy reader is missing",
+                    )
+                    .into());
+                }
+                std::process::Command::new(legacy).args(args).spawn()?;
+                app.handle().exit(0);
+                return Ok(());
+            }
             let library = startup::open(
                 std::env::var_os("QIDU_PREVIEW_LIBRARY_DIR").map(std::path::PathBuf::from),
                 hongguo_reader_demo::library::data_root(),
@@ -31,6 +60,9 @@ fn main() {
                     .collect::<Vec<_>>(),
             );
             app.manage(library.map(std::sync::Arc::new));
+            app.get_webview_window("main")
+                .expect("main window is configured")
+                .show()?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -38,6 +70,14 @@ fn main() {
             local_reader::local_chapter,
             local_reader::save_local_position,
             local_reader::save_reading_settings,
+            heatmap_bridge::set_chapter_read,
+            heatmap_bridge::ai_settings_get,
+            heatmap_bridge::ai_settings_save,
+            heatmap_bridge::ai_settings_probe,
+            heatmap_bridge::heatmap_state,
+            heatmap_bridge::heatmap_start,
+            heatmap_bridge::heatmap_cancel,
+            heatmap_bridge::heatmap_shutdown,
             bookmarks::local_bookmarks,
             bookmarks::edit_local_bookmark,
             find::local_find,
@@ -91,4 +131,21 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("could not start the Qidu desktop preview");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_switch_is_removed_and_other_arguments_are_forwarded() {
+        let args = legacy_launch_args([
+            "--legacy-egui".into(),
+            "--open".into(),
+            "book.epub".into(),
+            "--legacy-egui".into(),
+        ]);
+        assert_eq!(args, Some(vec!["--open".into(), "book.epub".into()]));
+        assert_eq!(legacy_launch_args(["--open".into()]), None);
+    }
 }

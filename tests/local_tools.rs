@@ -2,6 +2,178 @@ use chrono::NaiveDate;
 use hongguo_reader_demo::library::{Library, ReadingPosition};
 use hongguo_reader_demo::reading_stats::ReadingDelta;
 
+#[test]
+fn heatmap_cache_tracks_text_and_profile() {
+    use hongguo_reader_demo::chapter_heatmap::{ScoreCache, ScoreKey, ScoreScope};
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ScoreCache::open(&dir.path().join("scores.sqlite")).unwrap();
+    let scope = ScoreScope {
+        book_id: "book".into(),
+        item_id: "item".into(),
+        base_url: "http://localhost/v1".into(),
+        model: "local".into(),
+        rubric_version: 1,
+    };
+    let original = ScoreKey::new(scope.clone(), "旧正文");
+    cache.store(&original, 4).unwrap();
+    assert_eq!(cache.lookup(&original).unwrap(), Some(4));
+    assert_eq!(
+        cache
+            .lookup(&ScoreKey::new(scope.clone(), "新正文"))
+            .unwrap(),
+        None
+    );
+    assert_eq!(cache.latest(&scope).unwrap(), Some(4));
+    assert_eq!(
+        cache
+            .latest(&ScoreScope {
+                model: "other".into(),
+                ..scope
+            })
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn heatmap_prefers_offline_body_over_reading_cache() {
+    use hongguo_reader_demo::chapter_heatmap::CachedBodies;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reader-cache.sqlite");
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE offline_v1 (book TEXT, item TEXT, payload BLOB);
+             CREATE TABLE reading_v1 (book TEXT, item TEXT, payload BLOB, touched INTEGER);
+             INSERT INTO reading_v1 VALUES ('book', 'chapter', X'72656164696E67', 1);
+             INSERT INTO offline_v1 VALUES ('book', 'chapter', X'6F66666C696E65');",
+        )
+        .unwrap();
+    drop(connection);
+
+    let cached = CachedBodies::open(&path).unwrap().unwrap();
+    assert_eq!(
+        cached.body("book", "chapter").unwrap().as_deref(),
+        Some("offline")
+    );
+}
+
+#[test]
+fn heatmap_model_rejects_non_integer_or_extra_fields_and_saves_0600() {
+    use hongguo_reader_demo::ai_model::{AiClient, AiConfig, AiError, parse_score};
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("ai-settings.json");
+    assert!(AiConfig::load(&settings_path).unwrap() == AiConfig::default());
+
+    let config = AiConfig {
+        base_url: "http://localhost:11434/v1/".into(),
+        model: " local ".into(),
+        api_key: String::new(),
+    };
+    let profile = config.validate().unwrap();
+    assert_eq!(profile.base_url(), "http://localhost:11434/v1");
+    assert_eq!(profile.model(), "local");
+    assert_eq!(
+        profile.endpoint(),
+        "http://localhost:11434/v1/chat/completions"
+    );
+
+    config.save(&settings_path).unwrap();
+    assert!(AiConfig::load(&settings_path).unwrap() == config);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&settings_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    for invalid in [
+        AiConfig {
+            base_url: "ftp://localhost:11434/v1".into(),
+            model: "m".into(),
+            api_key: String::new(),
+        },
+        AiConfig {
+            base_url: "http://user:pass@localhost:11434/v1".into(),
+            model: "m".into(),
+            api_key: String::new(),
+        },
+        AiConfig {
+            base_url: "http://localhost:11434/v1?x=1".into(),
+            model: "m".into(),
+            api_key: String::new(),
+        },
+        AiConfig {
+            base_url: "http://localhost:11434/v1#frag".into(),
+            model: "m".into(),
+            api_key: String::new(),
+        },
+        AiConfig {
+            base_url: "http://localhost:11434/v1".into(),
+            model: "   ".into(),
+            api_key: String::new(),
+        },
+        AiConfig {
+            base_url: "http://localhost:11434/v1".into(),
+            model: "m".into(),
+            api_key: "bad\nheader".into(),
+        },
+    ] {
+        assert_eq!(invalid.validate().err(), Some(AiError::Configuration));
+    }
+
+    assert_eq!(parse_score(r#"{"score":4}"#).unwrap(), 4);
+    for bad in [
+        r#"{"score":0}"#,
+        r#"{"score":6}"#,
+        r#"{"score":4.0}"#,
+        r#"{"score":"4"}"#,
+        r#"{"score":4,"score":3}"#,
+        r#"{"score":4,"text":"private"}"#,
+        r#"```json {"score":4} ```"#,
+    ] {
+        assert_eq!(parse_score(bad).err(), Some(AiError::Response));
+    }
+
+    let client = AiClient::new(&config).unwrap();
+    let oversized = "甲".repeat(20_000);
+    assert!(oversized.len() > 48 * 1024);
+    assert_eq!(client.score(&oversized), Err(AiError::TooLong));
+}
+
+#[test]
+fn heatmap_read_flags_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.json");
+    let backup = dir.path().join("backup.json");
+    let mut library = Library::open(path.clone()).unwrap();
+    assert!(library.set_chapter_read("A", "7", true));
+    assert!(!library.set_chapter_read("A", "7", true));
+    assert!(!library.chapter_is_read("B", "7"));
+    assert!(library.set_chapter_read("A", "8", true));
+    assert!(library.set_chapter_read("A", "8", false));
+    assert!(!library.set_chapter_read("A", "8", false));
+    library.save().unwrap();
+
+    let reopened = Library::open(path).unwrap();
+    assert!(reopened.chapter_is_read("A", "7"));
+    assert!(!reopened.chapter_is_read("A", "8"));
+
+    reopened.export_backup(&backup).unwrap();
+    let mut restored = Library::default();
+    restored.import_backup(&backup).unwrap();
+    assert!(restored.chapter_is_read("A", "7"));
+    assert!(!restored.chapter_is_read("A", "8"));
+
+    assert!(restored.set_chapter_read("A", "7", false));
+    let json = serde_json::to_value(&restored).unwrap();
+    assert!(json.get("read_chapters").is_none());
+}
+
 fn november(day: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(2026, 11, day).unwrap()
 }
@@ -61,7 +233,7 @@ fn weekly_report_survives_reopen_backup_and_book_removal() {
     record(&mut library, 23, "A", 1000, 0);
     library.remove("A");
     library.save().unwrap();
-    let mut library = Library::open(path).unwrap();
+    let library = Library::open(path).unwrap();
     assert!(library.books.is_empty());
     assert_eq!(library.weekly_report(november(23)).books[0].title, "Book A");
     library.export_backup(&backup).unwrap();
@@ -72,10 +244,7 @@ fn weekly_report_survives_reopen_backup_and_book_removal() {
         "Book A"
     );
     record(&mut restored, 23, "A", 1000, 0);
-    assert_eq!(
-        restored.weekly_report(november(23)).totals.total_ms(),
-        2000
-    );
+    assert_eq!(restored.weekly_report(november(23)).totals.total_ms(), 2000);
 }
 
 #[test]

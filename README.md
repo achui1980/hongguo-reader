@@ -1,8 +1,10 @@
-# Hongguo desktop reader demo
+# 栖读 desktop reader
 
-macOS-first Rust `eframe/egui` reader with a persistent local Java/Unidbg
-MetaSec signer. Browse the native 栖读 bookstore or search for a title/author, load detail/catalog, select a chapter, and read
-the decrypted text. HTTP, identity/key storage and decoding run on a background
+The default desktop release is the Tauri 2 reader in `desktop/`; it reuses the
+existing library and runtime data. The previous Rust `eframe/egui` reader is
+packaged as a rollback helper and can be launched from the Tauri executable
+with `--legacy-egui`. Both interfaces use the persistent local Java/Unidbg
+MetaSec signer. HTTP, identity/key storage and decoding run on a background
 worker. Chapters are displayed as inert text, not an embedded browser.
 
 **Native 栖读:** 都市 / 悬疑 / 古风世情 / 古代言情 / 玄幻 / 奇幻 / 仙侠 / 武侠 / 传统玄幻 / 奇幻仙侠 / 东方玄幻 / 异世大陆 / 西方奇幻 categories, completed-only and
@@ -240,27 +242,26 @@ outcome. Stop the app and establish the remote outcome before operator recovery;
 Retry never deletes that marker. There is no destructive reset UI. Do not delete
 the identity directory to troubleshoot a network error.
 
-## Local macOS app bundle
+## Tauri release packages
 
-The build machine needs [`uv`](https://docs.astral.sh/uv/) on `PATH` to bundle
-the read-aloud runtime.
+The platform scripts install the locked desktop dependencies, build the Tauri
+reader and bundle the legacy egui executable as a rollback helper. macOS and
+Windows also bundle the read-aloud runtime; private Java/runtime configuration
+and user data are never copied. The macOS app is ad-hoc signed, not notarized.
 
 ```sh
-rtk proxy python3 tools/package_macos.py --release
-rtk proxy open "target/bundle/栖读.app"
+python3 tools/package_macos.py --release
+python tools/package_windows.py --release
+python3 tools/package_linux.py
 ```
 
-The command above creates the optimized 0.3.0 bundle with the original Qidu icon.
-Omit `--release` for a faster development/debug build.
-It is locally ad-hoc signed, not notarized for distribution. It continues to use
-this Mac's Java runtime and private Application Support configuration/assets;
-those assets are not copied into the bundle.
-
-## Portable Windows build
-
-On Windows, with `uv` and the Rust build tools on `PATH`, run
-`python tools/package_windows.py --release`. Keep the `read-aloud` directory
-next to the reader executable when moving or distributing the portable folder.
+The macOS script requires [`uv`](https://docs.astral.sh/uv/) on `PATH`; Windows
+also requires `uv` and the Rust build tools. On Linux, launch the installed
+「栖读」 app from the desktop menu. To roll back, start the packaged executable
+with `--legacy-egui` (for example,
+`"栖读.app/Contents/MacOS/qidu" --legacy-egui` on macOS, or `qidu.exe --legacy-egui`
+on Windows). The switch starts the bundled egui reader with the same data
+directory; omit it for the default Tauri interface.
 
 When running an unpackaged development binary, install `edge-tts` with
 `pipx install edge-tts` or point `QIDU_EDGE_TTS` at a compatible helper.
@@ -273,9 +274,9 @@ page lists the three downloadable artifacts. Each contains one archive:
 
 | Platform | Archive | How to start |
 | --- | --- | --- |
-| Windows x64 | `qidu-windows-x64.zip` | Extract the whole folder and open `qidu.exe`. |
+| Windows x64 | `qidu-windows-x64.zip` | Extract and run the included Tauri setup installer. |
 | macOS Apple Silicon | `qidu-macos-arm64.zip` | Extract and open `栖读.app`. The app is ad-hoc signed, not notarized. |
-| Linux x86_64 | `qidu-linux-x86_64.tar.gz` | Extract and run `./qidu-linux/qidu` in a graphical desktop session. Ubuntu 24.04 is the build baseline; this package has no read-aloud helper. |
+| Linux x86_64 | `qidu-linux-x86_64.tar.gz` | Extract and install the included `.deb` package. Ubuntu 24.04 is the build baseline. |
 
 To publish a release, tag a commit containing the workflow and all of its build
 inputs, then push that tag (example: `git tag v0.3.0` and
@@ -283,9 +284,9 @@ inputs, then push that tag (example: `git tag v0.3.0` and
 all three jobs pass. Manual runs only upload Actions artifacts. Private online
 reader assets and configuration are not included in any package.
 
-For a local Linux release build on Ubuntu 24.04, install `pkg-config`,
-`libx11-dev`, `libxcursor-dev`, `libxrandr-dev`, `libxi-dev`,
-`libxkbcommon-dev`, `libwayland-dev` and `libgl1-mesa-dev`, then run
+For a local Linux release build on Ubuntu 24.04, install the Tauri WebKit,
+AppIndicator, GTK and build dependencies documented by the
+[Tauri prerequisites](https://v2.tauri.app/start/prerequisites/), then run
 `python3 tools/package_linux.py`. The archive is written under `target/bundle`.
 
 ## Verification commands

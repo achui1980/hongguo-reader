@@ -1,5 +1,5 @@
 [package]
-name = "qidu-desktop-preview"
+name = "qidu"
 version = "0.1.0"
 edition = "2024"
 

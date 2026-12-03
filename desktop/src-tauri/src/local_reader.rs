@@ -86,6 +86,34 @@ mod tests {
     }
 
     #[test]
+    fn reader_chapter_exposes_persisted_read_state() {
+        let (directory, id) = fixture();
+        let reader = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
+        assert!(
+            reader
+                .set_chapter_read(&id, "local-chapter:0", true)
+                .unwrap()
+        );
+        assert!(
+            reader
+                .read_chapter_for_test(&id, "local-chapter:0")
+                .unwrap()
+                .is_read
+        );
+        assert!(
+            reader
+                .set_chapter_read(&id, "local-chapter:0", false)
+                .unwrap()
+        );
+        assert!(
+            !reader
+                .read_chapter_for_test(&id, "local-chapter:0")
+                .unwrap()
+                .is_read
+        );
+    }
+
+    #[test]
     fn progress_and_preferences_survive_reopening_without_losing_newer_data() {
         use serde_json::{Value, json};
         let (directory, id) = fixture();
@@ -257,6 +285,7 @@ pub struct PreviewLibrary {
     pub(super) read_aloud: crate::read_aloud_bridge::ReadAloudSession,
     pub(super) downloads: crate::downloads_bridge::DownloadSession,
     pub(super) reading_stats: crate::reading_stats_bridge::ReadingStatsSession,
+    pub(super) heatmap: crate::heatmap_bridge::HeatmapSession,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -317,6 +346,7 @@ pub struct ReaderChapter {
     pub(super) chapter_text: String,
     pub(super) catalog: Vec<ChapterEntry>,
     pub(super) position: Option<ReadingPosition>,
+    pub(super) is_read: bool,
     pub(super) origin: &'static str,
 }
 
@@ -444,6 +474,7 @@ impl PreviewLibrary {
             read_aloud: crate::read_aloud_bridge::ReadAloudSession::default(),
             downloads: crate::downloads_bridge::DownloadSession::default(),
             reading_stats: crate::reading_stats_bridge::ReadingStatsSession::default(),
+            heatmap: crate::heatmap_bridge::HeatmapSession::default(),
         })
     }
 
@@ -573,6 +604,7 @@ impl PreviewLibrary {
                 .position
                 .clone()
                 .filter(|position| position.item_id == chapter.item_id);
+            let is_read = self.library()?.chapter_is_read(id, &chapter.item_id);
             Ok(ReaderChapter {
                 book_id: id.into(),
                 book_title: saved.book.title.clone(),
@@ -586,6 +618,7 @@ impl PreviewLibrary {
                     })
                     .collect(),
                 position,
+                is_read,
                 origin: "local",
             })
         })

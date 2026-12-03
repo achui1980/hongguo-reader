@@ -83,6 +83,8 @@ impl PreviewStore {
                 canonical_root.join("reader-cache.sqlite"),
                 canonical_root.join("runtime.json"),
                 canonical_root.join("identity.json"),
+                canonical_root.join("ai-settings.json"),
+                canonical_root.join("ai-chapter-scores.sqlite"),
             ] {
                 if resolved_target == reserved {
                     return Err("备份保存路径不能覆盖正在使用的书库文件".into());
@@ -137,6 +139,7 @@ impl PreviewStore {
         {
             return Err("备份文件缺少有效的书架或设置记录".into());
         }
+        normalize_read_chapters(&mut payload)?;
         let valid_groups = validate_groups_schema(&mut payload)?;
         let raw_payload = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
         let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -296,6 +299,43 @@ impl PreviewStore {
     }
 }
 
+fn normalize_read_chapters(payload: &mut Value) -> Result<(), String> {
+    let Some(value) = payload.get_mut("read_chapters") else {
+        return Ok(());
+    };
+    if value.is_null() {
+        payload.as_object_mut().unwrap().remove("read_chapters");
+        return Ok(());
+    }
+    let chapters = value
+        .as_object()
+        .ok_or("备份文件中的 read_chapters 字段格式无效")?;
+    let mut normalized =
+        std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+    for (book_id, items) in chapters {
+        let items = items
+            .as_array()
+            .ok_or("备份文件中的 read_chapters 字段格式无效")?;
+        let mut ids = std::collections::BTreeSet::new();
+        for item in items {
+            let item = item
+                .as_str()
+                .ok_or("备份文件中的 read_chapters 字段格式无效")?;
+            ids.insert(item.to_owned());
+        }
+        if !ids.is_empty() {
+            normalized.insert(book_id.clone(), ids);
+        }
+    }
+    if normalized.is_empty() {
+        payload.as_object_mut().unwrap().remove("read_chapters");
+    } else {
+        *payload.get_mut("read_chapters").unwrap() =
+            serde_json::to_value(normalized).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 fn validate_groups_schema(payload: &mut Value) -> Result<Vec<String>, String> {
     let mut valid = Vec::new();
     match payload.get("groups") {
@@ -403,6 +443,39 @@ mod tests {
             5
         );
         assert!(hongguo_reader_demo::library::Library::open(file).is_ok());
+    }
+
+    #[test]
+    fn protects_ai_files_and_normalizes_restored_read_chapter_sets() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(root.join("library.json"), b"{}").unwrap();
+        let store = PreviewStore::open(root).unwrap();
+        for name in ["ai-settings.json", "ai-chapter-scores.sqlite"] {
+            assert!(store.export_backup(&root.join(name)).is_err());
+        }
+
+        let backup = root.join("backup.json");
+        std::fs::write(
+            &backup,
+            serde_json::to_vec(&json!({
+                "format": "qidu-library",
+                "version": 1,
+                "library": {
+                    "books": [],
+                    "settings": {},
+                    "read_chapters": {"book": ["b", "a", "a"], "empty": []},
+                    "future_extension": {"keep": true}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        store.import_backup(&backup).unwrap();
+        let restored: Value =
+            serde_json::from_slice(&std::fs::read(root.join("library.json")).unwrap()).unwrap();
+        assert_eq!(restored["read_chapters"], json!({"book":["a","b"]}));
+        assert_eq!(restored["future_extension"], json!({"keep":true}));
     }
 
     #[test]

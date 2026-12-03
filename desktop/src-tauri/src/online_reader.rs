@@ -197,7 +197,7 @@ impl PreviewLibrary {
         })
     }
 
-    pub(super) fn online_find_catalog(&self, id: &str) -> Result<Vec<ChapterItem>, String> {
+    pub(crate) fn online_find_catalog(&self, id: &str) -> Result<Vec<ChapterItem>, String> {
         self.online
             .memory
             .lock()
@@ -864,6 +864,7 @@ impl PreviewLibrary {
         let position = saved
             .and_then(|saved| saved.position)
             .filter(|position| position.item_id == target_id);
+        let is_read = self.library()?.chapter_is_read(book_id, &target_id);
         self.stop_read_aloud_if_not_chapter(&book.book_id, &target_id);
         Ok(ReaderChapter {
             book_id: book.book_id,
@@ -878,6 +879,7 @@ impl PreviewLibrary {
                 })
                 .collect(),
             position,
+            is_read,
             origin: "hongguo",
         })
     }

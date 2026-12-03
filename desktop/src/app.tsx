@@ -8,13 +8,14 @@ import { LocalReader, type ReaderHandle } from "./LocalReader";
 import { ReaderAloud } from "./ReaderAloud";
 import { DownloadMenuPopover, DownloadTaskBar, Mp3ExportDialog, type Mp3ExportDialogMode } from "./ReaderDownloads";
 import { ReaderFind } from "./ReaderFind";
+import { ReaderAuxDialogs } from "./ReaderAuxDialogs";
 import { matchStillValid, type TextMatch } from "./text-find";
 import { HongguoDiscover } from "./HongguoDiscover";
 import { Bookmarks } from "./Bookmarks";
 import { BookCover } from "./BookCover";
 import { BackupRestoreDialog, BookImportDialog, GroupManager, RemovalConfirmDialog, SourceConfigDialog, type GroupFilter } from "./ShelfTools";
 import { WeeklyReportDialog } from "./WeeklyReportDialog";
-import { cancelDownloadTask, defaultReadingSettings, dismissDownloadTask, downloadOfflineChapter, flushReadingStats, moveShelfBookGroup, observeReaderActivity, readAloudOptions, readAloudState, readChapter, readDownloadTaskState, readShelf, savePosition, saveSettings, setReadAloudSleepTimer, setReadAloudVoice, setShelfPin, shutdownDownloadTask, startBookTextDownload, startReadAloud, stopReadAloud, toggleReadAloudPause, type BookSource, type DownloadSnapshot, type DownloadStatus, type LocalChapter, type Position, type ReadAloudSnapshot, type ReadingSettings, type ShelfBook, type SleepTimerMode, type VoiceOption } from "./local-library";
+import { cancelDownloadTask, defaultReadingSettings, dismissDownloadTask, downloadOfflineChapter, flushReadingStats, moveShelfBookGroup, observeReaderActivity, readAloudOptions, readAloudState, readChapter, readDownloadTaskState, readShelf, savePosition, saveSettings, setChapterRead, setReadAloudSleepTimer, setReadAloudVoice, setShelfPin, shutdownDownloadTask, shutdownHeatmap, startBookTextDownload, startReadAloud, stopReadAloud, toggleReadAloudPause, type BookSource, type DownloadSnapshot, type DownloadStatus, type LocalChapter, type Position, type ReadAloudSnapshot, type ReadingSettings, type ShelfBook, type SleepTimerMode, type VoiceOption } from "./local-library";
 import { checkOnlineUpdates, clearOnlineCache, readOnlineChapter, saveOnlinePosition } from "./online-library";
 import { SaveQueue, type SaveState } from "./persistence";
 
@@ -59,10 +60,14 @@ export function App() {
   const [request, setRequest] = useState<{ bookId: string; origin?: BookSource; chapterId?: string; position?: Position; find?: TextMatch & { query: string } }>();
   const [result, setResult] = useState<{ request: typeof request; chapter?: LocalChapter; error?: string; findError?: string }>();
   const [catalogOpen, setCatalogOpen] = useState(false);
+  const activeCatalogChapter = useRef<HTMLButtonElement>(null);
   const [layoutOpen, setLayoutOpen] = useState(false);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
+  const [auxOverlayOpen, setAuxOverlayOpen] = useState(false);
+  const [readStateError, setReadStateError] = useState<string>();
+  const [readStateBusy, setReadStateBusy] = useState(false);
   const [findFocus, setFindFocus] = useState(0);
   const [findTarget, setFindTarget] = useState<{ bookId: string; chapterId: string; match: TextMatch }>();
   const findButton = useRef<HTMLButtonElement>(null);
@@ -214,6 +219,7 @@ export function App() {
         await flushReadingStats().catch(() => {});
         downloadPollRevision.current += 1;
         await shutdownDownloadTask().catch(() => {});
+        await shutdownHeatmap().catch(() => {});
         await saves.flush();
         await window.destroy();
       } catch (error) {
@@ -302,6 +308,9 @@ export function App() {
   }, [request, saves, flushSettings]);
 
   const chapter = result?.request === request ? result?.chapter : undefined;
+  useLayoutEffect(() => {
+    if (catalogOpen) activeCatalogChapter.current?.scrollIntoView({ block: "center" });
+  }, [catalogOpen, chapter?.chapter_id]);
   const chapterError = result?.request === request ? result?.error : undefined;
   const reading = scene === "reader" && chapter;
   const focusedReader = scene === "reader" && focusMode;
@@ -503,7 +512,7 @@ export function App() {
 
   function closeFind() { setFindOpen(false); setFindTarget(undefined); reader.current?.locate(undefined); findButton.current?.focus(); }
 
-  const anyModalOrPopoverOpen = catalogOpen || layoutOpen || bookmarksOpen || downloadMenuOpen || mp3ExportMode !== null || weeklyReportOpen;
+  const anyModalOrPopoverOpen = catalogOpen || layoutOpen || bookmarksOpen || downloadMenuOpen || mp3ExportMode !== null || weeklyReportOpen || auxOverlayOpen;
 
   useEffect(() => {
     if (scene !== "reader") {
@@ -580,9 +589,31 @@ export function App() {
     return () => window.removeEventListener("keydown", find);
   }, [reading, anyModalOrPopoverOpen]);
 
-  function selectChapter(chapterId: string) {
+  async function persistChapterRead(target: LocalChapter, read: boolean) {
+    if (!writable || readStateBusy) return;
+    setReadStateBusy(true);
+    setReadStateError(undefined);
+    try {
+      await setChapterRead(target.book_id, target.chapter_id, read);
+      setResult((current) => {
+        if (!current || current.request !== request || current.chapter?.chapter_id !== target.chapter_id) return current;
+        return { ...current, chapter: { ...current.chapter, is_read: read } };
+      });
+    } catch (error) {
+      setReadStateError(String(error));
+    } finally {
+      setReadStateBusy(false);
+    }
+  }
+
+  async function selectChapter(chapterId: string, markCurrentRead = false) {
     setFindTarget(undefined);
-    if (chapter && chapter.chapter_id !== chapterId) setRequest({ bookId: chapter.book_id, origin: chapter.origin ?? request?.origin, chapterId });
+    if (chapter && chapter.chapter_id !== chapterId) {
+      if (markCurrentRead && !chapter.is_read && chapter.chapter_text.trim()) {
+        await persistChapterRead(chapter, true);
+      }
+      setRequest({ bookId: chapter.book_id, origin: chapter.origin ?? request?.origin, chapterId });
+    }
     setCatalogOpen(false);
   }
 
@@ -700,14 +731,26 @@ export function App() {
               onDownloadBookText={() => void handleStartBookTextDownload(chapter)}
               onOpenBookAudio={() => setMp3ExportMode("book")}
             />
+            <ReaderAuxDialogs
+              bookId={chapter.book_id}
+              bookTitle={chapter.book_title}
+              chapterId={chapter.chapter_id}
+              chapterTitle={chapter.catalog.find((item) => item.id === chapter.chapter_id)?.title ?? chapter.chapter_id}
+              origin={chapter.origin ?? request?.origin ?? "local"}
+              isRead={chapter.is_read}
+              writable={writable}
+              onToggleRead={() => persistChapterRead(chapter, !chapter.is_read)}
+              onJump={selectChapter}
+              onOverlayChange={setAuxOverlayOpen}
+            />
             <Dialog.Root open={catalogOpen} onOpenChange={setCatalogOpen}>
               <Dialog.Trigger asChild><Button aria-label="目录" title="目录" size="icon" variant="ghost"><List /></Button></Dialog.Trigger>
               <Dialog.Portal>
                 <Dialog.Overlay className="catalog-overlay" />
-                <Dialog.Content className="catalog-panel" aria-describedby={undefined}>
+                <Dialog.Content className="catalog-panel" aria-describedby={undefined} onOpenAutoFocus={() => activeCatalogChapter.current?.scrollIntoView({ block: "center" })}>
                   <header><Dialog.Title>目录</Dialog.Title><Dialog.Close asChild><Button aria-label="关闭目录" size="icon" variant="ghost"><X /></Button></Dialog.Close></header>
                   <ol>{chapter.catalog.map(({ id, title }) => (
-                    <li key={id}><Button variant="ghost" aria-current={id === chapter.chapter_id ? "true" : undefined} onClick={() => selectChapter(id)}>{title}</Button></li>
+                    <li key={id}><Button ref={id === chapter.chapter_id ? activeCatalogChapter : undefined} variant="ghost" aria-current={id === chapter.chapter_id ? "true" : undefined} onClick={() => selectChapter(id)}>{title}</Button></li>
                   ))}</ol>
                 </Dialog.Content>
               </Dialog.Portal>
@@ -820,6 +863,7 @@ export function App() {
       </header>
 
       <main className="workspace" ref={workspaceRef}>
+        {reading && readStateError && <p role="alert" className="reader-state-error">{readStateError}</p>}
         {reading ? <LocalReader key={`${chapter.book_id}/${chapter.chapter_id}`} ref={reader} chapter={chapter} settings={settings} overlayOpen={anyModalOrPopoverOpen || findOpen} spokenRange={aloudState.status !== "idle" && aloudState.book_id === chapter.book_id && aloudState.chapter_id === chapter.chapter_id ? aloudState.active_range : undefined} followSpoken={Boolean(aloudState.status === "playing" && settings.read_aloud_follow && !anyModalOrPopoverOpen && aloudState.book_id === chapter.book_id && aloudState.chapter_id === chapter.chapter_id)} initialMatch={findOpen && !result?.findError && findTarget?.bookId === chapter.book_id && findTarget.chapterId === chapter.chapter_id ? findTarget.match : undefined} onSelect={selectChapter} onPosition={onPosition} onHumanScroll={() => {
           if (isTauri() && writable && windowFocused) {
             void observeReaderActivity({
@@ -976,7 +1020,7 @@ export function App() {
         <HongguoDiscover active={scene === "discover"} writable={writable} sourceName={hongguoName} libraryError={shelfState.error} shelfBooks={books} beforeWrite={flushBeforeShelfMutation} onOpenCollection={() => setScene("collection")} onShelfChanged={async () => { await loadShelf(false); }}
           onRead={(bookId, chapterId) => { setShelfNotice(undefined); setFindTarget(undefined); setRequest({ bookId, origin: "hongguo", chapterId }); setScene("reader"); }} />
       </main>
-      {(!focusedReader || saveState.error) && <footer className="status"><span>栖读 · 桌面开发预览</span>
+      {(!focusedReader || saveState.error) && <footer className="status"><span>栖读 · 私人的阅读时光</span>
         {saveState.error ? <span role="alert" className="save-error" title={saveState.error}>保存失败，更改尚未落盘 <button onClick={() => { flushSettings(); void saves.retry().catch(() => {}); }}>重试</button></span>
           : <span role="status">{writable ? saveState.pending ? "正在保存…" : "已连接书库 · 更改自动保存" : "未连接书库 · 设置仅当前会话"}</span>}
       </footer>}

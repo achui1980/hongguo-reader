@@ -1,19 +1,21 @@
 import { useEffect, useRef, useState } from "react";
-import { BookCover } from "./BookCover";
 import { Button } from "./components/ui/button";
+import { DiscoverBookCard } from "./DiscoverBookCard";
 import { browseOnlineBooks, discoveryOptions, type DiscoveryCategory, type DiscoveryQuery, type OnlineCard } from "./online-library";
 
-type Props = { active: boolean; writable: boolean; onDetail: (id: string) => void };
+type Props = { active: boolean; writable: boolean; sourceName: string; onDetail: (id: string) => void };
 const initial: DiscoveryQuery = { category_id: 0, completed: false, hot: true, offset: 0 };
 
-export function HongguoBrowse({ active, writable, onDetail }: Props) {
+export function HongguoBrowse({ active, writable, sourceName, onDetail }: Props) {
   const [categories, setCategories] = useState<DiscoveryCategory[]>([]);
   const [query, setQuery] = useState(initial);
   const [books, setBooks] = useState<OnlineCard[]>([]);
   const [nextOffset, setNextOffset] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [state, setState] = useState<{ busy?: boolean; error?: string; failedQuery?: DiscoveryQuery; completed?: number; total?: number; partial?: boolean }>({});
+  const section = useRef<HTMLElement>(null);
   const committedBooks = useRef<OnlineCard[]>([]);
+  const loadingMore = useRef(false);
   const initialized = useRef(false);
   const generation = useRef(0);
   const pending = useRef<{ request: DiscoveryQuery; version: number } | undefined>(undefined);
@@ -27,6 +29,10 @@ export function HongguoBrowse({ active, writable, onDetail }: Props) {
       void load(initial);
     }
   }, [active, writable]);
+
+  useEffect(() => {
+    if (!state.busy) loadingMore.current = false;
+  }, [state.busy]);
 
   async function load(request: DiscoveryQuery) {
     if (!writable) return;
@@ -82,8 +88,29 @@ export function HongguoBrowse({ active, writable, onDetail }: Props) {
     }
   }
 
+  function loadMore() {
+    if (!active || !writable || !hasMore || state.busy || state.error || loadingMore.current) return;
+    loadingMore.current = true;
+    void load({ ...query, offset: nextOffset });
+  }
+
+  useEffect(() => {
+    if (!active || !writable || !hasMore || state.busy || state.error) return;
+    const workspace = section.current?.closest<HTMLElement>(".workspace");
+    if (!workspace) return;
+    let previousTop = workspace.scrollTop;
+    const onScroll = () => {
+      const top = workspace.scrollTop;
+      const movedDown = top > previousTop;
+      previousTop = top;
+      if (movedDown && workspace.scrollHeight - top - workspace.clientHeight <= 96) loadMore();
+    };
+    workspace.addEventListener("scroll", onScroll, { passive: true });
+    return () => workspace.removeEventListener("scroll", onScroll);
+  }, [active, writable, hasMore, state.busy, state.error, query, nextOffset]);
+
   if (!active) return null;
-  return <section aria-label="红果书城">
+  return <section ref={section} aria-label="红果书城">
     <div className="discovery-filters">
       <label>分类<select aria-label="小说分类" value={query.category_id} onChange={(e) => void load({ ...query, category_id: Number(e.target.value), offset: 0 })}>
         {categories.map((category) => <option key={category.id} value={category.id}>{category.label}</option>)}
@@ -100,11 +127,7 @@ export function HongguoBrowse({ active, writable, onDetail }: Props) {
     {state.error && state.partial && <p role="status">汇总未完成，当前书籍仅为部分结果。</p>}
     {state.error && <div><p role="alert" className="save-error">{state.error}</p><Button onClick={() => void load(state.failedQuery ?? query)}>重试书城</Button></div>}
     {!state.busy && !state.error && !books.length && <p role="status">当前条件下暂无书籍。</p>}
-    <ul className="shelf-books discover-books">{books.map((book) => <li key={book.id}>
-      <BookCover bookId={book.id} title={book.title} coverUrl={book.cover_url} />
-      <div><h2>{book.title}</h2><p>{[book.author, book.category, book.status, book.rating].filter(Boolean).join(" · ")}</p>{book.description && <p className="discover-abstract">{book.description}</p>}</div>
-      <Button aria-label={`查看《${book.title}》详情`} onClick={() => onDetail(book.id)}>详情</Button>
-    </li>)}</ul>
-    {hasMore && !state.error && <Button variant="ghost" disabled={Boolean(state.busy)} onClick={() => void load({ ...query, offset: nextOffset })}>加载更多书籍</Button>}
+    <ul className="shelf-books discover-books">{books.map((book) => <DiscoverBookCard key={book.id} book={book} sourceName={sourceName} onDetail={() => onDetail(book.id)} />)}</ul>
+    {hasMore && !state.error && <Button variant="ghost" disabled={Boolean(state.busy)} onClick={loadMore}>加载更多书籍</Button>}
   </section>;
 }

@@ -168,6 +168,7 @@ impl PreviewLibrary {
     }
 
     pub fn shelf_remove_book(&self, book_id: &str) -> Result<(), String> {
+        self.cancel_heatmap_for_book(book_id);
         self.stop_read_aloud_for_book(book_id);
         self.end_reading_stats_for_book(book_id);
         self.cancel_download_for_book(book_id);
@@ -183,10 +184,12 @@ impl PreviewLibrary {
         self.cancel_download_for_book(book_id);
         self.reset_online_book_memory(book_id);
         self.invalidate_local_cache(Some(book_id));
+        self.cancel_heatmap_for_book(book_id);
         Ok(())
     }
 
     pub fn shelf_clear_unpinned(&self) -> Result<(), String> {
+        self.cancel_all_heatmaps();
         self.reset_all_online_state();
         let store = self.store.as_ref().ok_or("尚未连接预览书库")?;
         store.update(|raw| {
@@ -467,6 +470,7 @@ impl PreviewLibrary {
         if trimmed.is_empty() {
             return Err("请输入要恢复的备份文件路径".into());
         }
+        self.cancel_all_heatmaps();
         self.cancel_all_downloads();
         let _ = self.persist_pending_reading_stats();
         let store = self.store.as_ref().ok_or("尚未连接预览书库")?;

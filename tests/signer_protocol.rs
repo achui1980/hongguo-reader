@@ -176,6 +176,79 @@ fn invalid_configuration_and_spawn_failures_are_sanitized() {
     assert!(Signer::start(cfg).is_err());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn finder_launch_finds_java_without_shell_initialization() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    for (relative, label) in [
+        (".sdkman/candidates/java/current/bin/java", "sdkman"),
+        (
+            "custom-sdkman/candidates/java/current/bin/java",
+            "custom-sdkman",
+        ),
+        ("jdk/bin/java", "java-home"),
+        ("bin/java", "path"),
+    ] {
+        let java = home.path().join(relative);
+        std::fs::create_dir_all(java.parent().unwrap()).unwrap();
+        std::fs::write(
+            &java,
+            format!(
+                "#!/bin/sh\nIFS= read -r request\nprintf '%s\\n' '{{\"id\":\"1\",\"headers\":{{\"x-runtime\":\"{label}\"}}}}'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    for expected in ["sdkman", "custom-sdkman", "java-home", "path", "explicit"] {
+        let mut cfg = config("success");
+        cfg.program = if expected == "explicit" {
+            home.path().join("bin/java").into_os_string()
+        } else {
+            "java".into()
+        };
+        cfg.args.clear();
+        cfg.env.insert("HOME".into(), home.path().into());
+        cfg.env.insert(
+            "JAVA_HOME".into(),
+            if matches!(expected, "java-home" | "path" | "explicit") {
+                home.path().join("jdk").into_os_string()
+            } else {
+                "".into()
+            },
+        );
+        cfg.env.insert(
+            "SDKMAN_DIR".into(),
+            if expected == "custom-sdkman" {
+                home.path().join("custom-sdkman").into_os_string()
+            } else {
+                "".into()
+            },
+        );
+        cfg.env.insert(
+            "PATH".into(),
+            if expected == "path" {
+                std::env::join_paths([home.path().join("bin"), "/usr/bin".into()]).unwrap()
+            } else {
+                "/usr/bin:/bin:/usr/sbin:/sbin".into()
+            },
+        );
+        let mut signer = Signer::start(cfg).unwrap();
+        let headers = sign(&mut signer).unwrap();
+        assert_eq!(
+            headers["x-runtime"],
+            if expected == "explicit" {
+                "path"
+            } else {
+                expected
+            }
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn drop_reaps_the_child() {
@@ -203,6 +276,68 @@ fn timeout_kills_descendants_holding_inherited_pipes() {
         now.elapsed() < Duration::from_secs(3),
         "descendant pipes blocked cleanup"
     );
+}
+
+/// Offline signing only; all native resources and writable state are isolated.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires an external runtime.json and a locally installed SDKMAN JDK"]
+fn real_java_native_signer_runs_with_finder_environment() {
+    let runtime =
+        std::env::var_os("QIDU_SIGNER_PROBE_RUNTIME").expect("external runtime config required");
+    let paths: BTreeMap<String, std::path::PathBuf> =
+        serde_json::from_slice(&std::fs::read(runtime).expect("runtime config unreadable"))
+            .expect("runtime config invalid");
+    let isolated = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir_in(isolated.path()).unwrap();
+    let mut cfg = SignerConfig {
+        request_timeout: Duration::from_secs(60),
+        ..SignerConfig::default()
+    };
+    for key in [
+        "HG_SIGNER_JAR",
+        "HG_SIGNER_APK",
+        "HG_SIGNER_LIBRARY",
+        "HG_SIGNER_S4_CONSTANT",
+        "HG_SIGNER_PREFIX_CONSTANT",
+        "HG_SIGNER_LICENSE",
+    ] {
+        let source = paths.get(key).expect("signer asset not configured");
+        let directory = isolated.path().join(key);
+        std::fs::create_dir(&directory).unwrap();
+        let copied = directory.join(source.file_name().expect("signer asset filename required"));
+        std::fs::copy(source, &copied).expect("signer asset copy failed");
+        if key == "HG_SIGNER_JAR" {
+            cfg.args = vec!["-jar".into(), copied.into_os_string()];
+        } else {
+            cfg.env.insert(key.into(), copied.into_os_string());
+        }
+    }
+    cfg.env
+        .insert("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into());
+    cfg.env.insert("JAVA_HOME".into(), "".into());
+    cfg.env.insert("SDKMAN_DIR".into(), "".into());
+    cfg.env
+        .insert("HG_DEVICE_ID".into(), "123456789012345".into());
+    cfg.env
+        .insert("HG_INSTALL_ID".into(), "123456789012346".into());
+    cfg.env.insert(
+        "HG_SIGNER_STATE_DIR".into(),
+        state.path().canonicalize().unwrap().into_os_string(),
+    );
+    let mut signer = Signer::start(cfg).expect("native signer startup failed");
+    let mut headers = HeaderMap::new();
+    headers.insert("user-agent", "offline-smoke".parse().unwrap());
+    for _ in 0..2 {
+        let signed = signer
+            .sign(
+                "https://reading.snssdk.com/reading/test?probe=finder",
+                &headers,
+            )
+            .expect("offline native signing failed");
+        assert!(signed.keys().any(|name| name.as_str().starts_with("x-")));
+        assert!(signed.values().all(|value| !value.is_empty()));
+    }
 }
 
 /// Explicit opt-in; requires packaged Java jar and HG_SIGNER_* external assets.

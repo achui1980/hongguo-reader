@@ -39,9 +39,35 @@ export type LocalChapter = {
   book_title: string;
   chapter_id: string;
   chapter_text: string;
+  is_read: boolean;
   catalog: { id: string; title: string }[];
   position: Position | null;
   origin?: BookSource;
+};
+
+export type AiConfigInput = { base_url: string; model: string; api_key: string };
+export type AiSettingsPayload = AiConfigInput & {
+  configured: boolean;
+  endpoint: string | null;
+  notice: string | null;
+};
+export type HeatmapChapter = {
+  id: string;
+  title: string;
+  is_read: boolean;
+  status: "unread" | "pending" | "missing" | "rated" | "failed" | "too_long";
+  score: number | null;
+};
+export type HeatmapSnapshot = {
+  book_id: string;
+  configured: boolean;
+  endpoint: string | null;
+  running: boolean;
+  completed: number;
+  skipped: number;
+  failed: number;
+  notice: string | null;
+  chapters: HeatmapChapter[];
 };
 
 export const defaultReadingSettings: ReadingSettings = {
@@ -83,6 +109,31 @@ export function saveSettings(settings: ReadingSettings) {
 
 export function readChapter(bookId: string, chapterId?: string) {
   return invoke<LocalChapter>("local_chapter", { bookId, chapterId });
+}
+
+export function setChapterRead(bookId: string, chapterId: string, read: boolean) {
+  return invoke<boolean>("set_chapter_read", { bookId, chapterId, read });
+}
+export function getAiSettings() {
+  return invoke<AiSettingsPayload>("ai_settings_get");
+}
+export function saveAiSettings(config: AiConfigInput) {
+  return invoke<AiSettingsPayload>("ai_settings_save", { config });
+}
+export function probeAiSettings(config: AiConfigInput) {
+  return invoke<string>("ai_settings_probe", { config });
+}
+export function getHeatmapState(bookId: string, origin?: BookSource) {
+  return invoke<HeatmapSnapshot>("heatmap_state", { bookId, origin });
+}
+export function startHeatmap(bookId: string, origin?: BookSource) {
+  return invoke<HeatmapSnapshot>("heatmap_start", { bookId, origin });
+}
+export function cancelHeatmap() {
+  return invoke<HeatmapSnapshot>("heatmap_cancel");
+}
+export function shutdownHeatmap() {
+  return invoke<void>("heatmap_shutdown");
 }
 
 export function readBookmarks(bookId: string) {

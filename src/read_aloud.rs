@@ -200,11 +200,13 @@ fn resolve_cli(
         } else {
             parent.to_path_buf()
         };
-        let bundled = bundle_dir
-            .join("read-aloud")
-            .join(format!("qidu-edge-tts{suffix}"));
-        if bundled.is_file() {
-            return bundled;
+        for directory in [bundle_dir, parent.join("resources")] {
+            let bundled = directory
+                .join("read-aloud")
+                .join(format!("qidu-edge-tts{suffix}"));
+            if bundled.is_file() {
+                return bundled;
+            }
         }
     }
     if let Some(home) = home {
@@ -1139,11 +1141,16 @@ mod sleep_timer_and_driver_tests {
             gates: Arc::clone(&gates),
             synth_gate: Arc::clone(&synth_gate),
         });
-        let session_id = reader.start("第一段。", 0, Voice::Xiaoxiao).expect("session id");
+        let session_id = reader
+            .start("第一段。", 0, Voice::Xiaoxiao)
+            .expect("session id");
 
         thread::sleep(Duration::from_millis(30));
         let (edges, _, active) = reader.playback_snapshot();
-        assert!(edges.is_empty(), "waiting for synthesis must not record playing");
+        assert!(
+            edges.is_empty(),
+            "waiting for synthesis must not record playing"
+        );
         assert_eq!(active, None);
 
         synth_gate.store(true, Ordering::Release);
@@ -1154,7 +1161,10 @@ mod sleep_timer_and_driver_tests {
         assert_eq!(reader.status(), Status::Playing);
         let (edges, _, active) = reader.playback_snapshot();
         assert_eq!(
-            edges.iter().map(|&(_, id, playing)| (id, playing)).collect::<Vec<_>>(),
+            edges
+                .iter()
+                .map(|&(_, id, playing)| (id, playing))
+                .collect::<Vec<_>>(),
             vec![(session_id, true)]
         );
         assert_eq!(active, Some(session_id));
@@ -1165,7 +1175,10 @@ mod sleep_timer_and_driver_tests {
             let (edges, _, active) = reader.playback_snapshot();
             if !edges.is_empty() {
                 assert_eq!(
-                    edges.iter().map(|&(_, id, playing)| (id, playing)).collect::<Vec<_>>(),
+                    edges
+                        .iter()
+                        .map(|&(_, id, playing)| (id, playing))
+                        .collect::<Vec<_>>(),
                     vec![(session_id, false)]
                 );
                 assert_eq!(active, None);
@@ -1190,14 +1203,20 @@ mod sleep_timer_and_driver_tests {
         let mut saw_retry_stop = false;
         while Instant::now() < deadline {
             let (edges, _, active) = reader.playback_snapshot();
-            if edges.iter().any(|&(_, id, playing)| id == session_id && !playing) {
+            if edges
+                .iter()
+                .any(|&(_, id, playing)| id == session_id && !playing)
+            {
                 assert_eq!(active, None);
                 saw_retry_stop = true;
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(saw_retry_stop, "voice retry synthesis must close playing edge");
+        assert!(
+            saw_retry_stop,
+            "voice retry synthesis must close playing edge"
+        );
         reader.stop();
         assert_eq!(reader.playback_snapshot().2, None);
     }
@@ -1421,6 +1440,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let helper = dir.path().join("read-aloud/qidu-edge-tts");
         std::fs::create_dir(helper.parent().unwrap()).unwrap();
+        std::fs::write(&helper, "helper").unwrap();
+        let cli = super::resolve_cli(None, Some(&dir.path().join("qidu")), None);
+        assert_eq!(cli, helper);
+    }
+
+    #[test]
+    fn tauri_resource_directory_finds_its_read_aloud_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("resources/read-aloud/qidu-edge-tts");
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
         std::fs::write(&helper, "helper").unwrap();
         let cli = super::resolve_cli(None, Some(&dir.path().join("qidu")), None);
         assert_eq!(cli, helper);

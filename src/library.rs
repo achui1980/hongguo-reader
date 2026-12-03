@@ -7,6 +7,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     io::{self, Read, Write},
     path::PathBuf,
 };
@@ -39,7 +40,9 @@ pub struct SavedBook {
 pub enum BookOrigin {
     #[default]
     Hongguo,
-    Local { format: LocalFormat },
+    Local {
+        format: LocalFormat,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +92,8 @@ pub struct Library {
     pub books: Vec<SavedBook>,
     pub settings: Settings,
     pub search_history: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    read_chapters: BTreeMap<String, BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "ReadingStats::is_empty")]
     reading_stats: ReadingStats,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -105,8 +110,40 @@ pub fn data_root() -> Option<PathBuf> {
         })
 }
 impl Library {
+    pub fn chapter_is_read(&self, book_id: &str, item_id: &str) -> bool {
+        self.read_chapters
+            .get(book_id)
+            .is_some_and(|chapters| chapters.contains(item_id))
+    }
+
+    pub fn set_chapter_read(&mut self, book_id: &str, item_id: &str, read: bool) -> bool {
+        if read {
+            return self
+                .read_chapters
+                .entry(book_id.into())
+                .or_default()
+                .insert(item_id.into());
+        }
+        let Some(chapters) = self.read_chapters.get_mut(book_id) else {
+            return false;
+        };
+        let changed = chapters.remove(item_id);
+        if chapters.is_empty() {
+            self.read_chapters.remove(book_id);
+        }
+        changed
+    }
+
+    pub fn read_chapters_map(&self) -> &BTreeMap<String, BTreeSet<String>> {
+        &self.read_chapters
+    }
+
     pub(crate) fn storage_root(&self) -> Option<PathBuf> {
-        self.path.as_deref().and_then(std::path::Path::parent).map(std::path::Path::to_path_buf).or_else(data_root)
+        self.path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .map(std::path::Path::to_path_buf)
+            .or_else(data_root)
     }
     pub fn hongguo_name(&self) -> &str {
         self.custom_hongguo_name().unwrap_or("红果")
