@@ -88,7 +88,9 @@
 ## 第 4 批：听书与任务
 
 - [x] 对齐听书控制、睡眠定时与跟读：6 种 Edge TTS 音色选择与跟读偏好持久化、当前视口段落或非折叠选区起播、暂停/继续/停止、15 分钟 / 30 分钟 / 本章结束定时停止、非侵入式句段高亮、屏外跟读自动滚回视口及跟读期间抑制触底自动翻章，切章/离场/删书/恢复备份/关窗自动停播；详见 [听书增量](2026-12-03-qidu-read-aloud.md)。
-- [ ] 对齐单章/整本正文离线下载与单章/整本听书 MP3 导出、进度反馈、取消与断点恢复。
+- [x] 对齐单章/整本正文离线下载与单章/整本听书 MP3 导出、进度反馈、取消与断点恢复；详见 [下载与导出增量](2026-12-03-qidu-downloads.md)。
 - [ ] 在原生窗口验证真实音频输出与批量下载任务（自动化已通过无声后端与模拟 IPC 覆盖状态机，原生扬声器实播与导出仍待人工验收）。
 
 听书增量记录（`3d3d96e`）：根项目 Rust 206 通过 / 11 忽略，Tauri Rust 48 通过 / 3 忽略，Node 单测 12 通过，Playwright 浏览器回归 29 通过；Tauri debug/no-bundle 构建通过并原子更新 `standalone/qidu-desktop-preview`（SHA-256 `f29dbd875efb0674a7c1a115ec597aa0bf6a286d2fb463f51ace375781ffbbde`），隔离 `HOME` 无 Vite 原生启动渲染通过，正式书库校验值未变。独立审查三轮复核 0 Critical / 0 Important / 0 Minor。
+
+下载与导出增量记录（`7f20a53`）：根项目 Rust 210 通过 / 11 忽略，Tauri Rust 53 通过 / 3 忽略，Node 单测 13 通过，Playwright 浏览器回归 30 通过；Tauri debug/no-bundle 构建通过并原子更新 `standalone/qidu-desktop-preview`（SHA-256 `971a50b5df280ee7a57c6444db345833fe26f2b65a7f70e544c6aa5a560500f4`），隔离 `HOME` 无 Vite 原生启动通过，正式书库 `library.json` SHA-256 未变。独立审查（`ses_dc5051b1cffehtM5CN32X6ddCZ`）两轮复核 0 Critical / 0 Important / 0 Minor。
