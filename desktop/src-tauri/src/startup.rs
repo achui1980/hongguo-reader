@@ -34,7 +34,8 @@ mod tests {
             "pinned":true,"position":{"item_id":"10","chapter_title":"Chapter 1","scroll":40,"text_anchor":[3,0.5]},
             "group":"Keep this"}],
           "settings":{"font_size":24,"night":true,"ai":{"model":"keep"}},
-          "reading_stats":{"keep":true}
+          "reading_stats":{"2026-11-30":{"100":{"title":"Existing book","totals":{"reading_ms":60000,"listening_ms":0}}}},
+          "future_extension":{"keep":true}
         }"#;
         std::fs::write(root.join("library.json"), bytes).unwrap();
         std::fs::write(root.join("runtime.json"), b"{}").unwrap();

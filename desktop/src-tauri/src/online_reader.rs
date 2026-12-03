@@ -208,6 +208,22 @@ impl PreviewLibrary {
             .ok_or_else(|| "请先打开这本红果书籍的目录".into())
     }
 
+    pub(super) fn online_book_title(&self, book_id: &str) -> Option<String> {
+        if let Ok(memory) = self.online.memory.lock()
+            && let Some((book, _)) = memory.books.get(book_id)
+            && !book.title.trim().is_empty()
+        {
+            return Some(book.title.clone());
+        }
+        self.library().ok().and_then(|lib| {
+            lib.books
+                .into_iter()
+                .find(|saved| saved.book.book_id == book_id)
+                .map(|saved| saved.book.title)
+                .filter(|title| !title.trim().is_empty())
+        })
+    }
+
     pub(super) fn online_loaded_chapter_text(
         &self,
         book_id: &str,
@@ -1095,7 +1111,7 @@ mod tests {
     fn online_find_routes_to_read_only_cache_without_starting_worker_or_saving_progress() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("library.json");
-        let original = json!({"reading_stats":{"minutes":42},"books":[{"book":{"book_id":"100","book_name":"渡江录","author":"林舟"},"origin":{"kind":"hongguo"},"pinned":true,"position":{"item_id":"10","chapter_title":"雾起","scroll":12.0}}]});
+        let original = json!({"reading_stats":{"2026-11-30":{"100":{"title":"渡江录","totals":{"reading_ms":42000,"listening_ms":0}}}},"future_extension":{"minutes":42},"books":[{"book":{"book_id":"100","book_name":"渡江录","author":"林舟"},"origin":{"kind":"hongguo"},"pinned":true,"position":{"item_id":"10","chapter_title":"雾起","scroll":12.0}}]});
         let bytes = serde_json::to_vec(&original).unwrap();
         std::fs::write(&path, &bytes).unwrap();
         let preview = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
@@ -1149,7 +1165,7 @@ mod tests {
         let path = directory.path().join("library.json");
         let old = json!({"item_id":"gone", "chapter_title":"旧章节", "scroll":0.0,
             "text_anchor":[0,0.0], "note":"保留旧书签字段"});
-        let original = json!({"reading_stats":{"minutes":42}, "books":[{
+        let original = json!({"reading_stats":{"2026-11-30":{"100":{"title":"渡江录","totals":{"reading_ms":42000,"listening_ms":0}}}},"future_extension":{"minutes":42}, "books":[{
             "book":{"book_id":"100","book_name":"渡江录","author":"林舟"},
             "origin":{"kind":"hongguo"}, "group":"追更", "pinned":true,
             "position":{"item_id":"11","chapter_title":"归舟","scroll":12.0,"text_anchor":[0,0.0]},
@@ -1347,7 +1363,8 @@ mod tests {
         std::fs::write(
             &path,
             serde_json::to_vec(&json!({
-                "reading_stats": {"minutes": 18},
+                "reading_stats": {"2026-11-30": {"100": {"title": "旧书名", "totals": {"reading_ms": 18000, "listening_ms": 0}}}},
+                "future_extension": {"minutes": 18},
                 "books": [{
                     "book": {"book_id": "100", "book_name": "旧书名", "author": "旧作者"},
                     "origin": {"kind": "hongguo"},
@@ -1526,7 +1543,11 @@ mod tests {
         assert_eq!(resumed.position.unwrap().text_anchor, Some((6, 0.25)));
 
         let raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(raw["reading_stats"], json!({"minutes": 18}));
+        assert_eq!(
+            raw["reading_stats"]["2026-11-30"]["100"]["totals"]["reading_ms"],
+            json!(18000)
+        );
+        assert_eq!(raw["future_extension"], json!({"minutes": 18}));
         assert_eq!(raw["books"][0]["group"], "追更");
         assert_eq!(raw["books"][0]["unread_updates"], json!(["11"]));
         assert_eq!(raw["search_history"], json!(["山雨"]));
@@ -1914,7 +1935,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("library.json");
         let original = serde_json::to_vec(&json!({
-            "reading_stats": {"minutes": 19},
+            "reading_stats": {"2026-11-30": {"100": {"title": "缓存卷", "totals": {"reading_ms": 19000, "listening_ms": 0}}}},
+            "future_extension": {"minutes": 19},
             "books": [
                 {
                     "book": {"book_id": "100", "book_name": "缓存卷", "author": "甲"},
@@ -2035,7 +2057,11 @@ mod tests {
         let offline_after = preview.online_chapter("200", None).unwrap();
         assert_eq!(offline_after.chapter_text, "永久离线正文");
         let after_raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(after_raw["reading_stats"], json!({"minutes": 19}));
+        assert_eq!(
+            after_raw["reading_stats"]["2026-11-30"]["100"]["totals"]["reading_ms"],
+            json!(19000)
+        );
+        assert_eq!(after_raw["future_extension"], json!({"minutes": 19}));
         assert_eq!(after_raw["books"][0]["position"]["chapter_title"], "第一章");
     }
 }

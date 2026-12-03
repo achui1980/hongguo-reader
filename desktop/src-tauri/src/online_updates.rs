@@ -224,7 +224,7 @@ mod tests {
     fn refresh_uses_network_catalog_preserves_progress_and_retries_without_false_updates() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("library.json");
-        let mut raw = json!({"books":[{"book":{"book_id":"100","book_name":"旧书名","author":"作者"},"pinned":true,"position":{"item_id":"10","chapter_title":"旧章","scroll":20,"text_anchor":[3,0.5],"extra":7},"catalog_ids":null,"unread_updates":[],"bookmarks":[],"group":"待读"},{"book":{"book_id":"local:abc","book_name":"本地","author":"作者"},"origin":{"kind":"local","format":"txt"}}],"reading_stats":{"keep":true}});
+        let mut raw = json!({"books":[{"book":{"book_id":"100","book_name":"旧书名","author":"作者"},"pinned":true,"position":{"item_id":"10","chapter_title":"旧章","scroll":20,"text_anchor":[3,0.5],"extra":7},"catalog_ids":null,"unread_updates":[],"bookmarks":[],"group":"待读"},{"book":{"book_id":"local:abc","book_name":"本地","author":"作者"},"origin":{"kind":"local","format":"txt"}}],"reading_stats":{"2026-11-30":{"100":{"title":"旧书名","totals":{"reading_ms":1000,"listening_ms":0}}}},"future_extension":{"keep":true}});
         std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
         raw["books"][1]["pinned"] = json!(false);
         std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();

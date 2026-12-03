@@ -11,6 +11,7 @@ mod local_reader;
 mod online_reader;
 mod preview_store;
 mod read_aloud_bridge;
+mod reading_stats_bridge;
 mod shelf_tools;
 mod startup;
 
@@ -83,7 +84,10 @@ fn main() {
             downloads_bridge::download_task_dismiss,
             downloads_bridge::download_task_shutdown,
             downloads_bridge::pick_audio_export_file,
-            downloads_bridge::pick_audio_export_folder
+            downloads_bridge::pick_audio_export_folder,
+            reading_stats_bridge::observe_reader_activity,
+            reading_stats_bridge::reading_stats_flush,
+            reading_stats_bridge::reading_weekly_report
         ])
         .run(tauri::generate_context!())
         .expect("could not start the Qidu desktop preview");

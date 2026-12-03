@@ -94,3 +94,10 @@
 听书增量记录（`3d3d96e`）：根项目 Rust 206 通过 / 11 忽略，Tauri Rust 48 通过 / 3 忽略，Node 单测 12 通过，Playwright 浏览器回归 29 通过；Tauri debug/no-bundle 构建通过并原子更新 `standalone/qidu-desktop-preview`（SHA-256 `f29dbd875efb0674a7c1a115ec597aa0bf6a286d2fb463f51ace375781ffbbde`），隔离 `HOME` 无 Vite 原生启动渲染通过，正式书库校验值未变。独立审查三轮复核 0 Critical / 0 Important / 0 Minor。
 
 下载与导出增量记录（`7f20a53`）：根项目 Rust 210 通过 / 11 忽略，Tauri Rust 53 通过 / 3 忽略，Node 单测 13 通过，Playwright 浏览器回归 30 通过；Tauri debug/no-bundle 构建通过并原子更新 `standalone/qidu-desktop-preview`（SHA-256 `971a50b5df280ee7a57c6444db345833fe26f2b65a7f70e544c6aa5a560500f4`），隔离 `HOME` 无 Vite 原生启动通过，正式书库 `library.json` SHA-256 未变。独立审查（`ses_dc5051b1cffehtM5CN32X6ddCZ`）两轮复核 0 Critical / 0 Important / 0 Minor。
+
+## 第 5 批：设置与辅助功能（已完成阅读统计与周报，其余按指令不再继续）
+
+- [x] 对齐阅读/朗读时长统计与书架「阅读周报」（本周/上周切换、周一至周日本地日历、前台 5 分钟活动窗口、后台真实朗读输出优先去重、跨午夜拆分、休眠/时钟跳变防补记、移出书架保留书名快照、备份导出恢复与落盘容错）；详见 [阅读统计与周报增量](2026-12-03-qidu-reading-weekly-report.md)。
+- [-] 第 5 批剩余项（AI 设置与整本书章节热度图）及第 6 批（打包发布收口）：按用户指令暂不继续实施。
+
+阅读统计与周报增量记录：根项目 Rust 220 通过 / 11 忽略，Tauri Rust 58 通过 / 3 忽略，Node 单测 13 通过，Playwright 浏览器回归 31 通过，`npm --prefix desktop run build` 构建通过；Tauri debug/no-bundle 构建通过并原子更新 `standalone/qidu-desktop-preview`（SHA-256 `2a1c094576220404aba48a1ce97abf5f1dd13054aa8a11934e65c6c342282e40`），隔离 `HOME` 无 Vite 原生启动通过，正式书库 `library.json` SHA-256 未变。

@@ -798,6 +798,67 @@ async function fixture(writable = true) {
         }
         if (command === "pick_audio_export_file") return window.pickedExportFile;
         if (command === "pick_audio_export_folder") return window.pickedExportFolder;
+        if (command === "observe_reader_activity") {
+          (window.observedActivities ??= []).push(structuredClone(args.request));
+          return;
+        }
+        if (command === "reading_stats_flush") {
+          window.readingStatsFlushCount = (window.readingStatsFlushCount ?? 0) + 1;
+          return;
+        }
+        if (command === "reading_weekly_report") {
+          if (window.failWeeklyReport) throw new Error("fixture weekly report failed");
+          const previous = Boolean(args?.previousWeek);
+          if (previous) {
+            return structuredClone(window.mockPreviousWeekReport ?? {
+              previous_week: true,
+              start_date: "2026-11-23",
+              end_date: "2026-11-29",
+              active_days: 2,
+              reading_ms: 45_000,
+              listening_ms: 3_900_000,
+              total_ms: 3_945_000,
+              reading_label: "不到 1 分钟",
+              listening_label: "1 小时 5 分钟",
+              total_label: "1 小时 5 分钟",
+              days: [
+                { weekday: "周一", date: "2026-11-23", date_mm_dd: "11-23", reading_ms: 45_000, listening_ms: 0, total_ms: 45_000, total_label: "不到 1 分钟" },
+                { weekday: "周二", date: "2026-11-24", date_mm_dd: "11-24", reading_ms: 0, listening_ms: 3_900_000, total_ms: 3_900_000, total_label: "1 小时 5 分钟" },
+                { weekday: "周三", date: "2026-11-25", date_mm_dd: "11-25", reading_ms: 0, listening_ms: 0, total_ms: 0, total_label: "0 分钟" },
+                { weekday: "周四", date: "2026-11-26", date_mm_dd: "11-26", reading_ms: 0, listening_ms: 0, total_ms: 0, total_label: "0 分钟" },
+                { weekday: "周五", date: "2026-11-27", date_mm_dd: "11-27", reading_ms: 0, listening_ms: 0, total_ms: 0, total_label: "0 分钟" },
+                { weekday: "周六", date: "2026-11-28", date_mm_dd: "11-28", reading_ms: 0, listening_ms: 0, total_ms: 0, total_label: "0 分钟" },
+                { weekday: "周日", date: "2026-11-29", date_mm_dd: "11-29", reading_ms: 0, listening_ms: 0, total_ms: 0, total_label: "0 分钟" },
+              ],
+              books: [
+                { book_id: "removed-1", title: "上周已移除的书", reading_ms: 0, listening_ms: 3_900_000, total_ms: 3_900_000, total_label: "1 小时 5 分钟" },
+                { book_id: "local:test", title: "测试手记", reading_ms: 45_000, listening_ms: 0, total_ms: 45_000, total_label: "不到 1 分钟" },
+              ],
+            });
+          }
+          return structuredClone(window.mockCurrentWeekReport ?? {
+            previous_week: false,
+            start_date: "2026-11-30",
+            end_date: "2026-12-06",
+            active_days: 0,
+            reading_ms: 0,
+            listening_ms: 0,
+            total_ms: 0,
+            reading_label: "0 分钟",
+            listening_label: "0 分钟",
+            total_label: "0 分钟",
+            days: [
+              { weekday: "周一", date: "2026-11-30", date_mm_dd: "11-30", reading_ms: 0, listening_ms: 0, total_ms: 0, total_label: "0 分钟" },
+              { weekday: "周二", date: "2026-12-01", date_mm_dd: "12-01", reading_ms: 0, listening_ms: 0, total_ms: 0, total_label: "0 分钟" },
+              { weekday: "周三", date: "2026-12-02", date_mm_dd: "12-02", reading_ms: 0, listening_ms: 0, total_ms: 0, total_label: "0 分钟" },
+              { weekday: "周四", date: "2026-12-03", date_mm_dd: "12-03", reading_ms: 0, listening_ms: 0, total_ms: 0, total_label: "0 分钟" },
+              { weekday: "周五", date: "2026-12-04", date_mm_dd: "12-04", reading_ms: 0, listening_ms: 0, total_ms: 0, total_label: "0 分钟" },
+              { weekday: "周六", date: "2026-12-05", date_mm_dd: "12-05", reading_ms: 0, listening_ms: 0, total_ms: 0, total_label: "0 分钟" },
+              { weekday: "周日", date: "2026-12-06", date_mm_dd: "12-06", reading_ms: 0, listening_ms: 0, total_ms: 0, total_label: "0 分钟" },
+            ],
+            books: [],
+          });
+        }
         if (command.startsWith("save_")) {
           if (window.pauseWrites) await new Promise((resolve) => window.blockedWrites.push(resolve));
           if (window.failWrites) throw new Error("fixture disk full");
@@ -1520,6 +1581,7 @@ test("auto next chapter advances once on deliberate bottom gesture, respects set
     assert.equal(await autoCheckbox.isChecked(), true);
     await autoCheckbox.uncheck();
     await page.keyboard.press("Escape");
+    await page.getByRole("slider", { name: "字号", exact: true }).waitFor({ state: "hidden" });
     await page.mouse.wheel(0, 120);
     await page.keyboard.press("End");
     await page.waitForTimeout(80);
@@ -1533,8 +1595,10 @@ test("auto next chapter advances once on deliberate bottom gesture, respects set
     assert.equal(await page.getByRole("checkbox", { name: "触底自动下一章", exact: true }).isChecked(), false);
     await page.getByRole("checkbox", { name: "触底自动下一章", exact: true }).check();
     await page.keyboard.press("Escape");
+    await page.getByRole("slider", { name: "字号", exact: true }).waitFor({ state: "hidden" });
 
     // Long chapter: scroll near bottom and press PageDown to advance.
+    await page.getByRole("heading", { name: "第一章 起点" }).focus();
     await workspace.evaluate((el) => { el.scrollTop = el.scrollHeight - el.clientHeight; });
     await page.keyboard.press("PageDown");
     await page.getByRole("heading", { name: "第二章 渡口" }).waitFor();
@@ -2152,6 +2216,125 @@ test("single-chapter and whole-book text/MP3 downloads support progress, concurr
     const shutdownIdx = await page.evaluate(() => calls.findIndex((c) => c.command === "download_task_shutdown"));
     const destroyIdx = await page.evaluate(() => calls.findIndex((c) => c.command === "plugin:window|destroy"));
     assert.equal(shutdownIdx >= 0 && shutdownIdx < destroyIdx, true, "window close must await download_task_shutdown before destroy");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("weekly reading report dialog switches weeks, handles empty/subminute/error states, wires reader activity signals without programmatic false positives, and fits narrow viewports", async () => {
+  const { page, context, errors } = await fixture();
+  try {
+    await page.goto(url);
+    await page.bringToFront();
+
+    // 1. Shelf 阅读周报 opens on 本周 by default, shows empty state & 7 days, retries errors, and switches to 上周!
+    const reportTrigger = page.getByRole("button", { name: "阅读周报", exact: true });
+    await reportTrigger.waitFor();
+    await page.evaluate(() => { window.failWeeklyReport = true; });
+    await reportTrigger.click();
+    const dialog = page.getByRole("dialog", { name: "阅读周报" });
+    await dialog.waitFor();
+    await dialog.getByRole("alert").filter({ hasText: "fixture weekly report failed" }).waitFor();
+
+    await page.evaluate(() => { window.failWeeklyReport = false; });
+    await dialog.getByRole("button", { name: "重试", exact: true }).click();
+    await dialog.getByText("2026-11-30 至 2026-12-06", { exact: true }).waitFor();
+    await dialog.getByText("总时长 0 分钟", { exact: true }).waitFor();
+    await dialog.getByText("阅读天数 0 天", { exact: true }).waitFor();
+    await dialog.getByText("阅读 0 分钟 · 朗读 0 分钟", { exact: true }).waitFor();
+    await dialog.getByText("暂无记录", { exact: true }).waitFor();
+    assert.equal(await dialog.locator(".weekly-day-list li").count(), 7);
+
+    await dialog.getByRole("button", { name: "上周", exact: true }).click();
+    await dialog.getByText("2026-11-23 至 2026-11-29", { exact: true }).waitFor();
+    await dialog.getByText("总时长 1 小时 5 分钟", { exact: true }).waitFor();
+    await dialog.getByText("阅读天数 2 天", { exact: true }).waitFor();
+    await dialog.getByText("阅读 不到 1 分钟 · 朗读 1 小时 5 分钟", { exact: true }).waitFor();
+    assert.equal(await dialog.getByText("暂无记录", { exact: true }).count(), 0);
+    await dialog.getByText("上周已移除的书 · 1 小时 5 分钟").waitFor();
+    await dialog.getByText("测试手记 · 不到 1 分钟").waitFor();
+
+    // Narrow viewport & night theme checks on dialog and shelf tools!
+    for (const width of [480, 520, 1024]) {
+      await page.setViewportSize({ width, height: 720 });
+      const dialogFits = await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1);
+      const shelfFits = await page.locator(".workspace").evaluate((el) => el.scrollWidth <= el.clientWidth);
+      assert.equal(dialogFits, true, `weekly report dialog must not overflow horizontally at ${width}px`);
+      assert.equal(shelfFits, true, `shelf workspace must not overflow horizontally at ${width}px`);
+    }
+
+    // Escape closes dialog and returns focus to 阅读周报 button; reopening resets back to 本周!
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(30);
+    assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), "阅读周报");
+    await reportTrigger.click();
+    await dialog.getByText("2026-11-30 至 2026-12-06", { exact: true }).waitFor();
+    await page.keyboard.press("Escape");
+
+    // 2. Reader activity signals: foreground open, programmatic restore & followSpoken ignored, blur/focus, human scroll, scene leave, close flush!
+    await page.setViewportSize({ width: 1024, height: 720 });
+    await page.evaluate(() => {
+      window.fixture.books[0].position = { item_id: "local-chapter:0", chapter_title: "第一章 起点", scroll: 900, text_anchor: null };
+      localStorage.setItem("fixture", JSON.stringify(window.fixture));
+      window.observedActivities = [];
+    });
+    await page.reload();
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page.getByRole("button", { name: "继续阅读《测试手记》", exact: true }).click();
+    await page.getByRole("heading", { name: "第一章 起点" }).waitFor();
+    await page.waitForTimeout(100);
+
+    // Programmatic restore scrolled to ~900px, but must NOT emit human_scroll: true!
+    const afterOpen = await page.evaluate(() => window.observedActivities ?? []);
+    assert.ok(afterOpen.some((a) => a.visible === true && a.focused === true && a.book_id === "local:test" && a.chapter_id === "local-chapter:0"));
+    assert.equal(afterOpen.some((a) => a.human_scroll === true), false, "programmatic position restore must not emit human_scroll");
+
+    // Read-aloud followSpoken programmatic scroll must NOT emit human_scroll: true!
+    await page.getByRole("button", { name: "听书", exact: true }).click();
+    await page.getByText("正在朗读", { exact: true }).waitFor();
+    await page.evaluate(() => {
+      window.observedActivities = [];
+      const ps = [...document.querySelectorAll(".chapter-text p")];
+      const enc = new TextEncoder();
+      const start = ps.slice(0, 28).reduce((sum, p) => sum + enc.encode(p.textContent).length + 1, 0);
+      const end = start + enc.encode(ps[28].textContent).length;
+      window.readAloudState.active_range = { start, end };
+    });
+    await page.waitForTimeout(260);
+    assert.equal(await page.evaluate(() => (window.observedActivities ?? []).some((a) => a.human_scroll === true)), false, "followSpoken auto-scroll must not emit human_scroll");
+    await page.getByRole("button", { name: "停止", exact: true }).click();
+
+    // Window blur -> focused: false; Window focus -> focused: true, human_scroll: false!
+    await page.evaluate(() => {
+      window.observedActivities = [];
+      window.dispatchEvent(new Event("blur"));
+    });
+    await page.waitForFunction(() => (window.observedActivities ?? []).some((a) => a.visible === true && a.focused === false));
+    await page.evaluate(() => {
+      window.observedActivities = [];
+      window.dispatchEvent(new Event("focus"));
+    });
+    await page.waitForFunction(() => (window.observedActivities ?? []).some((a) => a.visible === true && a.focused === true));
+    assert.equal(await page.evaluate(() => (window.observedActivities ?? []).some((a) => a.human_scroll === true)), false, "refocus alone must not emit human_scroll");
+
+    // Real human wheel scroll emits human_scroll: true!
+    await page.evaluate(() => { window.observedActivities = []; });
+    const box = await page.locator(".workspace").boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.wheel(0, -180);
+    await page.waitForFunction(() => (window.observedActivities ?? []).some((a) => a.human_scroll === true && a.visible === true && a.focused === true));
+
+    // Leaving reader to 收藏 emits visible: false and flushes reading stats!
+    await page.evaluate(() => { window.observedActivities = []; window.readingStatsFlushCount = 0; });
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "收藏", exact: true }).click();
+    await page.waitForFunction(() => (window.observedActivities ?? []).some((a) => a.visible === false));
+    await page.waitForFunction(() => (window.readingStatsFlushCount ?? 0) >= 1);
+
+    // Window close invokes reading_stats_flush before window destroy!
+    await page.evaluate(() => window.triggerClose());
+    await page.waitForFunction(() => window.destroyed === true);
+    const flushIdx = await page.evaluate(() => calls.findLastIndex((c) => c.command === "reading_stats_flush"));
+    const destroyIdx = await page.evaluate(() => calls.findLastIndex((c) => c.command === "plugin:window|destroy"));
+    assert.equal(flushIdx >= 0 && flushIdx < destroyIdx, true, "window close must flush reading stats before destroy");
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

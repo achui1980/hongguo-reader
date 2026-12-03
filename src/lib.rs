@@ -21,4 +21,5 @@ pub mod worker;
 mod app_tests;
 pub mod book_download;
 pub mod read_aloud;
+pub mod reading_stats;
 mod reader_cache;

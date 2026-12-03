@@ -172,7 +172,9 @@ mod tests {
         old["note"] = json!("keep this metadata");
         raw["books"][0]["bookmarks"] = json!([old]);
         raw["books"][0]["group"] = json!("稍后读");
-        raw["reading_stats"] = json!({"minutes":42});
+        raw["reading_stats"] =
+            json!({"2026-11-30": {"100": {"title": "手记", "totals": {"reading_ms": 42000, "listening_ms": 0}}}});
+        raw["future_extension"] = json!({"minutes":42});
         std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
         let reader = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
         assert_eq!(reader.bookmarks(&id).unwrap().len(), 1);
@@ -192,7 +194,11 @@ mod tests {
             "keep this metadata"
         );
         assert_eq!(raw["books"][0]["group"], "稍后读");
-        assert_eq!(raw["reading_stats"]["minutes"], 42);
+        assert_eq!(
+            raw["reading_stats"]["2026-11-30"]["100"]["totals"]["reading_ms"],
+            42000
+        );
+        assert_eq!(raw["future_extension"]["minutes"], 42);
         drop(reader);
         let reader = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
         assert_eq!(

@@ -101,6 +101,24 @@
 .dialog-row input, .dialog-stack > input, .dialog-field input, .dialog-field select { flex: 1 1 180px; min-width: 0; width: 100%; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); color: var(--ink); }
 .dialog-field { display: grid; gap: 4px; font-size: 13px; color: var(--soft); }
 .dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.weekly-report-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.weekly-week-tabs { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.weekly-week-tabs [aria-pressed="true"] { background: var(--tint); color: var(--forest); }
+.weekly-report-range { color: var(--soft); font-size: 12px; font-variant-numeric: tabular-nums; }
+.weekly-report-summary { display: grid; gap: 4px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); }
+.weekly-report-total { font: 700 20px var(--reading-serif); color: var(--ink); }
+.weekly-report-meta, .weekly-report-empty { color: var(--soft); font-size: 13px; }
+.weekly-report-error { display: grid; gap: 8px; justify-items: start; }
+.weekly-day-list { display: grid; gap: 6px; padding-top: 8px; border-top: 1px solid var(--line); list-style: none; font-size: 13px; font-variant-numeric: tabular-nums; }
+.weekly-day-list li { display: grid; grid-template-columns: 36px 46px minmax(0, 1fr) auto; align-items: center; gap: 8px; min-width: 0; }
+.weekly-day-date { color: var(--soft); }
+.weekly-day-bar { height: 6px; border-radius: 999px; background: var(--tint); overflow: hidden; min-width: 0; }
+.weekly-day-bar > span { display: block; height: 100%; border-radius: 999px; background: var(--forest); }
+.weekly-day-duration { text-align: right; color: var(--ink); }
+.weekly-book-section { display: grid; gap: 6px; padding-top: 10px; border-top: 1px solid var(--line); }
+.weekly-book-section h3 { font: 700 15px var(--reading-serif); }
+.weekly-book-list { display: grid; gap: 6px; list-style: none; font-size: 13px; color: var(--ink); }
+.weekly-book-list li { overflow-wrap: anywhere; }
 .shelf-books li { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 0; border-top: 1px solid var(--line); }
 .shelf-books li > div { min-width: 0; flex: 1; overflow-wrap: anywhere; }
 .book-cover { display: inline-flex; width: 56px; height: 84px; flex: 0 0 56px; overflow: hidden; border-radius: 4px; background: var(--tint); }

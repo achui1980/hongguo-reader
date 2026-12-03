@@ -168,6 +168,8 @@ impl PreviewLibrary {
     }
 
     pub fn shelf_remove_book(&self, book_id: &str) -> Result<(), String> {
+        self.stop_read_aloud_for_book(book_id);
+        self.end_reading_stats_for_book(book_id);
         self.cancel_download_for_book(book_id);
         self.reset_online_book_memory(book_id);
         let store = self.store.as_ref().ok_or("尚未连接预览书库")?;
@@ -176,6 +178,8 @@ impl PreviewLibrary {
             books.retain(|item| item["book"]["book_id"].as_str() != Some(book_id));
             Ok(())
         })?;
+        self.stop_read_aloud_for_book(book_id);
+        self.end_reading_stats_for_book(book_id);
         self.cancel_download_for_book(book_id);
         self.reset_online_book_memory(book_id);
         self.invalidate_local_cache(Some(book_id));
@@ -193,6 +197,7 @@ impl PreviewLibrary {
         self.reset_all_online_state();
         self.invalidate_local_cache(None);
         self.stop_read_aloud_if_book_missing();
+        self.end_reading_stats_if_book_missing();
         self.cancel_download_if_book_missing();
         Ok(())
     }
@@ -452,6 +457,7 @@ impl PreviewLibrary {
         if trimmed.is_empty() {
             return Err("请输入备份保存路径".into());
         }
+        self.reading_stats_flush()?;
         let store = self.store.as_ref().ok_or("尚未连接预览书库")?;
         store.export_backup(std::path::Path::new(trimmed))
     }
@@ -461,15 +467,15 @@ impl PreviewLibrary {
         if trimmed.is_empty() {
             return Err("请输入要恢复的备份文件路径".into());
         }
-        self.stop_read_aloud_all();
         self.cancel_all_downloads();
-        self.reset_all_online_state();
+        let _ = self.persist_pending_reading_stats();
         let store = self.store.as_ref().ok_or("尚未连接预览书库")?;
         store.import_backup(std::path::Path::new(trimmed))?;
         self.stop_read_aloud_all();
         self.cancel_all_downloads();
         self.reset_all_online_state();
         self.invalidate_local_cache(None);
+        self.on_reading_stats_backup_restored();
         Ok(())
     }
 }
@@ -717,7 +723,8 @@ mod tests {
         std::fs::write(
             root.join("library.json"),
             serde_json::to_vec(&json!({
-                "reading_stats": {"days": 3},
+                "reading_stats": {"2026-11-30": {"100": {"title": "书", "totals": {"reading_ms": 3000, "listening_ms": 0}}}},
+                "future_extension": {"days": 3},
                 "books": []
             }))
             .unwrap(),
@@ -757,7 +764,7 @@ mod tests {
         std::fs::remove_dir(root.join("library.json")).unwrap();
         std::fs::write(
             root.join("library.json"),
-            serde_json::to_vec(&json!({"reading_stats":{"days":3},"books":[]})).unwrap(),
+            serde_json::to_vec(&json!({"reading_stats":{"2026-11-30":{"100":{"title":"书","totals":{"reading_ms":3000,"listening_ms":0}}}},"future_extension":{"days":3},"books":[]})).unwrap(),
         )
         .unwrap();
         let committed = reader
@@ -883,7 +890,11 @@ mod tests {
 
         let raw: Value =
             serde_json::from_slice(&std::fs::read(root.join("library.json")).unwrap()).unwrap();
-        assert_eq!(raw["reading_stats"], json!({"days": 3}));
+        assert_eq!(
+            raw["reading_stats"]["2026-11-30"]["100"]["totals"]["reading_ms"],
+            json!(3000)
+        );
+        assert_eq!(raw["future_extension"], json!({"days": 3}));
     }
 
     #[test]
@@ -893,7 +904,8 @@ mod tests {
         std::fs::write(
             root.join("library.json"),
             serde_json::to_vec(&json!({
-                "reading_stats": {"minutes": 88},
+                "reading_stats": {"2026-11-30": {"100": {"title": "渡江录", "totals": {"reading_ms": 88000, "listening_ms": 0}}}},
+                "future_extension": {"minutes": 88},
                 "read_chapters": {"100": ["10"]},
                 "settings": {"font_size": 22.0, "ai": {"model": "qwen"}},
                 "groups": ["悬疑"],
@@ -1034,7 +1046,11 @@ mod tests {
         assert_eq!(restored.hongguo_name, "我的书城");
         let raw: Value =
             serde_json::from_slice(&std::fs::read(root.join("library.json")).unwrap()).unwrap();
-        assert_eq!(raw["reading_stats"], json!({"minutes": 88}));
+        assert_eq!(
+            raw["reading_stats"]["2026-11-30"]["100"]["totals"]["reading_ms"],
+            json!(88000)
+        );
+        assert_eq!(raw["future_extension"], json!({"minutes": 88}));
         assert_eq!(raw["read_chapters"], json!({"100": ["10"]}));
         assert_eq!(raw["settings"]["ai"], json!({"model": "qwen"}));
     }

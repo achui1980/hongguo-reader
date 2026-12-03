@@ -280,3 +280,58 @@ export function pickAudioExportFile(defaultName?: string) {
 export function pickAudioExportFolder() {
   return invoke<string | null>("pick_audio_export_folder");
 }
+
+export type ObserveReaderRequest = {
+  visible: boolean;
+  focused: boolean;
+  book_id?: string;
+  book_title?: string;
+  chapter_id?: string;
+  human_scroll?: boolean;
+};
+
+export type WeeklyDayReport = {
+  weekday: string;
+  date: string;
+  date_mm_dd: string;
+  reading_ms: number;
+  listening_ms: number;
+  total_ms: number;
+  total_label: string;
+};
+
+export type WeeklyBookReport = {
+  book_id: string;
+  title: string;
+  reading_ms: number;
+  listening_ms: number;
+  total_ms: number;
+  total_label: string;
+};
+
+export type WeeklyReportPayload = {
+  previous_week: boolean;
+  start_date: string;
+  end_date: string;
+  active_days: number;
+  reading_ms: number;
+  listening_ms: number;
+  total_ms: number;
+  reading_label: string;
+  listening_label: string;
+  total_label: string;
+  days: WeeklyDayReport[];
+  books: WeeklyBookReport[];
+};
+
+export function observeReaderActivity(request: ObserveReaderRequest) {
+  return invoke<void>("observe_reader_activity", { request });
+}
+
+export function flushReadingStats() {
+  return invoke<void>("reading_stats_flush");
+}
+
+export function readWeeklyReport(previousWeek = false) {
+  return invoke<WeeklyReportPayload>("reading_weekly_report", { previousWeek });
+}

@@ -1,5 +1,10 @@
 //! Local metadata and reading position only. Chapter bodies never enter this schema.
-use crate::{bookstore::ListingBook, model::Book, read_aloud::Voice};
+use crate::{
+    bookstore::ListingBook,
+    model::Book,
+    read_aloud::Voice,
+    reading_stats::{ReadingDelta, ReadingStats, WeeklyReport},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Read, Write},
@@ -84,6 +89,8 @@ pub struct Library {
     pub books: Vec<SavedBook>,
     pub settings: Settings,
     pub search_history: Vec<String>,
+    #[serde(default, skip_serializing_if = "ReadingStats::is_empty")]
+    reading_stats: ReadingStats,
     #[serde(skip_serializing_if = "Option::is_none")]
     hongguo_name: Option<String>,
     #[serde(skip)]
@@ -116,6 +123,18 @@ impl Library {
         if !name.is_empty() && name.chars().count() <= 80 {
             self.hongguo_name = Some(name.into());
         }
+    }
+
+    pub fn add_reading_delta(&mut self, delta: ReadingDelta) {
+        self.reading_stats.add(delta);
+    }
+
+    pub fn weekly_report(&self, date: chrono::NaiveDate) -> WeeklyReport {
+        self.reading_stats.week(date)
+    }
+
+    pub fn reading_stats(&self) -> &ReadingStats {
+        &self.reading_stats
     }
 
     pub fn register_local(&mut self, book: Book, format: LocalFormat) -> bool {

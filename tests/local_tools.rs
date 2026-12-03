@@ -1,4 +1,98 @@
+use chrono::NaiveDate;
 use hongguo_reader_demo::library::{Library, ReadingPosition};
+use hongguo_reader_demo::reading_stats::ReadingDelta;
+
+fn november(day: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, 11, day).unwrap()
+}
+
+fn record(library: &mut Library, day: u32, book: &str, reading_ms: u64, listening_ms: u64) {
+    library.add_reading_delta(ReadingDelta {
+        date: november(day),
+        book_id: book.into(),
+        title: format!("Book {book}"),
+        reading_ms,
+        listening_ms,
+    });
+}
+
+#[test]
+fn weekly_report_aggregates_by_book_across_dates() {
+    let mut library = Library::default();
+    record(&mut library, 23, "A", 1000, 0);
+    record(&mut library, 23, "B", 500, 0);
+    record(&mut library, 29, "A", 0, 2000);
+    record(&mut library, 30, "A", 9000, 0);
+    let report = library.weekly_report(november(29));
+    assert_eq!(report.start, november(23));
+    assert_eq!(report.days.len(), 7);
+    assert_eq!(report.active_days, 2);
+    assert_eq!(
+        (
+            report.totals.reading_ms,
+            report.totals.listening_ms,
+            report.totals.total_ms()
+        ),
+        (1500, 2000, 3500)
+    );
+    assert_eq!(
+        report
+            .books
+            .iter()
+            .map(|b| b.book_id.as_str())
+            .collect::<Vec<_>>(),
+        ["A", "B"]
+    );
+}
+
+#[test]
+fn weekly_report_survives_reopen_backup_and_book_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.json");
+    let backup = dir.path().join("export.json");
+    let mut library = Library::open(path.clone()).unwrap();
+    library.remember(
+        serde_json::from_value(
+            serde_json::json!({"book_id":"A","book_name":"Book A","author":"Author"}),
+        )
+        .unwrap(),
+        None,
+    );
+    record(&mut library, 23, "A", 1000, 0);
+    library.remove("A");
+    library.save().unwrap();
+    let mut library = Library::open(path).unwrap();
+    assert!(library.books.is_empty());
+    assert_eq!(library.weekly_report(november(23)).books[0].title, "Book A");
+    library.export_backup(&backup).unwrap();
+    let mut restored = Library::default();
+    restored.import_backup(&backup).unwrap();
+    assert_eq!(
+        restored.weekly_report(november(23)).books[0].title,
+        "Book A"
+    );
+    record(&mut restored, 23, "A", 1000, 0);
+    assert_eq!(
+        restored.weekly_report(november(23)).totals.total_ms(),
+        2000
+    );
+}
+
+#[test]
+fn weekly_report_is_empty_for_legacy_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let backup = dir.path().join("legacy.json");
+    std::fs::write(
+        &backup,
+        br#"{"format":"qidu-library","version":1,"library":{"settings":{},"books":[]}}"#,
+    )
+    .unwrap();
+    let mut library = Library::default();
+    library.import_backup(&backup).unwrap();
+    let report = library.weekly_report(november(23));
+    assert_eq!(report.totals.total_ms(), 0);
+    assert!(report.books.is_empty());
+}
 
 #[test]
 fn backup_restore_bookmarks_and_history_round_trip() {

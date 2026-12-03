@@ -20,19 +20,24 @@ type Props = {
   followSpoken?: boolean;
   onSelect: (id: string) => void;
   onPosition: (bookId: string, position: Position, origin?: BookSource) => void;
+  onHumanScroll?: () => void;
   initialMatch?: TextMatch;
   ref?: Ref<ReaderHandle>;
 };
 
 let lastAutoNextAt = 0;
 
-export function LocalReader({ chapter, settings, overlayOpen = false, spokenRange, followSpoken = false, onSelect, onPosition, initialMatch, ref }: Props) {
+export function LocalReader({ chapter, settings, overlayOpen = false, spokenRange, followSpoken = false, onSelect, onPosition, onHumanScroll, initialMatch, ref }: Props) {
   const text = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const layout = useRef(settings);
   const overlay = useRef(overlayOpen);
   const following = useRef(followSpoken);
   const select = useRef(onSelect);
+  const humanScroll = useRef(onHumanScroll);
+  const programmaticScrollTop = useRef<number | undefined>(undefined);
+  const lastScrollTop = useRef(0);
+  const lastHumanScrollReportAt = useRef(0);
   const [latch] = useState(() => new BottomLatch());
   const [activeMatch, setActiveMatch] = useState(initialMatch);
   const [highlights, setHighlights] = useState<{ left: number; top: number; width: number; height: number }[]>([]);
@@ -49,8 +54,9 @@ export function LocalReader({ chapter, settings, overlayOpen = false, spokenRang
     overlay.current = overlayOpen;
     following.current = followSpoken;
     select.current = onSelect;
+    humanScroll.current = onHumanScroll;
     nextId.current = next?.id;
-  }, [onPosition, overlayOpen, followSpoken, onSelect, next]);
+  }, [onPosition, overlayOpen, followSpoken, onSelect, onHumanScroll, next]);
 
   function capture() {
     const body = text.current;
@@ -102,12 +108,18 @@ export function LocalReader({ chapter, settings, overlayOpen = false, spokenRang
     heading.current?.focus({ preventScroll: true });
     viewport.scrollTop = 0;
     const position = chapter.position;
-    if (!position || (!position.scroll && !position.text_anchor?.[0] && !position.text_anchor?.[1])) return;
+    if (!position || (!position.scroll && !position.text_anchor?.[0] && !position.text_anchor?.[1])) {
+      programmaticScrollTop.current = viewport.scrollTop;
+      lastScrollTop.current = viewport.scrollTop;
+      return;
+    }
 
     const bodyTop = body.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
     const anchor = position.text_anchor;
     if (!anchor) {
       viewport.scrollTop = bodyTop + position.scroll;
+      programmaticScrollTop.current = viewport.scrollTop;
+      lastScrollTop.current = viewport.scrollTop;
       return;
     }
     // Legacy anchors are UTF-8 byte offsets; DOM Range uses UTF-16 offsets.
@@ -135,6 +147,8 @@ export function LocalReader({ chapter, settings, overlayOpen = false, spokenRang
       viewport.scrollTop = top - viewport.getBoundingClientRect().top + anchor[1] * font_size * line_height;
       break;
     }
+    programmaticScrollTop.current = viewport.scrollTop;
+    lastScrollTop.current = viewport.scrollTop;
   }, [chapter]);
 
   useLayoutEffect(() => {
@@ -153,6 +167,8 @@ export function LocalReader({ chapter, settings, overlayOpen = false, spokenRang
         // Align the actual glyph, not the gap above it: a legacy anchor's
         // non-negative line fraction cannot encode an eight-pixel leading gap.
         viewport.scrollTop += rects[0].top - viewport.getBoundingClientRect().top;
+        programmaticScrollTop.current = viewport.scrollTop;
+        lastScrollTop.current = viewport.scrollTop;
         scrollToMatch.current = false;
       }
       setHighlights(rects.map((rect) => ({ left: rect.left - origin.left, top: rect.top - origin.top, width: rect.width, height: rect.height })));
@@ -182,6 +198,8 @@ export function LocalReader({ chapter, settings, overlayOpen = false, spokenRang
         const delta = followScrollDelta(minTop, maxBottom, viewportRect.top, viewport.clientHeight);
         if (Math.abs(delta) >= 1) {
           viewport.scrollTop += delta;
+          programmaticScrollTop.current = viewport.scrollTop;
+          lastScrollTop.current = viewport.scrollTop;
           rects = [...rangeForBytes(body, start, end).getClientRects()];
         }
       }
@@ -224,15 +242,36 @@ export function LocalReader({ chapter, settings, overlayOpen = false, spokenRang
     let timer: ReturnType<typeof setTimeout> | undefined;
     let rafId: number | undefined;
     let lastBlockedWheelAt = lastAutoNextAt;
+    let lastUserScrollIntentAt = 0;
+    let pointerDown = false;
     const save = () => { clearTimeout(timer); timer = undefined; capture(); };
     const onScroll = () => {
       // A periodic trailing snapshot also saves during continuous scrolling.
       if (!timer) timer = setTimeout(save, 700);
+      const currentTop = viewport.scrollTop;
+      if (programmaticScrollTop.current !== undefined && Math.abs(currentTop - programmaticScrollTop.current) < 2) {
+        programmaticScrollTop.current = undefined;
+        lastScrollTop.current = currentTop;
+      } else {
+        const moved = Math.abs(currentTop - lastScrollTop.current) > 0.5;
+        lastScrollTop.current = currentTop;
+        const now = performance.now();
+        const userInitiated = pointerDown || (lastUserScrollIntentAt > 0 && now - lastUserScrollIntentAt < 1500);
+        if (moved && userInitiated && !document.body.inert && !following.current && hasContent) {
+          if (lastHumanScrollReportAt.current === 0 || now - lastHumanScrollReportAt.current >= 1000) {
+            lastHumanScrollReportAt.current = now;
+            humanScroll.current?.();
+          }
+        }
+      }
       checkBottom(false);
     };
     const onWheel = (event: WheelEvent) => {
       if (event.ctrlKey || event.metaKey) return;
       const now = performance.now();
+      if (event.deltaY !== 0 && !document.body.inert) {
+        lastUserScrollIntentAt = now;
+      }
       if (lastBlockedWheelAt > 0 && now - lastBlockedWheelAt < 140) {
         lastBlockedWheelAt = now;
         return;
@@ -243,23 +282,46 @@ export function LocalReader({ chapter, settings, overlayOpen = false, spokenRang
       if (event.deltaY * scale < 4) return;
       checkBottom(true);
     };
+    const onTouchMove = () => {
+      if (!document.body.inert) lastUserScrollIntentAt = performance.now();
+    };
+    const onPointerDown = () => {
+      if (!document.body.inert) {
+        pointerDown = true;
+        lastUserScrollIntentAt = performance.now();
+      }
+    };
+    const onPointerEnd = () => { pointerDown = false; };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.repeat || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-      if (event.key !== "PageDown" && event.key !== "End") return;
+      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
       if (event.target instanceof Element && event.target.closest("button, a, input, select, textarea, [contenteditable]")) return;
+      if (["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " "].includes(event.key) && !document.body.inert) {
+        lastUserScrollIntentAt = performance.now();
+      }
+      if (event.repeat || event.shiftKey) return;
+      if (event.key !== "PageDown" && event.key !== "End") return;
       if (rafId !== undefined) cancelAnimationFrame(rafId);
       rafId = requestAnimationFrame(() => { rafId = undefined; checkBottom(true); });
     };
     // Initialize the revision without arming so initial bottom render never auto-advances.
+    lastScrollTop.current = viewport.scrollTop;
     latch.update(revision, isBottom(), false, isAllowed());
     viewport.addEventListener("scroll", onScroll, { passive: true });
     viewport.addEventListener("wheel", onWheel, { passive: true });
+    viewport.addEventListener("touchmove", onTouchMove, { passive: true });
+    viewport.addEventListener("pointerdown", onPointerDown, { passive: true });
+    window.addEventListener("pointerup", onPointerEnd);
+    window.addEventListener("pointercancel", onPointerEnd);
     window.addEventListener("keydown", onKeyDown);
     capture();
     return () => {
       if (rafId !== undefined) cancelAnimationFrame(rafId);
       viewport.removeEventListener("scroll", onScroll);
       viewport.removeEventListener("wheel", onWheel);
+      viewport.removeEventListener("touchmove", onTouchMove);
+      viewport.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("pointerup", onPointerEnd);
+      window.removeEventListener("pointercancel", onPointerEnd);
       window.removeEventListener("keydown", onKeyDown);
       save();
     };

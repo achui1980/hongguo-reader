@@ -604,11 +604,54 @@ pub enum SleepTimer {
     ChapterEnd,
 }
 
+use crate::reading_stats::Sample;
+
+#[derive(Default)]
+struct PlaybackLog {
+    id: u64,
+    playing: bool,
+    edges: Vec<(Sample, u64, bool)>,
+}
+
+impl PlaybackLog {
+    fn transition(&mut self, id: u64, playing: bool) -> bool {
+        if self.id != id || self.playing == playing {
+            return false;
+        }
+        self.playing = playing;
+        self.edges.push((Sample::now(), id, playing));
+        true
+    }
+}
+
+#[test]
+fn weekly_playback_records_only_active_session_output_edges() {
+    let mut log = PlaybackLog {
+        id: 2,
+        ..Default::default()
+    };
+    assert!(!log.transition(2, false));
+    assert!(!log.transition(1, true));
+    assert!(log.transition(2, true));
+    assert!(!log.transition(2, true));
+    assert!(!log.transition(1, false));
+    assert!(log.transition(2, false));
+    assert!(log.transition(2, true));
+    assert_eq!(
+        log.edges
+            .iter()
+            .map(|&(_, id, playing)| (id, playing))
+            .collect::<Vec<_>>(),
+        [(2, true), (2, false), (2, true)]
+    );
+}
+
 type RunnerFn = dyn Fn(Vec<NarrationChunk>, &Arc<Controls>) -> PlaybackResult + Send + Sync;
 
 #[derive(Default)]
 pub struct ReadAloud {
     session: Option<Session>,
+    playback: Arc<Mutex<PlaybackLog>>,
     sleep_timer: SleepTimer,
     runner: Option<Arc<RunnerFn>>,
     pub error: Option<String>,
@@ -617,6 +660,7 @@ pub struct ReadAloud {
 #[derive(Default)]
 struct Controls {
     cancelled: AtomicBool,
+    playback: Option<(u64, Arc<Mutex<PlaybackLog>>)>,
     sleep_deadline: Mutex<Option<Instant>>,
     paused: AtomicBool,
     playing: AtomicBool,
@@ -640,6 +684,15 @@ enum ChunkAction {
 }
 
 impl Controls {
+    fn output(&self, playing: bool) {
+        if let Some((id, log)) = &self.playback {
+            let mut log = log.lock().unwrap();
+            if !playing || !self.cancelled.load(Ordering::Relaxed) {
+                log.transition(*id, playing);
+            }
+        }
+    }
+
     fn sleep_expired(&self, now: Instant) -> bool {
         self.sleep_deadline
             .lock()
@@ -722,6 +775,7 @@ impl ReadAloud {
         let backend = Arc::new(backend);
         Self {
             session: None,
+            playback: Arc::default(),
             sleep_timer: SleepTimer::Off,
             runner: Some(Arc::new(move |chunks, controls| {
                 drive_chunks(chunks, controls, Arc::clone(&backend))
@@ -730,14 +784,22 @@ impl ReadAloud {
         }
     }
 
-    pub fn start(&mut self, text: &str, anchor: usize, voice: Voice) {
+    pub fn start(&mut self, text: &str, anchor: usize, voice: Voice) -> Option<u64> {
         self.stop();
         let chunks = narration_chunks(text, anchor);
         if chunks.is_empty() {
             self.error = Some("当前位置没有可朗读的正文".into());
-            return;
+            return None;
         }
-        let controls = Arc::new(Controls::default());
+        let id = {
+            let mut log = self.playback.lock().unwrap();
+            log.id += 1;
+            log.id
+        };
+        let controls = Arc::new(Controls {
+            playback: Some((id, Arc::clone(&self.playback))),
+            ..Controls::default()
+        });
         controls.set_voice(voice);
         let worker_controls = Arc::clone(&controls);
         let runner = self.runner.clone();
@@ -750,11 +812,27 @@ impl ReadAloud {
                     None => play(chunks, &worker_controls),
                 };
                 worker_controls.cancelled.store(true, Ordering::Relaxed);
+                worker_controls.output(false);
                 let _ = send.send(result);
             }) {
-            Ok(_) => self.session = Some(Session { controls, finished }),
-            Err(error) => self.error = Some(format!("无法启动朗读：{error}")),
+            Ok(_) => {
+                self.session = Some(Session { controls, finished });
+                Some(id)
+            }
+            Err(error) => {
+                self.error = Some(format!("无法启动朗读：{error}"));
+                None
+            }
         }
+    }
+
+    pub fn playback_snapshot(&self) -> (Vec<(Sample, u64, bool)>, Sample, Option<u64>) {
+        let mut log = self.playback.lock().unwrap();
+        (
+            std::mem::take(&mut log.edges),
+            Sample::now(),
+            log.playing.then_some(log.id),
+        )
     }
 
     pub fn poll(&mut self) {
@@ -832,6 +910,7 @@ impl ReadAloud {
     pub fn stop(&mut self) {
         if let Some(session) = self.session.take() {
             session.controls.cancelled.store(true, Ordering::Relaxed);
+            session.controls.output(false);
         }
         self.sleep_timer = SleepTimer::Off;
         self.error = None;
@@ -1022,6 +1101,106 @@ mod sleep_timer_and_driver_tests {
         assert_eq!(reader.status(), Status::Idle);
         assert_eq!(reader.error, None);
     }
+
+    #[test]
+    fn headless_backend_playback_snapshot_excludes_pause_and_voice_retry_synthesis() {
+        struct GatedSynthBackend {
+            gates: Arc<Mutex<Vec<(String, Voice, Arc<AtomicBool>)>>>,
+            synth_gate: Arc<AtomicBool>,
+        }
+        impl SpeechBackend for GatedSynthBackend {
+            type Output = SilentOutput;
+
+            fn synthesize(
+                &self,
+                text: &str,
+                voice: Voice,
+                interrupted: &(dyn Fn() -> bool + Send + Sync),
+            ) -> Result<(String, Voice), String> {
+                while !self.synth_gate.load(Ordering::Acquire) {
+                    if interrupted() {
+                        return Err("interrupted".into());
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Ok((text.to_owned(), voice))
+            }
+
+            fn create_output(&self) -> Self::Output {
+                SilentOutput {
+                    gates: Arc::clone(&self.gates),
+                }
+            }
+        }
+
+        let gates = Arc::new(Mutex::new(Vec::new()));
+        let synth_gate = Arc::new(AtomicBool::new(false));
+        let mut reader = ReadAloud::with_backend(GatedSynthBackend {
+            gates: Arc::clone(&gates),
+            synth_gate: Arc::clone(&synth_gate),
+        });
+        let session_id = reader.start("第一段。", 0, Voice::Xiaoxiao).expect("session id");
+
+        thread::sleep(Duration::from_millis(30));
+        let (edges, _, active) = reader.playback_snapshot();
+        assert!(edges.is_empty(), "waiting for synthesis must not record playing");
+        assert_eq!(active, None);
+
+        synth_gate.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while reader.status() != Status::Playing && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(reader.status(), Status::Playing);
+        let (edges, _, active) = reader.playback_snapshot();
+        assert_eq!(
+            edges.iter().map(|&(_, id, playing)| (id, playing)).collect::<Vec<_>>(),
+            vec![(session_id, true)]
+        );
+        assert_eq!(active, Some(session_id));
+
+        reader.toggle_pause();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let (edges, _, active) = reader.playback_snapshot();
+            if !edges.is_empty() {
+                assert_eq!(
+                    edges.iter().map(|&(_, id, playing)| (id, playing)).collect::<Vec<_>>(),
+                    vec![(session_id, false)]
+                );
+                assert_eq!(active, None);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(reader.playback_snapshot().2, None);
+
+        synth_gate.store(false, Ordering::Release);
+        reader.toggle_pause();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if reader.playback_snapshot().2 == Some(session_id) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = reader.playback_snapshot();
+        reader.set_voice(Voice::Yunxi);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_retry_stop = false;
+        while Instant::now() < deadline {
+            let (edges, _, active) = reader.playback_snapshot();
+            if edges.iter().any(|&(_, id, playing)| id == session_id && !playing) {
+                assert_eq!(active, None);
+                saw_retry_stop = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_retry_stop, "voice retry synthesis must close playing edge");
+        reader.stop();
+        assert_eq!(reader.playback_snapshot().2, None);
+    }
 }
 
 fn drive_chunks<B: SpeechBackend>(
@@ -1068,19 +1247,25 @@ fn drive_chunks<B: SpeechBackend>(
                 match controls.chunk_action(selection, sink.empty()) {
                     ChunkAction::Stop => return Ok(()),
                     ChunkAction::Advance => {
+                        controls.output(false);
                         controls.playing.store(false, Ordering::Relaxed);
                         *controls.active_range.lock().unwrap() = None;
                         break 'retry;
                     }
                     ChunkAction::Retry => {
                         sink.stop();
+                        controls.output(false);
                         controls.playing.store(false, Ordering::Relaxed);
                         attempt = begin(chunk);
                         continue 'retry;
                     }
-                    ChunkAction::Pause => sink.pause(),
+                    ChunkAction::Pause => {
+                        sink.pause();
+                        controls.output(false);
+                    }
                     ChunkAction::Play => {
                         sink.play();
+                        controls.output(true);
                         if !started {
                             *controls.active_range.lock().unwrap() = Some(chunk.range.clone());
                             controls.playing.store(true, Ordering::Relaxed);

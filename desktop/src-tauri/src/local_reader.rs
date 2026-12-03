@@ -91,7 +91,16 @@ mod tests {
         let (directory, id) = fixture();
         let path = directory.path().join("library.json");
         let mut raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        raw["reading_stats"] = json!({"minutes":42});
+        let seeded_stats = json!({
+            "2026-11-30": {
+                (&id): {
+                    "title": "手记",
+                    "totals": { "reading_ms": 42_000, "listening_ms": 0 }
+                }
+            }
+        });
+        raw["reading_stats"] = seeded_stats.clone();
+        raw["future_extension"] = json!({"minutes":42});
         raw["settings"]["ai"] = json!({"enabled":false});
         raw["books"][0]["group"] = json!("稍后读");
         raw["books"][0]["read_chapters"] = json!(["older"]);
@@ -125,7 +134,8 @@ mod tests {
         assert_eq!(position.chapter_title, "第一章 起点");
         assert_eq!(position.text_anchor, Some((3, 0.5)));
         let raw: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert_eq!(raw["reading_stats"], json!({"minutes":42}));
+        assert_eq!(raw["reading_stats"], seeded_stats);
+        assert_eq!(raw["future_extension"], json!({"minutes":42}));
         assert_eq!(raw["settings"]["ai"], json!({"enabled":false}));
         assert_eq!(raw["books"][0]["group"], "稍后读");
         assert_eq!(raw["books"][0]["read_chapters"], json!(["older"]));
@@ -246,6 +256,7 @@ pub struct PreviewLibrary {
     pub(super) imports: crate::shelf_tools::ImportSession,
     pub(super) read_aloud: crate::read_aloud_bridge::ReadAloudSession,
     pub(super) downloads: crate::downloads_bridge::DownloadSession,
+    pub(super) reading_stats: crate::reading_stats_bridge::ReadingStatsSession,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -432,6 +443,7 @@ impl PreviewLibrary {
             imports: crate::shelf_tools::ImportSession::default(),
             read_aloud: crate::read_aloud_bridge::ReadAloudSession::default(),
             downloads: crate::downloads_bridge::DownloadSession::default(),
+            reading_stats: crate::reading_stats_bridge::ReadingStatsSession::default(),
         })
     }
 

@@ -1398,7 +1398,8 @@ mod tests {
         let mut raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("library.json")).unwrap())
                 .unwrap();
-        raw["reading_stats"] = json!({"days": {"2026-12-03": 180}});
+        raw["reading_stats"] = json!({"2026-12-03": {"100": {"title": "云海志", "totals": {"reading_ms": 180000, "listening_ms": 0}}}});
+        raw["future_extension"] = json!({"days": {"2026-12-03": 180}});
         std::fs::write(
             dir.path().join("library.json"),
             serde_json::to_vec(&raw).unwrap(),
@@ -1473,7 +1474,11 @@ mod tests {
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("library.json")).unwrap())
                 .unwrap();
-        assert_eq!(saved["reading_stats"]["days"]["2026-12-03"], 180);
+        assert_eq!(
+            saved["reading_stats"]["2026-12-03"]["100"]["totals"]["reading_ms"],
+            180000
+        );
+        assert_eq!(saved["future_extension"]["days"]["2026-12-03"], 180);
         assert!(
             saved["books"]
                 .as_array()
@@ -1567,9 +1572,11 @@ mod tests {
         );
 
         // Cancel mid-export leaves no target file and blocks concurrent starts until unwound
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
         let (gate_tx, gate_rx) = mpsc::channel::<()>();
         let gate = Mutex::new(gate_rx);
         preview.set_download_synthesizer_for_test(Arc::new(move |part, _voice, stop| {
+            let _ = entered_tx.send(());
             let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(2));
             if stop.load(Ordering::Relaxed) {
                 return Err("已取消导出".into());
@@ -1586,6 +1593,7 @@ mod tests {
                 voice: Some("xiaoxiao".into()),
             })
             .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let cancelling = preview.download_task_cancel().unwrap();
         assert!(cancelling.cancelling);
         assert!(
@@ -1756,9 +1764,11 @@ mod tests {
             .unwrap();
 
         // Local book is pinned (`true`), so `shelf_clear_unpinned` keeps its audio export running!
+        let (entered1_tx, entered1_rx) = mpsc::channel::<()>();
         let (hold1_tx, hold1_rx) = mpsc::channel::<()>();
         let hold1 = Mutex::new(Some(hold1_rx));
         preview.set_download_synthesizer_for_test(Arc::new(move |part, _voice, stop| {
+            let _ = entered1_tx.send(());
             if let Some(rx) = hold1.lock().unwrap().take() {
                 let _ = rx.recv_timeout(Duration::from_secs(3));
             }
@@ -1775,6 +1785,7 @@ mod tests {
                 voice: Some("xiaoxiao".into()),
             })
             .unwrap();
+        entered1_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         preview.shelf_clear_unpinned().unwrap();
         assert_eq!(
             preview.download_task_state().unwrap().cancelling,

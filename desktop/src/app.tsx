@@ -13,7 +13,8 @@ import { HongguoDiscover } from "./HongguoDiscover";
 import { Bookmarks } from "./Bookmarks";
 import { BookCover } from "./BookCover";
 import { BackupRestoreDialog, BookImportDialog, GroupManager, RemovalConfirmDialog, SourceConfigDialog, type GroupFilter } from "./ShelfTools";
-import { cancelDownloadTask, defaultReadingSettings, dismissDownloadTask, downloadOfflineChapter, moveShelfBookGroup, readAloudOptions, readAloudState, readChapter, readDownloadTaskState, readShelf, savePosition, saveSettings, setReadAloudSleepTimer, setReadAloudVoice, setShelfPin, shutdownDownloadTask, startBookTextDownload, startReadAloud, stopReadAloud, toggleReadAloudPause, type BookSource, type DownloadSnapshot, type DownloadStatus, type LocalChapter, type Position, type ReadAloudSnapshot, type ReadingSettings, type ShelfBook, type SleepTimerMode, type VoiceOption } from "./local-library";
+import { WeeklyReportDialog } from "./WeeklyReportDialog";
+import { cancelDownloadTask, defaultReadingSettings, dismissDownloadTask, downloadOfflineChapter, flushReadingStats, moveShelfBookGroup, observeReaderActivity, readAloudOptions, readAloudState, readChapter, readDownloadTaskState, readShelf, savePosition, saveSettings, setReadAloudSleepTimer, setReadAloudVoice, setShelfPin, shutdownDownloadTask, startBookTextDownload, startReadAloud, stopReadAloud, toggleReadAloudPause, type BookSource, type DownloadSnapshot, type DownloadStatus, type LocalChapter, type Position, type ReadAloudSnapshot, type ReadingSettings, type ShelfBook, type SleepTimerMode, type VoiceOption } from "./local-library";
 import { checkOnlineUpdates, clearOnlineCache, readOnlineChapter, saveOnlinePosition } from "./online-library";
 import { SaveQueue, type SaveState } from "./persistence";
 
@@ -38,6 +39,14 @@ export function App() {
   const [importOpen, setImportOpen] = useState(false);
   const [sourceOpen, setSourceOpen] = useState(false);
   const [backupOpen, setBackupOpen] = useState(false);
+  const [weeklyReportOpen, setWeeklyReportOpen] = useState(false);
+  const weeklyReportButton = useRef<HTMLButtonElement>(null);
+  const [windowFocused, setWindowFocused] = useState(() =>
+    typeof document === "undefined"
+      ? true
+      : document.visibilityState !== "hidden" && (typeof document.hasFocus !== "function" || document.hasFocus())
+  );
+  const readerWasVisible = useRef(false);
   const [removeCandidate, setRemoveCandidate] = useState<string>();
   const [shelfNotice, setShelfNotice] = useState<string>();
   const [updates, setUpdates] = useState<{ bookId?: string; loading?: boolean; message?: string; error?: string }>({});
@@ -157,10 +166,27 @@ export function App() {
 
   useEffect(() => {
     const capture = () => { reader.current?.capture(); flushSettings(); };
+    const onFocus = () => setWindowFocused(document.visibilityState !== "hidden");
+    const onBlur = () => setWindowFocused(false);
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        setWindowFocused(false);
+        capture();
+      } else if (typeof document.hasFocus !== "function" || document.hasFocus()) {
+        setWindowFocused(true);
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
     window.addEventListener("pagehide", capture);
-    const onVisibility = () => { if (document.visibilityState === "hidden") capture(); };
     document.addEventListener("visibilitychange", onVisibility);
-    return () => { capture(); window.removeEventListener("pagehide", capture); document.removeEventListener("visibilitychange", onVisibility); };
+    return () => {
+      capture();
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("pagehide", capture);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [flushSettings]);
 
   useEffect(() => {
@@ -184,6 +210,8 @@ export function App() {
         reader.current?.capture();
         flushSettings();
         await stopReadAloud().catch(() => {});
+        await observeReaderActivity({ visible: false, focused: false }).catch(() => {});
+        await flushReadingStats().catch(() => {});
         downloadPollRevision.current += 1;
         await shutdownDownloadTask().catch(() => {});
         await saves.flush();
@@ -230,6 +258,7 @@ export function App() {
 
   const flushBeforeShelfMutation = useCallback(async () => {
     flushSettings();
+    if (isTauri()) await flushReadingStats().catch(() => {});
     await saves.retry();
   }, [flushSettings, saves]);
 
@@ -277,6 +306,27 @@ export function App() {
   const reading = scene === "reader" && chapter;
   const focusedReader = scene === "reader" && focusMode;
   const idleAloudOpen = aloudOpen && aloudState.status === "idle";
+  const readerBodyReady = Boolean(reading && chapter && chapter.chapter_text.trim().length > 0 && !chapterError && writable);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    if (readerBodyReady && chapter) {
+      readerWasVisible.current = true;
+      void observeReaderActivity({
+        visible: true,
+        focused: windowFocused,
+        book_id: chapter.book_id,
+        book_title: chapter.book_title,
+        chapter_id: chapter.chapter_id,
+        human_scroll: false,
+      }).catch(() => {});
+    } else if (readerWasVisible.current) {
+      readerWasVisible.current = false;
+      void observeReaderActivity({ visible: false, focused: windowFocused })
+        .then(() => flushReadingStats())
+        .catch(() => {});
+    }
+  }, [readerBodyReady, chapter?.book_id, chapter?.book_title, chapter?.chapter_id, windowFocused]);
 
   async function beginReadAloud(targetChapter = chapter) {
     if (!targetChapter || aloudStarting || !targetChapter.chapter_text.trim()) return;
@@ -453,7 +503,7 @@ export function App() {
 
   function closeFind() { setFindOpen(false); setFindTarget(undefined); reader.current?.locate(undefined); findButton.current?.focus(); }
 
-  const anyModalOrPopoverOpen = catalogOpen || layoutOpen || bookmarksOpen || downloadMenuOpen || mp3ExportMode !== null;
+  const anyModalOrPopoverOpen = catalogOpen || layoutOpen || bookmarksOpen || downloadMenuOpen || mp3ExportMode !== null || weeklyReportOpen;
 
   useEffect(() => {
     if (scene !== "reader") {
@@ -770,7 +820,18 @@ export function App() {
       </header>
 
       <main className="workspace" ref={workspaceRef}>
-        {reading ? <LocalReader key={`${chapter.book_id}/${chapter.chapter_id}`} ref={reader} chapter={chapter} settings={settings} overlayOpen={anyModalOrPopoverOpen || findOpen} spokenRange={aloudState.status !== "idle" && aloudState.book_id === chapter.book_id && aloudState.chapter_id === chapter.chapter_id ? aloudState.active_range : undefined} followSpoken={Boolean(aloudState.status === "playing" && settings.read_aloud_follow && !anyModalOrPopoverOpen && aloudState.book_id === chapter.book_id && aloudState.chapter_id === chapter.chapter_id)} initialMatch={findOpen && !result?.findError && findTarget?.bookId === chapter.book_id && findTarget.chapterId === chapter.chapter_id ? findTarget.match : undefined} onSelect={selectChapter} onPosition={onPosition} /> : scene === "reader" && request ? (
+        {reading ? <LocalReader key={`${chapter.book_id}/${chapter.chapter_id}`} ref={reader} chapter={chapter} settings={settings} overlayOpen={anyModalOrPopoverOpen || findOpen} spokenRange={aloudState.status !== "idle" && aloudState.book_id === chapter.book_id && aloudState.chapter_id === chapter.chapter_id ? aloudState.active_range : undefined} followSpoken={Boolean(aloudState.status === "playing" && settings.read_aloud_follow && !anyModalOrPopoverOpen && aloudState.book_id === chapter.book_id && aloudState.chapter_id === chapter.chapter_id)} initialMatch={findOpen && !result?.findError && findTarget?.bookId === chapter.book_id && findTarget.chapterId === chapter.chapter_id ? findTarget.match : undefined} onSelect={selectChapter} onPosition={onPosition} onHumanScroll={() => {
+          if (isTauri() && writable && windowFocused) {
+            void observeReaderActivity({
+              visible: true,
+              focused: true,
+              book_id: chapter.book_id,
+              book_title: chapter.book_title,
+              chapter_id: chapter.chapter_id,
+              human_scroll: true,
+            }).catch(() => {});
+          }
+        }} /> : scene === "reader" && request ? (
           <section className="empty-scene" aria-busy={!chapterError}>
             <h1>{chapterError ? "章节加载失败" : "正在读取章节"}</h1>
             {chapterError && <><p role="alert">{chapterError}</p><Button onClick={() => setRequest({ ...request })}>重试</Button></>}
@@ -803,6 +864,7 @@ export function App() {
             {cacheState.error && <div><p role="alert">{cacheState.error}</p><Button onClick={() => void clearCache(true)}>重试清除缓存</Button></div>}
             {writable && (
               <div className="shelf-tools">
+                <Button ref={weeklyReportButton} variant="ghost" onClick={() => setWeeklyReportOpen(true)}>阅读周报</Button>
                 <Button variant="ghost" onClick={() => setImportOpen(true)}>导入书籍…</Button>
                 <Button variant="ghost" onClick={() => setSourceOpen(true)}>书源管理…</Button>
                 <Button variant="ghost" onClick={() => setBackupOpen(true)}>备份与恢复…</Button>
@@ -873,6 +935,7 @@ export function App() {
               onRemove={(book) => setRemoveCandidate(book.id)}
               onOpen={(book) => { setShelfNotice(undefined); setFindTarget(undefined); setRequest({ bookId: book.id, origin: book.origin ?? "local" }); setScene("reader"); }}
             />}
+            <WeeklyReportDialog open={weeklyReportOpen} onOpenChange={setWeeklyReportOpen} returnFocusRef={weeklyReportButton} />
             <BookImportDialog open={importOpen} onOpenChange={setImportOpen} beforeWrite={flushBeforeShelfMutation} onImported={(bookId, title) => {
               setFilter("");
               setCollection("all");

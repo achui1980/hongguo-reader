@@ -94,7 +94,26 @@ impl PreviewLibrary {
         }
     }
 
+    pub(super) fn playback_snapshot(
+        &self,
+    ) -> (
+        Vec<(hongguo_reader_demo::reading_stats::Sample, u64, bool)>,
+        hongguo_reader_demo::reading_stats::Sample,
+        Option<u64>,
+    ) {
+        if let Ok(guard) = self.read_aloud.inner.lock() {
+            guard.reader.playback_snapshot()
+        } else {
+            (
+                Vec::new(),
+                hongguo_reader_demo::reading_stats::Sample::now(),
+                None,
+            )
+        }
+    }
+
     pub(super) fn stop_read_aloud_if_not_chapter(&self, book_id: &str, chapter_id: &str) {
+        let mut stopped = false;
         if let Ok(mut guard) = self.read_aloud.inner.lock() {
             if guard
                 .pending
@@ -112,6 +131,7 @@ impl PreviewLibrary {
                 self.read_aloud.generation.fetch_add(1, Ordering::AcqRel);
                 guard.reader.stop();
                 guard.target = None;
+                stopped = true;
             }
             if guard
                 .error_target
@@ -122,9 +142,13 @@ impl PreviewLibrary {
                 guard.error_target = None;
             }
         }
+        if stopped {
+            self.settle_reading_stats_edges();
+        }
     }
 
     pub(super) fn stop_read_aloud_for_book(&self, book_id: &str) {
+        let mut stopped = false;
         if let Ok(mut guard) = self.read_aloud.inner.lock() {
             if guard.pending.as_ref().is_some_and(|(_, b, _)| b == book_id) {
                 self.read_aloud.generation.fetch_add(1, Ordering::AcqRel);
@@ -134,6 +158,7 @@ impl PreviewLibrary {
                 self.read_aloud.generation.fetch_add(1, Ordering::AcqRel);
                 guard.reader.stop();
                 guard.target = None;
+                stopped = true;
             }
             if guard
                 .error_target
@@ -143,6 +168,9 @@ impl PreviewLibrary {
                 guard.reader.error = None;
                 guard.error_target = None;
             }
+        }
+        if stopped {
+            self.settle_reading_stats_edges();
         }
     }
 
@@ -182,6 +210,7 @@ impl PreviewLibrary {
             guard.pending = None;
             guard.error_target = None;
         }
+        self.settle_reading_stats_edges();
     }
 
     fn snapshot_locked(inner: &mut ReadAloudInner, now: Instant) -> ReadAloudSnapshot {
@@ -225,12 +254,18 @@ impl PreviewLibrary {
     }
 
     pub fn read_aloud_state_at(&self, now: Instant) -> Result<ReadAloudSnapshot, String> {
-        let mut guard = self
-            .read_aloud
-            .inner
-            .lock()
-            .map_err(|_| "无法访问听书状态")?;
-        Ok(Self::snapshot_locked(&mut guard, now))
+        let snap = {
+            let mut guard = self
+                .read_aloud
+                .inner
+                .lock()
+                .map_err(|_| "无法访问听书状态")?;
+            Self::snapshot_locked(&mut guard, now)
+        };
+        if snap.status == Status::Idle {
+            self.settle_reading_stats_edges();
+        }
+        Ok(snap)
     }
 
     pub fn read_aloud_start(
@@ -262,32 +297,48 @@ impl PreviewLibrary {
             Some(voice) => voice,
             None => self.library()?.settings.read_aloud_voice,
         };
-        let text = match req.origin.as_deref().unwrap_or("local") {
-            "hongguo" => self.online_loaded_chapter_text(&req.book_id, &req.chapter_id)?,
-            "local" => self.with_local_book(&req.book_id, |_, parsed| {
+        let (book_title, text) = match req.origin.as_deref().unwrap_or("local") {
+            "hongguo" => (
+                self.online_book_title(&req.book_id).unwrap_or_default(),
+                self.online_loaded_chapter_text(&req.book_id, &req.chapter_id)?,
+            ),
+            "local" => self.with_local_book(&req.book_id, |saved, parsed| {
                 parsed
                     .chapters
                     .iter()
                     .find(|chapter| chapter.item_id == req.chapter_id)
-                    .map(|chapter| chapter.text.clone())
+                    .map(|chapter| (saved.book.title.clone(), chapter.text.clone()))
                     .ok_or_else(|| "找不到可阅读的章节".into())
             })?,
             _ => return Err("不支持的书籍来源".into()),
         };
+        self.settle_reading_stats_edges();
         let now = Instant::now();
-        let mut guard = self
-            .read_aloud
-            .inner
-            .lock()
-            .map_err(|_| "无法访问听书状态")?;
-        if self.read_aloud.generation.load(Ordering::Acquire) != ticket {
-            return Ok(Self::snapshot_locked(&mut guard, now));
-        }
-        guard.pending = None;
-        guard.target = Some((req.book_id.clone(), req.chapter_id.clone()));
-        guard.error_target = Some((req.book_id, req.chapter_id));
-        guard.reader.start(&text, req.anchor, voice);
-        Ok(Self::snapshot_locked(&mut guard, now))
+        let (session_id, snap) = {
+            let mut guard = self
+                .read_aloud
+                .inner
+                .lock()
+                .map_err(|_| "无法访问听书状态")?;
+            if self.read_aloud.generation.load(Ordering::Acquire) != ticket {
+                return Ok(Self::snapshot_locked(&mut guard, now));
+            }
+            guard.pending = None;
+            guard.target = Some((req.book_id.clone(), req.chapter_id.clone()));
+            guard.error_target = Some((req.book_id.clone(), req.chapter_id));
+            let session_id = guard.reader.start(&text, req.anchor, voice);
+            (session_id, Self::snapshot_locked(&mut guard, now))
+        };
+        self.bind_reading_stats_playback(session_id.map(|id| {
+            (
+                id,
+                hongguo_reader_demo::reading_stats::BookKey {
+                    id: req.book_id,
+                    title: book_title,
+                },
+            )
+        }));
+        Ok(snap)
     }
 
     pub fn read_aloud_toggle_pause(&self) -> Result<ReadAloudSnapshot, String> {
@@ -329,17 +380,21 @@ impl PreviewLibrary {
 
     pub fn read_aloud_stop(&self) -> Result<ReadAloudSnapshot, String> {
         let now = Instant::now();
-        let mut guard = self
-            .read_aloud
-            .inner
-            .lock()
-            .map_err(|_| "无法访问听书状态")?;
-        self.read_aloud.generation.fetch_add(1, Ordering::AcqRel);
-        guard.reader.stop();
-        guard.target = None;
-        guard.pending = None;
-        guard.error_target = None;
-        Ok(Self::snapshot_locked(&mut guard, now))
+        let snap = {
+            let mut guard = self
+                .read_aloud
+                .inner
+                .lock()
+                .map_err(|_| "无法访问听书状态")?;
+            self.read_aloud.generation.fetch_add(1, Ordering::AcqRel);
+            guard.reader.stop();
+            guard.target = None;
+            guard.pending = None;
+            guard.error_target = None;
+            Self::snapshot_locked(&mut guard, now)
+        };
+        self.settle_reading_stats_edges();
+        Ok(snap)
     }
 }
 
@@ -364,6 +419,7 @@ pub async fn read_aloud_start(
     request: ReadAloudStartRequest,
 ) -> Result<ReadAloudSnapshot, String> {
     let library = state.inner().clone()?;
+    library.ensure_reading_stats_ticker();
     tauri::async_runtime::spawn_blocking(move || library.read_aloud_start(request))
         .await
         .map_err(|e| e.to_string())?
