@@ -245,6 +245,7 @@ pub struct PreviewLibrary {
     pub(super) covers: crate::cover_images::CoverImages,
     pub(super) imports: crate::shelf_tools::ImportSession,
     pub(super) read_aloud: crate::read_aloud_bridge::ReadAloudSession,
+    pub(super) downloads: crate::downloads_bridge::DownloadSession,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -430,6 +431,7 @@ impl PreviewLibrary {
             covers: crate::cover_images::CoverImages::default(),
             imports: crate::shelf_tools::ImportSession::default(),
             read_aloud: crate::read_aloud_bridge::ReadAloudSession::default(),
+            downloads: crate::downloads_bridge::DownloadSession::default(),
         })
     }
 

@@ -319,7 +319,9 @@ fn synthesize_once(
     Ok(Some(audio))
 }
 
-#[cfg(any(target_os = "macos", windows, test))]
+pub type Mp3Synthesizer =
+    Arc<dyn Fn(&str, Voice, &AtomicBool) -> Result<Vec<u8>, String> + Send + Sync>;
+
 fn write_mp3<R: std::io::Read>(
     path: &std::path::Path,
     text: &str,
@@ -331,13 +333,14 @@ fn write_mp3<R: std::io::Read>(
     if chunks.is_empty() {
         return Err("本章没有可朗读的正文".into());
     }
+    if path.symlink_metadata().is_ok() {
+        return Err("文件已存在，请换一个文件名".into());
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
-    if path.exists() {
-        return Err("文件已存在，请换一个文件名".into());
-    }
+    std::fs::create_dir_all(parent).map_err(|err| format!("无法在目标文件夹创建文件：{err}"))?;
     let mut output = tempfile::NamedTempFile::new_in(parent)
         .map_err(|err| format!("无法在目标文件夹创建文件：{err}"))?;
     progress(0, chunks.len());
@@ -358,12 +361,12 @@ fn write_mp3<R: std::io::Read>(
     Ok(())
 }
 
-pub(crate) enum ExportEvent {
+pub enum ExportEvent {
     Progress(usize, usize),
     Finished(Result<std::path::PathBuf, String>),
 }
 
-pub(crate) fn export_mp3(
+pub fn export_mp3(
     path: &std::path::Path,
     text: &str,
     voice: Voice,
@@ -384,37 +387,29 @@ pub(crate) fn export_mp3(
     }
 }
 
-pub(crate) struct Mp3Export {
-    pub(crate) events: mpsc::Receiver<ExportEvent>,
+pub fn export_mp3_with(
+    path: &std::path::Path,
+    text: &str,
+    voice: Voice,
+    stop: &AtomicBool,
+    progress: impl FnMut(usize, usize),
+    synthesizer: &Mp3Synthesizer,
+) -> Result<(), String> {
+    write_mp3(path, text, stop, progress, |part| {
+        synthesizer(part, voice, stop).map(std::io::Cursor::new)
+    })
+}
+
+pub struct Mp3Export {
+    pub events: mpsc::Receiver<ExportEvent>,
     cancelled: Arc<AtomicBool>,
 }
 
 impl Mp3Export {
-    pub(crate) fn start(
-        path: std::path::PathBuf,
-        text: String,
-        voice: Voice,
-    ) -> Result<Self, String> {
+    pub fn start(path: std::path::PathBuf, text: String, voice: Voice) -> Result<Self, String> {
         #[cfg(any(target_os = "macos", windows))]
         {
-            let (tx, events) = mpsc::channel();
-            let cancelled = Arc::new(AtomicBool::new(false));
-            let stop = Arc::clone(&cancelled);
-            thread::Builder::new()
-                .name("mp3-export".into())
-                .spawn(move || {
-                    let result = export_mp3(&path, &text, voice, &stop, |done, total| {
-                        let _ = tx.send(ExportEvent::Progress(done, total));
-                    });
-                    let result = if stop.load(Ordering::Relaxed) && result.is_err() {
-                        Err("已取消导出".into())
-                    } else {
-                        result.map(|()| path)
-                    };
-                    let _ = tx.send(ExportEvent::Finished(result));
-                })
-                .map_err(|err| format!("无法启动导出：{err}"))?;
-            Ok(Self { events, cancelled })
+            Self::spawn_job(path, text, voice, None)
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         {
@@ -423,7 +418,46 @@ impl Mp3Export {
         }
     }
 
-    pub(crate) fn cancel(&self) {
+    pub fn start_with(
+        path: std::path::PathBuf,
+        text: String,
+        voice: Voice,
+        synthesizer: Mp3Synthesizer,
+    ) -> Result<Self, String> {
+        Self::spawn_job(path, text, voice, Some(synthesizer))
+    }
+
+    fn spawn_job(
+        path: std::path::PathBuf,
+        text: String,
+        voice: Voice,
+        synthesizer: Option<Mp3Synthesizer>,
+    ) -> Result<Self, String> {
+        let (tx, events) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancelled);
+        thread::Builder::new()
+            .name("mp3-export".into())
+            .spawn(move || {
+                let report = |done, total| {
+                    let _ = tx.send(ExportEvent::Progress(done, total));
+                };
+                let result = match &synthesizer {
+                    Some(synth) => export_mp3_with(&path, &text, voice, &stop, report, synth),
+                    None => export_mp3(&path, &text, voice, &stop, report),
+                };
+                let result = if stop.load(Ordering::Relaxed) && result.is_err() {
+                    Err("已取消导出".into())
+                } else {
+                    result.map(|()| path)
+                };
+                let _ = tx.send(ExportEvent::Finished(result));
+            })
+            .map_err(|err| format!("无法启动导出：{err}"))?;
+        Ok(Self { events, cancelled })
+    }
+
+    pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
 }
@@ -483,6 +517,51 @@ mod export_tests {
         assert!(result.is_err());
         assert!(!path.exists());
         assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn mp3_export_reports_chunk_progress_creates_parent_dir_and_rejects_dangling_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("sub/dir/章节.mp3");
+        let synth: Mp3Synthesizer =
+            Arc::new(|part, voice, _stop| Ok(format!("[{}:{part}]", voice.id()).into_bytes()));
+        let job = Mp3Export::start_with(
+            nested.clone(),
+            "第一段。\n第二段。".into(),
+            Voice::Yunxi,
+            Arc::clone(&synth),
+        )
+        .unwrap();
+        let mut progress = Vec::new();
+        let finished = loop {
+            match job.events.recv_timeout(Duration::from_secs(3)).unwrap() {
+                ExportEvent::Progress(done, total) => progress.push((done, total)),
+                ExportEvent::Finished(result) => break result,
+            }
+        };
+        assert_eq!(finished.unwrap(), nested);
+        assert_eq!(progress, vec![(0, 2), (1, 2), (2, 2)]);
+        assert_eq!(
+            std::fs::read_to_string(&nested).unwrap(),
+            "[yunxi:第一段。][yunxi:第二段。]"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("dangling.mp3");
+            std::os::unix::fs::symlink(dir.path().join("missing-target.mp3"), &link).unwrap();
+            let job =
+                Mp3Export::start_with(link.clone(), "第一段。".into(), Voice::Xiaoxiao, synth)
+                    .unwrap();
+            let result = loop {
+                if let ExportEvent::Finished(res) =
+                    job.events.recv_timeout(Duration::from_secs(3)).unwrap()
+                {
+                    break res;
+                }
+            };
+            assert!(result.unwrap_err().contains("文件已存在"));
+        }
     }
 }
 

@@ -84,6 +84,119 @@ pub struct OnlineBookView {
 }
 
 impl PreviewLibrary {
+    pub(super) fn online_book_for_download(
+        &self,
+        id: &str,
+        require_loaded_chapter: Option<&str>,
+        remember_in_library: bool,
+    ) -> Result<(Book, Vec<ChapterItem>, Option<String>), String> {
+        self.online_book_for_download_with(
+            id,
+            require_loaded_chapter,
+            remember_in_library,
+            |_, _, _| Ok(()),
+        )
+    }
+
+    pub(super) fn online_book_for_download_with(
+        &self,
+        id: &str,
+        require_loaded_chapter: Option<&str>,
+        remember_in_library: bool,
+        before_commit: impl FnOnce(&Book, &[ChapterItem], Option<&str>) -> Result<(), String>,
+    ) -> Result<(Book, Vec<ChapterItem>, Option<String>), String> {
+        let _catalog_transaction = self
+            .online
+            .catalog_transaction
+            .lock()
+            .map_err(|_| "无法访问目录事务")?;
+        if !positive_id(id) {
+            return Err("无效的书籍编号".into());
+        }
+        let store = self.store.as_ref().ok_or("尚未连接预览书库")?;
+        let epoch_before = self.online.state_epoch.load(Ordering::Acquire);
+        let cached_in_mem = {
+            let mem = self
+                .online
+                .memory
+                .lock()
+                .map_err(|_| "无法访问在线阅读会话")?;
+            mem.books
+                .get(id)
+                .map(|(b, c)| (b.clone(), c.clone(), mem.listings.get(id).cloned()))
+        };
+        let (book, chapters, listing) = match cached_in_mem {
+            Some(found) => found,
+            None => {
+                let exists_in_shelf = self.library()?.books.iter().any(|saved| {
+                    saved.book.book_id == id && matches!(saved.origin, BookOrigin::Hongguo)
+                });
+                if !exists_in_shelf {
+                    return Err("书库中没有找到这本书，请重新打开后再试".into());
+                }
+                let (book, chapters) =
+                    self.with_online_worker_lock(|worker| worker.load_book(id))?;
+                if self.online.state_epoch.load(Ordering::Acquire) != epoch_before {
+                    return Err("书库状态已变更，请重试".into());
+                }
+                let listing = {
+                    let mut mem = self
+                        .online
+                        .memory
+                        .lock()
+                        .map_err(|_| "无法访问在线阅读会话")?;
+                    mem.books
+                        .insert(book.book_id.clone(), (book.clone(), chapters.clone()));
+                    mem.listings.get(id).cloned()
+                };
+                (book, chapters, listing)
+            }
+        };
+        let chapter_text = match require_loaded_chapter {
+            Some(chapter_id) => {
+                if !chapters.iter().any(|item| item.item_id == chapter_id) {
+                    return Err("找不到当前章节".into());
+                }
+                let text = self.online_loaded_chapter_text(id, chapter_id)?;
+                if text.trim().is_empty() {
+                    return Err("本章没有可离线保存的正文".into());
+                }
+                Some(text)
+            }
+            None => None,
+        };
+        if self.online.state_epoch.load(Ordering::Acquire) != epoch_before {
+            return Err("书库状态已变更，请重试".into());
+        }
+        before_commit(&book, &chapters, chapter_text.as_deref())?;
+        if remember_in_library {
+            if self.online.state_epoch.load(Ordering::Acquire) != epoch_before {
+                return Err("书库状态已变更，请重试".into());
+            }
+            let ids: Vec<String> = chapters.iter().map(|item| item.item_id.clone()).collect();
+            store.update(|raw| {
+                if self.online.state_epoch.load(Ordering::Acquire) != epoch_before {
+                    return Err("书库状态已变更，请重试".into());
+                }
+                upsert_online_book(raw, &book, listing.as_ref(), Some(&ids))?;
+                Ok(())
+            })?;
+        }
+        Ok((book, chapters, chapter_text))
+    }
+
+    pub(super) fn online_downloads_sender(
+        &self,
+    ) -> Result<std::sync::mpsc::SyncSender<hongguo_reader_demo::worker::DownloadChapter>, String>
+    {
+        self.with_online_worker_lock(|worker| {
+            worker
+                .worker
+                .downloads_sender()
+                .ok_or_else(|| "正文服务不可用".into())
+        })
+    }
+
     pub(super) fn online_find_catalog(&self, id: &str) -> Result<Vec<ChapterItem>, String> {
         self.online
             .memory
@@ -121,6 +234,7 @@ impl PreviewLibrary {
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
                 )
             {
+                let _ = db.busy_timeout(Duration::from_secs(5));
                 let payload: Option<Vec<u8>> = db
                     .query_row(
                         "SELECT COALESCE((SELECT payload FROM offline_v1 WHERE book=?1 AND item=?2), (SELECT payload FROM reading_v1 WHERE book=?1 AND item=?2))",
@@ -141,6 +255,7 @@ impl PreviewLibrary {
 
     pub(super) fn reset_online_book_memory(&self, id: &str) {
         self.stop_read_aloud_for_book(id);
+        self.cancel_download_for_book(id);
         self.online.state_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut memory) = self.online.memory.lock() {
             memory.books.remove(id);
@@ -445,6 +560,36 @@ impl PreviewLibrary {
     #[cfg(test)]
     pub(super) fn inject_online_worker_for_test(&self, worker: WorkerHandle) {
         *self.online.worker.lock().unwrap() = Some(OnlineWorker::from_worker(worker));
+    }
+
+    #[cfg(test)]
+    pub(super) fn drop_online_worker_for_test(&self) {
+        let _ = self.online.worker.lock().unwrap().take();
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_online_book_for_test(
+        &self,
+        book: Book,
+        catalog: Vec<ChapterItem>,
+        chapters: &[(&str, &str)],
+    ) {
+        let mut mem = self.online.memory.lock().unwrap();
+        let book_id = book.book_id.clone();
+        mem.books.insert(book_id.clone(), (book, catalog));
+        for &(item_id, text) in chapters {
+            mem.remember_chapter(book_id.clone(), item_id.to_owned(), text.to_owned());
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_online_memory_chapters_for_test(&self) {
+        self.online.memory.lock().unwrap().chapters.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_online_memory_books_for_test(&self) {
+        self.online.memory.lock().unwrap().books.clear();
     }
 
     #[cfg(test)]

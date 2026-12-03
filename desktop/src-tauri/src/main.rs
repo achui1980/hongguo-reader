@@ -5,6 +5,7 @@
 
 mod bookmarks;
 mod cover_images;
+mod downloads_bridge;
 mod find;
 mod local_reader;
 mod online_reader;
@@ -72,7 +73,17 @@ fn main() {
             read_aloud_bridge::read_aloud_toggle_pause,
             read_aloud_bridge::read_aloud_set_voice,
             read_aloud_bridge::read_aloud_set_sleep_timer,
-            read_aloud_bridge::read_aloud_stop
+            read_aloud_bridge::read_aloud_stop,
+            downloads_bridge::download_task_state,
+            downloads_bridge::download_offline_chapter,
+            downloads_bridge::start_chapter_audio_export,
+            downloads_bridge::start_book_text_download,
+            downloads_bridge::start_book_audio_export,
+            downloads_bridge::download_task_cancel,
+            downloads_bridge::download_task_dismiss,
+            downloads_bridge::download_task_shutdown,
+            downloads_bridge::pick_audio_export_file,
+            downloads_bridge::pick_audio_export_folder
         ])
         .run(tauri::generate_context!())
         .expect("could not start the Qidu desktop preview");

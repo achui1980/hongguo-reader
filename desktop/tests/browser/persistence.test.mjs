@@ -334,6 +334,23 @@ async function fixture(writable = true) {
     window.pauseWrites = false;
     window.blockedWrites = [];
     window.releaseWrites = () => { window.pauseWrites = false; window.blockedWrites.splice(0).forEach((resolve) => resolve()); };
+    window.offlineChapters = new Set();
+    window.pauseOfflineChapter = false;
+    window.offlineChapterJobs = [];
+    window.exportedAudioChapters = new Set();
+    window.existingMp3Paths = new Set();
+    window.holdDownloadCancel = false;
+    window.pickedExportFile = null;
+    window.pickedExportFolder = null;
+    window.downloadTaskState = {
+      supported_audio: true,
+      default_download_dir: "/mock/Downloads",
+      status: "idle",
+      done: 0,
+      total: 0,
+      unit: "章",
+      cancelling: false,
+    };
     window.destroyed = false;
     const callbacks = new Map(), listeners = new Map();
     window.callbackCount=()=>callbacks.size;
@@ -641,6 +658,146 @@ async function fixture(writable = true) {
           window.readAloudState = { supported: window.readAloudSupported, status: "idle", sleep_timer: "off" };
           return structuredClone(window.readAloudState);
         }
+        if (command === "download_task_state") {
+          return structuredClone(window.downloadTaskState);
+        }
+        if (command === "download_offline_chapter") {
+          const run = () => {
+            const { book_id, chapter_id, origin } = args.request;
+            if (origin !== "hongguo") throw new Error("本地书籍正文已保存在本地，无需离线下载");
+            if (window.failOfflineChapter) throw new Error(window.failOfflineChapter);
+            window.offlineChapters.add(`${book_id}:${chapter_id}`);
+            return "本章正文已下载，可从书架离线阅读。";
+          };
+          if (window.pauseOfflineChapter) {
+            return new Promise((resolve, reject) => {
+              window.offlineChapterJobs.push(() => {
+                try { resolve(run()); } catch (e) { reject(e); }
+              });
+            });
+          }
+          return run();
+        }
+        if (command === "start_chapter_audio_export") {
+          if (window.downloadTaskState.status === "running") {
+            throw new Error("已有正在进行的下载或导出任务，请等待完成或先取消");
+          }
+          const { book_id, chapter_id, path, voice } = args.request;
+          const finalPath = path.trim().toLowerCase().endsWith(".mp3") ? path.trim() : `${path.trim()}.mp3`;
+          if (window.existingMp3Paths.has(finalPath)) {
+            throw new Error("文件已存在，请换一个文件名");
+          }
+          window.downloadTaskState = {
+            supported_audio: true,
+            default_download_dir: "/mock/Downloads",
+            status: "running",
+            kind: "chapter_audio",
+            book_id,
+            book_title: book_id === "100" ? "雾港长信" : "测试手记",
+            chapter_id,
+            chapter_title: chapter_id === "10" ? "第一章 夜航" : "第一章 起点",
+            voice: voice ?? window.fixture.settings.read_aloud_voice,
+            done: 0,
+            total: 0,
+            unit: "段",
+            cancelling: false,
+            output_path: finalPath,
+          };
+          return structuredClone(window.downloadTaskState);
+        }
+        if (command === "start_book_text_download") {
+          if (window.pauseStartBookText) {
+            await new Promise((resolve) => {
+              (window.startBookTextJobs ??= []).push(resolve);
+            });
+          }
+          if (window.downloadTaskState.status === "running") {
+            throw new Error("已有正在进行的下载或导出任务，请等待完成或先取消");
+          }
+          const { book_id, origin } = args.request;
+          if (origin !== "hongguo") throw new Error("本地书籍正文已保存在本地，无需离线下载");
+          const completed = ["10", "11"].filter((id) => window.offlineChapters.has(`${book_id}:${id}`)).length;
+          window.downloadTaskState = {
+            supported_audio: true,
+            default_download_dir: "/mock/Downloads",
+            status: "running",
+            kind: "book_text",
+            book_id,
+            book_title: "雾港长信",
+            done: completed,
+            total: 2,
+            unit: "章",
+            cancelling: false,
+          };
+          return structuredClone(window.downloadTaskState);
+        }
+        if (command === "start_book_audio_export") {
+          if (window.downloadTaskState.status === "running") {
+            throw new Error("已有正在进行的下载或导出任务，请等待完成或先取消");
+          }
+          const { book_id, folder, voice } = args.request;
+          const chosenVoice = voice ?? window.fixture.settings.read_aloud_voice;
+          const completed = [0, 1].filter((idx) => window.exportedAudioChapters.has(`${book_id}:${folder.trim()}:${chosenVoice}:${idx}`)).length;
+          window.downloadTaskState = {
+            supported_audio: true,
+            default_download_dir: "/mock/Downloads",
+            status: "running",
+            kind: "book_audio",
+            book_id,
+            book_title: book_id === "100" ? "雾港长信" : "测试手记",
+            voice: chosenVoice,
+            done: completed,
+            total: 2,
+            unit: "章",
+            cancelling: false,
+            output_path: `${folder.trim().replace(/\/+$/, "")}/栖读 - ${book_id === "100" ? "雾港长信" : "测试手记"} - ${chosenVoice}`,
+          };
+          return structuredClone(window.downloadTaskState);
+        }
+        if (command === "download_task_cancel") {
+          if (window.downloadTaskState.status === "running") {
+            if (window.holdDownloadCancel) {
+              window.downloadTaskState.cancelling = true;
+            } else {
+              window.downloadTaskState = {
+                ...window.downloadTaskState,
+                status: "cancelled",
+                cancelling: false,
+                output_path: undefined,
+                error: window.downloadTaskState.kind === "chapter_audio" ? "已取消导出" : "任务已取消，已完成的章节已保留。",
+              };
+            }
+          }
+          return structuredClone(window.downloadTaskState);
+        }
+        if (command === "download_task_dismiss") {
+          if (window.downloadTaskState.status !== "running") {
+            window.downloadTaskState = {
+              supported_audio: true,
+              default_download_dir: "/mock/Downloads",
+              status: "idle",
+              done: 0,
+              total: 0,
+              unit: "章",
+              cancelling: false,
+            };
+          }
+          return structuredClone(window.downloadTaskState);
+        }
+        if (command === "download_task_shutdown") {
+          if (window.downloadTaskState.status === "running") {
+            window.downloadTaskState = {
+              ...window.downloadTaskState,
+              status: "cancelled",
+              cancelling: false,
+              output_path: undefined,
+              error: window.downloadTaskState.kind === "chapter_audio" ? "已取消导出" : "任务已取消，已完成的章节已保留。",
+            };
+          }
+          return structuredClone(window.downloadTaskState);
+        }
+        if (command === "pick_audio_export_file") return window.pickedExportFile;
+        if (command === "pick_audio_export_folder") return window.pickedExportFolder;
         if (command.startsWith("save_")) {
           if (window.pauseWrites) await new Promise((resolve) => window.blockedWrites.push(resolve));
           if (window.failWrites) throw new Error("fixture disk full");
@@ -1810,6 +1967,191 @@ test("read-aloud starts from current paragraph or selection, highlights and foll
     await page.evaluate(() => window.triggerClose());
     await page.waitForFunction(() => window.destroyed === true);
     assert.equal(await page.evaluate(() => window.readAloudState.status), "idle");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("single-chapter and whole-book text/MP3 downloads support progress, concurrency guards, cancel, breakpoint resume, narrow viewports and close cleanup", async () => {
+  const { page, context, errors } = await fixture();
+  try {
+    await openBook(page);
+    await page.getByRole("heading", { name: "第一章 起点" }).waitFor();
+
+    // 1. Local book: 下载 menu disables text downloads ("本地正文已可离线阅读" & "下载整本正文") while enabling MP3 exports!
+    await page.getByRole("button", { name: "下载", exact: true }).click();
+    assert.equal(await page.getByRole("button", { name: "本地正文已可离线阅读", exact: true }).isDisabled(), true);
+    assert.equal(await page.getByRole("button", { name: "下载整本正文", exact: true }).isDisabled(), true);
+    assert.equal(await page.getByRole("button", { name: "导出本章听书 MP3", exact: true }).isDisabled(), false);
+    assert.equal(await page.getByRole("button", { name: "导出整本听书 MP3", exact: true }).isDisabled(), false);
+
+    // 2. Single-chapter MP3 export dialog: default path, browse button, existing-file error, chunk progress, finish & dismiss!
+    await page.getByRole("button", { name: "导出本章听书 MP3", exact: true }).click();
+    const mp3Dialog = page.getByRole("dialog", { name: "导出听书 MP3" });
+    await mp3Dialog.waitFor();
+    const pathInput = mp3Dialog.getByRole("textbox", { name: "保存到（完整路径）" });
+    assert.equal(await pathInput.inputValue(), "/mock/Downloads/栖读 - 第一章 起点.mp3");
+
+    await page.evaluate(() => {
+      window.existingMp3Paths.add("/mock/Downloads/已存在.mp3");
+      window.pickedExportFile = "/mock/Downloads/已存在";
+    });
+    await mp3Dialog.getByRole("button", { name: "浏览…", exact: true }).click();
+    assert.equal(await pathInput.inputValue(), "/mock/Downloads/已存在");
+    await mp3Dialog.getByRole("button", { name: "开始导出", exact: true }).click();
+    await mp3Dialog.getByRole("alert").filter({ hasText: "文件已存在，请换一个文件名" }).waitFor();
+
+    await pathInput.fill("/mock/Downloads/第一章新导出");
+    assert.equal(await mp3Dialog.locator("label button, label input, label select").count(), 0, "labels in Mp3ExportDialog must associate via htmlFor rather than nesting interactive controls");
+    await pathInput.press("Enter");
+    await page.getByText("正在准备导出…").waitFor();
+
+    // Advance chunk progress 2 / 4 段, verify concurrency guard disables other export actions while running!
+    await page.evaluate(() => { window.downloadTaskState.done = 2; window.downloadTaskState.total = 4; });
+    await page.getByText("2 / 4 段").waitFor();
+    await page.getByRole("button", { name: "下载", exact: true }).click();
+    assert.equal(await page.getByRole("button", { name: "导出本章听书 MP3", exact: true }).isDisabled(), true);
+    assert.equal(await page.getByRole("button", { name: "导出整本听书 MP3", exact: true }).isDisabled(), true);
+    await page.keyboard.press("Escape");
+
+    await page.evaluate(() => {
+      window.existingMp3Paths.add("/mock/Downloads/第一章新导出.mp3");
+      window.downloadTaskState.status = "finished";
+      window.downloadTaskState.done = 4;
+      window.downloadTaskState.message = "已保存：/mock/Downloads/第一章新导出.mp3";
+    });
+    await page.getByText("已保存：/mock/Downloads/第一章新导出.mp3").waitFor();
+    await page.locator(".download-task-bar").getByRole("button", { name: "关闭", exact: true }).click();
+    assert.equal(await page.locator(".download-task-bar").count(), 0);
+
+    // 3. Whole-book MP3 export on local book: cancel during holdDownloadCancel (`正在取消…`), preserve chapter 0, then resume from 1 / 2 章!
+    await page.getByRole("button", { name: "下载", exact: true }).click();
+    await page.getByRole("button", { name: "导出整本听书 MP3", exact: true }).click();
+    const bookAudioDialog = page.getByRole("dialog", { name: "整本下载" });
+    await bookAudioDialog.waitFor();
+    await bookAudioDialog.getByText("选择同一目录和音色可继续未完成的导出").waitFor();
+    await page.evaluate(() => { window.pickedExportFolder = "/mock/AudioOut"; window.holdDownloadCancel = true; });
+    await bookAudioDialog.getByRole("button", { name: "浏览…", exact: true }).click();
+    assert.equal(await bookAudioDialog.getByRole("textbox", { name: "保存到（文件夹路径）" }).inputValue(), "/mock/AudioOut");
+    await bookAudioDialog.getByRole("button", { name: "开始导出", exact: true }).click();
+    await page.getByText("0 / 2 章").waitFor();
+    await page.evaluate(() => {
+      window.exportedAudioChapters.add("local:test:/mock/AudioOut:xiaoxiao:0");
+      window.downloadTaskState.done = 1;
+    });
+    await page.getByText("1 / 2 章").waitFor();
+    await page.getByRole("button", { name: "取消任务", exact: true }).click();
+    const cancellingBtn = page.getByRole("button", { name: "正在取消…", exact: true });
+    await cancellingBtn.waitFor();
+    assert.equal(await cancellingBtn.isDisabled(), true);
+    await page.evaluate(() => {
+      window.holdDownloadCancel = false;
+      window.downloadTaskState.status = "cancelled";
+      window.downloadTaskState.cancelling = false;
+      window.downloadTaskState.error = "任务已取消，已完成的章节已保留。";
+    });
+    await page.getByText(/任务已取消，已完成的章节已保留。/).waitFor();
+    await page.getByText(/可重新开始任务，继续未完成的章节。/).waitFor();
+
+    // Resume whole-book MP3 export with same folder & voice -> starts immediately at 1 / 2 章!
+    await page.getByRole("button", { name: "下载", exact: true }).click();
+    await page.getByRole("button", { name: "导出整本听书 MP3", exact: true }).click();
+    await bookAudioDialog.getByRole("textbox", { name: "保存到（文件夹路径）" }).fill("/mock/AudioOut");
+    await bookAudioDialog.getByRole("button", { name: "开始导出", exact: true }).click();
+    await page.getByText("1 / 2 章").waitFor();
+    await page.evaluate(() => {
+      window.downloadTaskState.status = "finished";
+      window.downloadTaskState.done = 2;
+      window.downloadTaskState.message = "整本听书已导出：/mock/AudioOut/栖读 - 测试手记 - xiaoxiao";
+    });
+    await page.getByText("整本听书已导出：/mock/AudioOut/栖读 - 测试手记 - xiaoxiao").waitFor();
+
+    // 4. Online Hongguo book: single-chapter text download + non-blocking whole-book text download across scenes + breakpoint resume!
+    // Note: intentionally keep the previous finished banner open until we test the slow start_book_text_download dismiss race!
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "发现", exact: true }).click();
+    await page.getByRole("button", { name: "小说搜索", exact: true }).click();
+    const searchInput = page.getByRole("textbox", { name: "搜索红果小说" });
+    await searchInput.fill("渡江");
+    await searchInput.press("Enter");
+    await page.getByRole("button", { name: "查看《渡江录》详情" }).click();
+    await page.getByRole("button", { name: "开始阅读" }).click();
+    await page.getByRole("heading", { name: "第一章 雾起" }).waitFor();
+
+    // Closing Mp3ExportDialog via Escape restores focus to the 下载 toolbar button and keeps it after Radix FocusScope cleanup (Minor #1)!
+    await page.getByRole("button", { name: "下载", exact: true }).click();
+    await page.getByRole("button", { name: "导出本章听书 MP3", exact: true }).click();
+    await page.getByRole("dialog", { name: "导出听书 MP3" }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(30);
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "下载", "closing MP3 dialog must restore focus to 下载 button");
+
+    // While 下载 menu is open, ArrowRight must NOT switch chapters (`anyModalOrPopoverOpen` guard)!
+    await page.getByRole("heading", { name: "第一章 雾起" }).focus();
+    await page.getByRole("button", { name: "下载", exact: true }).click();
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await page.getByRole("heading", { name: "第一章 雾起" }).count(), 1);
+
+    // Late single-chapter download completing AFTER switching chapters must NOT leak stale notice onto Chapter 2 (Important #3)!
+    await page.evaluate(() => { window.pauseOfflineChapter = true; });
+    await page.getByRole("button", { name: "下载本章正文", exact: true }).click();
+    await page.waitForFunction(() => window.offlineChapterJobs.length === 1);
+    await page.getByRole("button", { name: "下一章", exact: true }).click();
+    await page.getByRole("heading", { name: "第二章 归舟" }).waitFor();
+    await page.evaluate(() => { window.pauseOfflineChapter = false; window.offlineChapterJobs.splice(0).forEach((fn) => fn()); });
+    await page.waitForTimeout(80);
+    assert.equal(await page.getByText("本章正文已下载，可从书架离线阅读。").count(), 0, "stale Chapter 1 download notice must not appear on Chapter 2");
+    await page.getByRole("button", { name: "上一章", exact: true }).click();
+    await page.getByRole("heading", { name: "第一章 雾起" }).waitFor();
+    await page.getByRole("button", { name: "下一章", exact: true }).click();
+    await page.getByRole("heading", { name: "第二章 归舟" }).waitFor();
+
+    // Start whole-book text download while slow IPC is in flight + prior finished banner is dismissed -> must guard duplicate clicks and never drop running snapshot!
+    await page.evaluate(() => { window.pauseStartBookText = true; });
+    await page.getByRole("button", { name: "下载", exact: true }).click();
+    await page.getByRole("button", { name: "下载整本正文", exact: true }).click();
+    await page.waitForFunction(() => (window.startBookTextJobs?.length ?? 0) === 1);
+    await page.getByRole("button", { name: "下载", exact: true }).click();
+    assert.equal(await page.getByRole("button", { name: "下载整本正文", exact: true }).isDisabled(), true, "in-flight start_book_text_download must disable duplicate clicks");
+    assert.equal(await page.getByRole("button", { name: "导出本章听书 MP3", exact: true }).isDisabled(), true, "in-flight start_book_text_download must disable audio export clicks");
+    await page.keyboard.press("Escape");
+    await page.locator(".download-task-bar").getByRole("button", { name: "关闭", exact: true }).click();
+    await page.evaluate(() => {
+      window.pauseStartBookText = false;
+      window.startBookTextJobs.splice(0).forEach((fn) => fn());
+    });
+    await page.getByText("1 / 2 章").waitFor();
+
+    // Single-chapter download notice MUST still render alongside a non-idle batch task (Important #3)!
+    await page.getByRole("button", { name: "下载", exact: true }).click();
+    await page.getByRole("button", { name: "下载本章正文", exact: true }).click();
+    await page.getByText("本章正文已下载，可从书架离线阅读。").waitFor();
+    assert.equal(await page.getByText(/1 \/ 2 章/).count(), 1, "batch progress remains visible alongside chapter notice");
+
+    // Narrow toolbar & open download-task-bar overflow checks across 480px, 520px, 660px, 661px, and 1024px + Focus Mode & Escape layering (Minor #4)!
+    for (const width of [480, 520, 660, 661, 1024]) {
+      await page.setViewportSize({ width, height: 720 });
+      const toolbarFits = await page.locator(".toolbar").evaluate((el) => el.scrollWidth <= el.clientWidth);
+      const barFits = await page.locator(".download-task-bar").evaluate((el) => el.scrollWidth <= el.clientWidth);
+      assert.equal(toolbarFits, true, `toolbar must not overflow at ${width}px`);
+      assert.equal(barFits, true, `download-task-bar must not overflow at ${width}px`);
+    }
+
+    // Focus Mode hides download-task-bar & closes open 下载 menu, Escape exits Focus Mode and restores download-task-bar!
+    await page.getByRole("button", { name: "下载", exact: true }).click();
+    await page.keyboard.press("F11");
+    assert.equal(await page.locator(".download-task-bar").count(), 0, "focus mode hides header download bar without cancelling task");
+    await page.keyboard.press("Escape");
+    await page.getByText(/1 \/ 2 章/).waitFor();
+
+    // Switch to 收藏 scene while batch job is running -> non-blocking progress bar stays visible on shelf!
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "收藏", exact: true }).click();
+    await page.getByText(/1 \/ 2 章/).waitFor();
+
+    // Window close invokes bounded download_task_shutdown before destroying window (Important #2)!
+    await page.evaluate(() => window.triggerClose());
+    await page.waitForFunction(() => window.destroyed === true);
+    const shutdownIdx = await page.evaluate(() => calls.findIndex((c) => c.command === "download_task_shutdown"));
+    const destroyIdx = await page.evaluate(() => calls.findIndex((c) => c.command === "plugin:window|destroy"));
+    assert.equal(shutdownIdx >= 0 && shutdownIdx < destroyIdx, true, "window close must await download_task_shutdown before destroy");
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

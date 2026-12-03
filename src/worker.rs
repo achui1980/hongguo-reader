@@ -176,7 +176,7 @@ pub struct WorkerResult {
     pub event: WorkerEvent,
 }
 
-pub(crate) struct DownloadChapter {
+pub struct DownloadChapter {
     pub book: String,
     pub item: String,
     pub cancelled: Arc<AtomicBool>,
@@ -205,14 +205,26 @@ impl WorkerHandle {
         preloads: Option<SyncSender<(u64, String, String)>>,
         events: Receiver<WorkerResult>,
     ) -> Self {
+        Self::from_channels_with_downloads(commands, preloads, None, events)
+    }
+    /// Bounded channel seam including idle download requests for state tests.
+    pub fn from_channels_with_downloads(
+        commands: SyncSender<WorkerRequest>,
+        preloads: Option<SyncSender<(u64, String, String)>>,
+        downloads: Option<SyncSender<DownloadChapter>>,
+        events: Receiver<WorkerResult>,
+    ) -> Self {
         Self {
             commands: Some(commands),
             preloads,
-            downloads: None,
+            downloads,
             events,
             latest: Arc::new(AtomicU64::new(0)),
             thread: None,
         }
+    }
+    pub fn downloads_sender(&self) -> Option<SyncSender<DownloadChapter>> {
+        self.downloads.clone()
     }
     /// Runtime config and all resource acquisition happen inside the thread.
     pub fn start(ctx: eframe::egui::Context) -> Self {

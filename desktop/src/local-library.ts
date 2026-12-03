@@ -187,3 +187,96 @@ export function setReadAloudSleepTimer(timer: SleepTimerMode) {
 export function stopReadAloud() {
   return invoke<ReadAloudSnapshot>("read_aloud_stop");
 }
+
+export type DownloadTaskKind = "chapter_audio" | "book_text" | "book_audio";
+export type DownloadStatus = "idle" | "running" | "finished" | "failed" | "cancelled";
+
+export type DownloadSnapshot = {
+  supported_audio: boolean;
+  default_download_dir: string;
+  status: DownloadStatus;
+  kind?: DownloadTaskKind;
+  book_id?: string;
+  book_title?: string;
+  chapter_id?: string;
+  chapter_title?: string;
+  voice?: string;
+  done: number;
+  total: number;
+  unit: string;
+  cancelling: boolean;
+  output_path?: string;
+  message?: string;
+  error?: string;
+};
+
+export { suggestedChapterMp3Path } from "./download-path";
+
+export async function readDownloadTaskState(): Promise<DownloadSnapshot> {
+  if (!isTauri()) {
+    return {
+      supported_audio: false,
+      default_download_dir: "",
+      status: "idle",
+      done: 0,
+      total: 0,
+      unit: "章",
+      cancelling: false,
+    };
+  }
+  return invoke<DownloadSnapshot>("download_task_state");
+}
+
+export function downloadOfflineChapter(request: {
+  book_id: string;
+  chapter_id: string;
+  origin?: BookSource;
+}) {
+  return invoke<string>("download_offline_chapter", { request });
+}
+
+export function startChapterAudioExport(request: {
+  book_id: string;
+  chapter_id: string;
+  origin?: BookSource;
+  path: string;
+  voice?: string;
+}) {
+  return invoke<DownloadSnapshot>("start_chapter_audio_export", { request });
+}
+
+export function startBookTextDownload(request: {
+  book_id: string;
+  origin?: BookSource;
+}) {
+  return invoke<DownloadSnapshot>("start_book_text_download", { request });
+}
+
+export function startBookAudioExport(request: {
+  book_id: string;
+  origin?: BookSource;
+  folder: string;
+  voice?: string;
+}) {
+  return invoke<DownloadSnapshot>("start_book_audio_export", { request });
+}
+
+export function cancelDownloadTask() {
+  return invoke<DownloadSnapshot>("download_task_cancel");
+}
+
+export function dismissDownloadTask() {
+  return invoke<DownloadSnapshot>("download_task_dismiss");
+}
+
+export function shutdownDownloadTask() {
+  return invoke<DownloadSnapshot>("download_task_shutdown");
+}
+
+export function pickAudioExportFile(defaultName?: string) {
+  return invoke<string | null>("pick_audio_export_file", { defaultName });
+}
+
+export function pickAudioExportFolder() {
+  return invoke<string | null>("pick_audio_export_folder");
+}

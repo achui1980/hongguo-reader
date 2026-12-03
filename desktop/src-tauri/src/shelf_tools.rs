@@ -168,6 +168,7 @@ impl PreviewLibrary {
     }
 
     pub fn shelf_remove_book(&self, book_id: &str) -> Result<(), String> {
+        self.cancel_download_for_book(book_id);
         self.reset_online_book_memory(book_id);
         let store = self.store.as_ref().ok_or("尚未连接预览书库")?;
         store.update(|raw| {
@@ -175,6 +176,7 @@ impl PreviewLibrary {
             books.retain(|item| item["book"]["book_id"].as_str() != Some(book_id));
             Ok(())
         })?;
+        self.cancel_download_for_book(book_id);
         self.reset_online_book_memory(book_id);
         self.invalidate_local_cache(Some(book_id));
         Ok(())
@@ -191,6 +193,7 @@ impl PreviewLibrary {
         self.reset_all_online_state();
         self.invalidate_local_cache(None);
         self.stop_read_aloud_if_book_missing();
+        self.cancel_download_if_book_missing();
         Ok(())
     }
 
@@ -459,10 +462,12 @@ impl PreviewLibrary {
             return Err("请输入要恢复的备份文件路径".into());
         }
         self.stop_read_aloud_all();
+        self.cancel_all_downloads();
         self.reset_all_online_state();
         let store = self.store.as_ref().ok_or("尚未连接预览书库")?;
         store.import_backup(std::path::Path::new(trimmed))?;
         self.stop_read_aloud_all();
+        self.cancel_all_downloads();
         self.reset_all_online_state();
         self.invalidate_local_cache(None);
         Ok(())

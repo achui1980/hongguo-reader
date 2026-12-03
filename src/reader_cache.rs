@@ -45,6 +45,7 @@ impl ReaderCache {
     pub(crate) fn open(path: &Path) -> Option<Self> {
         std::fs::create_dir_all(path.parent()?).ok()?;
         let db = Connection::open(path).ok()?;
+        let _ = db.busy_timeout(std::time::Duration::from_secs(5));
         db.execute_batch(
             "PRAGMA auto_vacuum = FULL;
              CREATE TABLE IF NOT EXISTS reading_v1 (

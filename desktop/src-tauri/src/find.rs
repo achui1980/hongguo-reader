@@ -30,6 +30,7 @@ pub(super) fn scan_cached(
     let db =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| e.to_string())?;
+    let _ = db.busy_timeout(std::time::Duration::from_secs(5));
     let mut body = db.prepare_cached("SELECT COALESCE((SELECT payload FROM offline_v1 WHERE book=?1 AND item=?2), (SELECT payload FROM reading_v1 WHERE book=?1 AND item=?2))").map_err(|e| e.to_string())?;
     for chapter in catalog {
         if cancelled() {

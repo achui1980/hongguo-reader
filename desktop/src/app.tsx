@@ -6,13 +6,14 @@ import { Dialog, Popover } from "radix-ui";
 import { Button } from "./components/ui/button";
 import { LocalReader, type ReaderHandle } from "./LocalReader";
 import { ReaderAloud } from "./ReaderAloud";
+import { DownloadMenuPopover, DownloadTaskBar, Mp3ExportDialog, type Mp3ExportDialogMode } from "./ReaderDownloads";
 import { ReaderFind } from "./ReaderFind";
 import { matchStillValid, type TextMatch } from "./text-find";
 import { HongguoDiscover } from "./HongguoDiscover";
 import { Bookmarks } from "./Bookmarks";
 import { BookCover } from "./BookCover";
 import { BackupRestoreDialog, BookImportDialog, GroupManager, RemovalConfirmDialog, SourceConfigDialog, type GroupFilter } from "./ShelfTools";
-import { defaultReadingSettings, moveShelfBookGroup, readAloudOptions, readAloudState, readChapter, readShelf, savePosition, saveSettings, setReadAloudSleepTimer, setReadAloudVoice, setShelfPin, startReadAloud, stopReadAloud, toggleReadAloudPause, type BookSource, type LocalChapter, type Position, type ReadAloudSnapshot, type ReadingSettings, type ShelfBook, type SleepTimerMode, type VoiceOption } from "./local-library";
+import { cancelDownloadTask, defaultReadingSettings, dismissDownloadTask, downloadOfflineChapter, moveShelfBookGroup, readAloudOptions, readAloudState, readChapter, readDownloadTaskState, readShelf, savePosition, saveSettings, setReadAloudSleepTimer, setReadAloudVoice, setShelfPin, shutdownDownloadTask, startBookTextDownload, startReadAloud, stopReadAloud, toggleReadAloudPause, type BookSource, type DownloadSnapshot, type DownloadStatus, type LocalChapter, type Position, type ReadAloudSnapshot, type ReadingSettings, type ShelfBook, type SleepTimerMode, type VoiceOption } from "./local-library";
 import { checkOnlineUpdates, clearOnlineCache, readOnlineChapter, saveOnlinePosition } from "./online-library";
 import { SaveQueue, type SaveState } from "./persistence";
 
@@ -63,6 +64,31 @@ export function App() {
   const [aloudState, setAloudState] = useState<ReadAloudSnapshot>({ supported: false, status: "idle", sleep_timer: "off" });
   const aloudRevision = useRef(0);
   const aloudTarget = useRef<{ bookId: string; chapterId: string } | undefined>(undefined);
+  const [downloadMenuOpen, setDownloadMenuOpen] = useState(false);
+  const [mp3ExportMode, setMp3ExportMode] = useState<Mp3ExportDialogMode>(null);
+  const [savingChapterText, setSavingChapterText] = useState(false);
+  const [startingBookText, setStartingBookText] = useState(false);
+  const startingBookTextRef = useRef(false);
+  const [chapterDownloadNotice, setChapterDownloadNotice] = useState<{ text: string; error?: boolean }>();
+  const downloadButton = useRef<HTMLButtonElement>(null);
+  const downloadPollRevision = useRef(0);
+  const [downloadEpoch, setDownloadEpoch] = useState(0);
+  const prevDownloadStatus = useRef<DownloadStatus>("idle");
+  const chapterNoticeRevision = useRef(0);
+  const bumpDownloadPoll = useCallback(() => {
+    const next = ++downloadPollRevision.current;
+    setDownloadEpoch(next);
+    return next;
+  }, []);
+  const [downloadState, setDownloadState] = useState<DownloadSnapshot>({
+    supported_audio: false,
+    default_download_dir: "",
+    status: "idle",
+    done: 0,
+    total: 0,
+    unit: "章",
+    cancelling: false,
+  });
   const shelfRequest = useRef(0);
   const settingsInitialized = useRef(false);
   const workspaceRef = useRef<HTMLElement>(null);
@@ -158,6 +184,8 @@ export function App() {
         reader.current?.capture();
         flushSettings();
         await stopReadAloud().catch(() => {});
+        downloadPollRevision.current += 1;
+        await shutdownDownloadTask().catch(() => {});
         await saves.flush();
         await window.destroy();
       } catch (error) {
@@ -220,6 +248,9 @@ export function App() {
       if (!active) return;
       setAloudVoices(options.voices);
       setAloudState((prev) => ({ ...prev, supported: options.supported }));
+    }).catch(() => {});
+    void readDownloadTaskState().then((snap) => {
+      if (active) setDownloadState(snap);
     }).catch(() => {});
     void loadShelf(true);
     return () => { active = false; shelfRequest.current += 1; };
@@ -331,7 +362,98 @@ export function App() {
     return () => clearInterval(timer);
   }, [scene, aloudState.status]);
 
+  useEffect(() => {
+    chapterNoticeRevision.current += 1;
+    setChapterDownloadNotice(undefined);
+  }, [scene, request?.bookId, request?.chapterId]);
+
+  useEffect(() => {
+    const wasRunning = prevDownloadStatus.current === "running";
+    prevDownloadStatus.current = downloadState.status;
+    if (wasRunning && downloadState.status === "finished" && downloadState.kind === "book_text") {
+      void loadShelf(false);
+    }
+  }, [downloadState.status, downloadState.kind]);
+
+  useEffect(() => {
+    if (!isTauri() || downloadState.status !== "running") return;
+    let active = true;
+    const rev = downloadPollRevision.current;
+    let inFlight = false;
+    const timer = setInterval(() => {
+      if (inFlight || !active || downloadPollRevision.current !== rev) return;
+      inFlight = true;
+      void readDownloadTaskState()
+        .then((snap) => {
+          if (active && downloadPollRevision.current === rev) setDownloadState(snap);
+        })
+        .catch(() => {})
+        .finally(() => { inFlight = false; });
+    }, 120);
+    return () => { active = false; clearInterval(timer); };
+  }, [downloadState.status, downloadEpoch]);
+
+  async function handleDownloadChapterText(targetChapter: LocalChapter) {
+    if (savingChapterText) return;
+    const noticeRev = chapterNoticeRevision.current;
+    setSavingChapterText(true);
+    setChapterDownloadNotice(undefined);
+    try {
+      flushSettings();
+      await saves.flush();
+      const msg = await downloadOfflineChapter({
+        book_id: targetChapter.book_id,
+        chapter_id: targetChapter.chapter_id,
+        origin: targetChapter.origin ?? request?.origin,
+      });
+      if (chapterNoticeRevision.current === noticeRev) {
+        setChapterDownloadNotice({ text: msg });
+      }
+      await loadShelf(false);
+    } catch (err) {
+      if (chapterNoticeRevision.current === noticeRev) {
+        setChapterDownloadNotice({ text: err instanceof Error ? err.message : String(err), error: true });
+      }
+    } finally {
+      setSavingChapterText(false);
+    }
+  }
+
+  async function handleStartBookTextDownload(targetChapter: LocalChapter) {
+    if (startingBookTextRef.current || downloadState.status === "running") return;
+    startingBookTextRef.current = true;
+    setStartingBookText(true);
+    const noticeRev = chapterNoticeRevision.current;
+    setChapterDownloadNotice(undefined);
+    try {
+      flushSettings();
+      await saves.flush();
+      const snap = await startBookTextDownload({
+        book_id: targetChapter.book_id,
+        origin: targetChapter.origin ?? request?.origin,
+      });
+      bumpDownloadPoll();
+      setDownloadState(snap);
+      await loadShelf(false);
+    } catch (err) {
+      if (isTauri()) {
+        const rev = bumpDownloadPoll();
+        void readDownloadTaskState()
+          .then((snap) => { if (downloadPollRevision.current === rev) setDownloadState(snap); })
+          .catch(() => {});
+      }
+      if (chapterNoticeRevision.current === noticeRev) {
+        setChapterDownloadNotice({ text: err instanceof Error ? err.message : String(err), error: true });
+      }
+    } finally {
+      startingBookTextRef.current = false;
+      setStartingBookText(false);
+    }
+  }
+
   function closeFind() { setFindOpen(false); setFindTarget(undefined); reader.current?.locate(undefined); findButton.current?.focus(); }
+
+  const anyModalOrPopoverOpen = catalogOpen || layoutOpen || bookmarksOpen || downloadMenuOpen || mp3ExportMode !== null;
 
   useEffect(() => {
     if (scene !== "reader") {
@@ -340,6 +462,9 @@ export function App() {
       setCatalogOpen(false);
       setBookmarksOpen(false);
       setLayoutOpen(false);
+      setDownloadMenuOpen(false);
+      setMp3ExportMode(null);
+      setChapterDownloadNotice(undefined);
       return;
     }
     const onF11 = (event: KeyboardEvent) => {
@@ -349,6 +474,8 @@ export function App() {
         setCatalogOpen(false);
         setBookmarksOpen(false);
         setLayoutOpen(false);
+        setDownloadMenuOpen(false);
+        setMp3ExportMode(null);
         setFocusMode((value) => !value);
       }
     };
@@ -357,7 +484,7 @@ export function App() {
   }, [scene, stopAloud]);
 
   useEffect(() => {
-    if (!focusedReader || findOpen || idleAloudOpen || catalogOpen || layoutOpen || bookmarksOpen) return;
+    if (!focusedReader || findOpen || idleAloudOpen || anyModalOrPopoverOpen) return;
     const onEscape = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !event.defaultPrevented && !document.body.inert) {
         event.preventDefault();
@@ -366,10 +493,10 @@ export function App() {
     };
     window.addEventListener("keydown", onEscape);
     return () => window.removeEventListener("keydown", onEscape);
-  }, [focusedReader, findOpen, idleAloudOpen, catalogOpen, layoutOpen, bookmarksOpen]);
+  }, [focusedReader, findOpen, idleAloudOpen, anyModalOrPopoverOpen]);
 
   useEffect(() => {
-    if (!idleAloudOpen || scene !== "reader" || findOpen || catalogOpen || layoutOpen || bookmarksOpen) return;
+    if (!idleAloudOpen || scene !== "reader" || findOpen || anyModalOrPopoverOpen) return;
     const onEscape = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !event.defaultPrevented && !document.body.inert) {
         event.preventDefault();
@@ -379,10 +506,10 @@ export function App() {
     };
     window.addEventListener("keydown", onEscape);
     return () => window.removeEventListener("keydown", onEscape);
-  }, [idleAloudOpen, scene, findOpen, catalogOpen, layoutOpen, bookmarksOpen]);
+  }, [idleAloudOpen, scene, findOpen, anyModalOrPopoverOpen]);
 
   useEffect(() => {
-    if (!findOpen || scene !== "reader" || catalogOpen || layoutOpen || bookmarksOpen) return;
+    if (!findOpen || scene !== "reader" || anyModalOrPopoverOpen) return;
     const escape = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !event.defaultPrevented && !document.body.inert) {
         event.preventDefault(); closeFind();
@@ -390,10 +517,10 @@ export function App() {
     };
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
-  }, [findOpen, scene, catalogOpen, layoutOpen, bookmarksOpen]);
+  }, [findOpen, scene, anyModalOrPopoverOpen]);
 
   useEffect(() => {
-    if (!reading || catalogOpen || layoutOpen || bookmarksOpen) return;
+    if (!reading || anyModalOrPopoverOpen) return;
     const find = (event: KeyboardEvent) => {
       if (!document.body.inert && !event.defaultPrevented && !event.altKey && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
         event.preventDefault(); setFindOpen(true); setFindFocus((value) => value + 1);
@@ -401,7 +528,7 @@ export function App() {
     };
     window.addEventListener("keydown", find);
     return () => window.removeEventListener("keydown", find);
-  }, [reading, catalogOpen, layoutOpen, bookmarksOpen]);
+  }, [reading, anyModalOrPopoverOpen]);
 
   function selectChapter(chapterId: string) {
     setFindTarget(undefined);
@@ -410,7 +537,7 @@ export function App() {
   }
 
   useEffect(() => {
-    if (!reading || catalogOpen || layoutOpen || bookmarksOpen) return;
+    if (!reading || anyModalOrPopoverOpen) return;
     function onKey(event: KeyboardEvent) {
       if (document.body.inert) return;
       if (!chapter || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -426,7 +553,7 @@ export function App() {
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [reading, chapter, request, catalogOpen, layoutOpen, bookmarksOpen]);
+  }, [reading, chapter, request, anyModalOrPopoverOpen]);
 
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = night ? "night" : "paper";
@@ -507,6 +634,22 @@ export function App() {
             }}><Search /></Button>
             <Bookmarks key={chapter.book_id} chapter={chapter} open={bookmarksOpen} onOpenChange={setBookmarksOpen} writable={writable} saves={saves}
               snapshot={() => reader.current?.capture()} onJump={(position) => { setFindTarget(undefined); setRequest({ bookId: chapter.book_id, origin: chapter.origin ?? request?.origin, chapterId: position.item_id, position }); }} />
+            <DownloadMenuPopover
+              open={downloadMenuOpen}
+              onOpenChange={setDownloadMenuOpen}
+              triggerRef={downloadButton}
+              writable={writable}
+              origin={chapter.origin ?? request?.origin ?? "local"}
+              chapterReady={Boolean(chapter.chapter_text.trim())}
+              bookReady={chapter.catalog.length > 0}
+              supportedAudio={downloadState.supported_audio || aloudState.supported}
+              taskRunning={downloadState.status === "running" || startingBookText}
+              savingChapter={savingChapterText}
+              onDownloadChapterText={() => void handleDownloadChapterText(chapter)}
+              onOpenChapterAudio={() => setMp3ExportMode("chapter")}
+              onDownloadBookText={() => void handleStartBookTextDownload(chapter)}
+              onOpenBookAudio={() => setMp3ExportMode("book")}
+            />
             <Dialog.Root open={catalogOpen} onOpenChange={setCatalogOpen}>
               <Dialog.Trigger asChild><Button aria-label="目录" title="目录" size="icon" variant="ghost"><List /></Button></Dialog.Trigger>
               <Dialog.Portal>
@@ -520,7 +663,7 @@ export function App() {
               </Dialog.Portal>
             </Dialog.Root>
             {layoutControl}
-            <Button aria-label="专注阅读" title="专注阅读 (F11)" size="icon" variant="ghost" onClick={() => { setCatalogOpen(false); setBookmarksOpen(false); setLayoutOpen(false); setFocusMode(true); }}><Maximize2 /></Button>
+            <Button aria-label="专注阅读" title="专注阅读 (F11)" size="icon" variant="ghost" onClick={() => { setCatalogOpen(false); setBookmarksOpen(false); setLayoutOpen(false); setDownloadMenuOpen(false); setMp3ExportMode(null); setFocusMode(true); }}><Maximize2 /></Button>
           </>}
           <Button aria-label="夜间模式" aria-pressed={night} size="icon" variant="ghost" onClick={() => changeSettings({ ...settings, night: !night })}>
             {night ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
@@ -575,10 +718,59 @@ export function App() {
           setFindTarget({ bookId: request.bookId, chapterId: hit.chapter_id, match: { start: hit.start, end: hit.end } });
           setRequest({ bookId: request.bookId, origin: request.origin, chapterId: hit.chapter_id, find: { start: hit.start, end: hit.end, query }, position: { item_id: hit.chapter_id, chapter_title: hit.chapter_title, text_anchor: [hit.start, 0], scroll: 0 } });
         }} />}
+      {!focusedReader && (
+        <DownloadTaskBar
+          task={downloadState}
+          chapterNotice={scene === "reader" ? chapterDownloadNotice : undefined}
+          onCancel={() => {
+            if (!isTauri()) return;
+            const rev = bumpDownloadPoll();
+            void cancelDownloadTask()
+              .then((snap) => { if (downloadPollRevision.current === rev) setDownloadState(snap); })
+              .catch(() => {});
+          }}
+          onDismiss={() => {
+            if (!isTauri()) {
+              setDownloadState((prev) => ({ ...prev, status: "idle", message: undefined, error: undefined }));
+              return;
+            }
+            const rev = bumpDownloadPoll();
+            void dismissDownloadTask()
+              .then((snap) => { if (downloadPollRevision.current === rev) setDownloadState(snap); })
+              .catch(() => {});
+          }}
+          onClearNotice={() => setChapterDownloadNotice(undefined)}
+        />
+      )}
+      {reading && (
+        <Mp3ExportDialog
+          mode={mp3ExportMode}
+          onClose={() => { setMp3ExportMode(null); downloadButton.current?.focus(); }}
+          returnFocusRef={downloadButton}
+          bookId={chapter.book_id}
+          bookTitle={chapter.book_title}
+          chapterId={chapter.chapter_id}
+          chapterTitle={chapter.catalog.find((c) => c.id === chapter.chapter_id)?.title ?? chapter.book_title}
+          chapterCount={chapter.catalog.length}
+          origin={chapter.origin ?? request?.origin ?? "local"}
+          defaultDir={downloadState.default_download_dir}
+          voices={aloudVoices}
+          defaultVoice={settings.read_aloud_voice}
+          beforeStart={async () => {
+            flushSettings();
+            await saves.flush();
+          }}
+          onStarted={(snap) => {
+            bumpDownloadPoll();
+            setChapterDownloadNotice(undefined);
+            setDownloadState(snap);
+          }}
+        />
+      )}
       </header>
 
       <main className="workspace" ref={workspaceRef}>
-        {reading ? <LocalReader key={`${chapter.book_id}/${chapter.chapter_id}`} ref={reader} chapter={chapter} settings={settings} overlayOpen={catalogOpen || layoutOpen || bookmarksOpen || findOpen} spokenRange={aloudState.status !== "idle" && aloudState.book_id === chapter.book_id && aloudState.chapter_id === chapter.chapter_id ? aloudState.active_range : undefined} followSpoken={Boolean(aloudState.status === "playing" && settings.read_aloud_follow && !catalogOpen && !layoutOpen && !bookmarksOpen && aloudState.book_id === chapter.book_id && aloudState.chapter_id === chapter.chapter_id)} initialMatch={findOpen && !result?.findError && findTarget?.bookId === chapter.book_id && findTarget.chapterId === chapter.chapter_id ? findTarget.match : undefined} onSelect={selectChapter} onPosition={onPosition} /> : scene === "reader" && request ? (
+        {reading ? <LocalReader key={`${chapter.book_id}/${chapter.chapter_id}`} ref={reader} chapter={chapter} settings={settings} overlayOpen={anyModalOrPopoverOpen || findOpen} spokenRange={aloudState.status !== "idle" && aloudState.book_id === chapter.book_id && aloudState.chapter_id === chapter.chapter_id ? aloudState.active_range : undefined} followSpoken={Boolean(aloudState.status === "playing" && settings.read_aloud_follow && !anyModalOrPopoverOpen && aloudState.book_id === chapter.book_id && aloudState.chapter_id === chapter.chapter_id)} initialMatch={findOpen && !result?.findError && findTarget?.bookId === chapter.book_id && findTarget.chapterId === chapter.chapter_id ? findTarget.match : undefined} onSelect={selectChapter} onPosition={onPosition} /> : scene === "reader" && request ? (
           <section className="empty-scene" aria-busy={!chapterError}>
             <h1>{chapterError ? "章节加载失败" : "正在读取章节"}</h1>
             {chapterError && <><p role="alert">{chapterError}</p><Button onClick={() => setRequest({ ...request })}>重试</Button></>}
@@ -698,12 +890,16 @@ export function App() {
               setResult(undefined);
               setFindOpen(false);
               setFindTarget(undefined);
+              const rev = bumpDownloadPoll();
+              void readDownloadTaskState().then((snap) => { if (downloadPollRevision.current === rev) setDownloadState(snap); }).catch(() => {});
               await loadShelf(true);
             }} />
             <RemovalConfirmDialog candidate={removeCandidate} books={books} onCancel={() => setRemoveCandidate(undefined)} beforeWrite={flushBeforeShelfMutation} onRemoved={async (removedId) => {
               setShelfNotice(undefined);
               const wasActiveUnpinned = Boolean(request && !books.find((b) => b.id === request.bookId)?.pinned);
               setRemoveCandidate(undefined);
+              const rev = bumpDownloadPoll();
+              void readDownloadTaskState().then((snap) => { if (downloadPollRevision.current === rev) setDownloadState(snap); }).catch(() => {});
               const nextBooks = await loadShelf(false);
               if (request && (removedId === request.bookId || (removedId === "" && (nextBooks ? !nextBooks.some((b) => b.id === request.bookId) : wasActiveUnpinned)))) {
                 setRequest(undefined);
