@@ -10,7 +10,9 @@ import {
   pickAudioExportFolder,
   startBookAudioExport,
   startChapterAudioExport,
+  startTxtExport,
   suggestedChapterMp3Path,
+  suggestedTxtPath,
 } from "./local-library";
 
 export type Mp3ExportDialogMode = "chapter" | "book" | null;
@@ -30,6 +32,8 @@ type MenuProps = {
   onOpenChapterAudio: () => void;
   onDownloadBookText: () => void;
   onOpenBookAudio: () => void;
+  onOpenChapterTxt: () => void;
+  onOpenBookTxt: () => void;
 };
 
 export function DownloadMenuPopover({
@@ -47,6 +51,8 @@ export function DownloadMenuPopover({
   onOpenChapterAudio,
   onDownloadBookText,
   onOpenBookAudio,
+  onOpenChapterTxt,
+  onOpenBookTxt,
 }: MenuProps) {
   const isLocal = origin === "local";
   return (
@@ -67,6 +73,9 @@ export function DownloadMenuPopover({
             }}
           >
             {isLocal ? "本地正文已可离线阅读" : "下载本章正文"}
+          </Button>
+          <Button variant="ghost" disabled={!writable || !chapterReady || taskRunning} onClick={() => { onOpenChange(false); onOpenChapterTxt(); }}>
+            导出本章 TXT
           </Button>
           {supportedAudio && (
             <Button
@@ -91,6 +100,9 @@ export function DownloadMenuPopover({
           >
             下载整本正文
           </Button>
+          <Button variant="ghost" disabled={!writable || !bookReady || taskRunning} onClick={() => { onOpenChange(false); onOpenBookTxt(); }}>
+            导出整本 TXT
+          </Button>
           {supportedAudio && (
             <Button
               variant="ghost"
@@ -106,6 +118,64 @@ export function DownloadMenuPopover({
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>
+  );
+}
+
+type TxtDialogProps = Pick<DialogProps, "mode" | "onClose" | "returnFocusRef" | "bookId" | "bookTitle" | "chapterId" | "chapterTitle" | "origin" | "defaultDir" | "beforeStart" | "onStarted">;
+
+export function TxtExportDialog({ mode, onClose, returnFocusRef, bookId, bookTitle, chapterId, chapterTitle, origin, defaultDir, beforeStart, onStarted }: TxtDialogProps) {
+  const [target, setTarget] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const inputId = useId();
+  useEffect(() => {
+    if (!mode) return;
+    setTarget(suggestedTxtPath(defaultDir, mode === "chapter" ? chapterTitle : bookTitle));
+    setError(undefined);
+  }, [mode, defaultDir, chapterTitle, bookTitle]);
+
+  async function submit() {
+    if (!mode || busy || !target.trim()) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      await beforeStart?.();
+      const snap = await startTxtExport({ book_id: bookId, chapter_id: mode === "chapter" ? chapterId : null, origin, path: target.trim() });
+      onStarted(snap);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog.Root open={mode !== null} onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="catalog-overlay" />
+        <Dialog.Content className="modal-panel mp3-export-dialog" onCloseAutoFocus={(event) => {
+          if (returnFocusRef?.current) { event.preventDefault(); returnFocusRef.current.focus(); }
+        }}>
+          <Dialog.Title>{mode === "chapter" ? "导出本章 TXT" : "导出整本 TXT"}</Dialog.Title>
+          <Dialog.Description className="bookmark-hint">
+            {mode === "book" && origin !== "local" ? "缺失的章节将联网获取并保留在离线缓存中。" : "导出为 UTF-8 文本文件，不会覆盖已有文件。"}
+          </Dialog.Description>
+          <form className="dialog-stack" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
+            <div className="dialog-field">
+              <label htmlFor={inputId}>TXT 保存路径</label>
+              <input id={inputId} type="text" value={target} disabled={busy} onChange={(event) => setTarget(event.target.value)} />
+              <span className="bookmark-hint">请输入完整的 .txt 文件路径。</span>
+            </div>
+            {error && <p role="alert" className="save-error">{error}</p>}
+            <div className="dialog-actions">
+              <Button type="submit" disabled={busy || !target.trim()}>{busy ? "正在启动…" : "开始导出"}</Button>
+              <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>取消</Button>
+            </div>
+          </form>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }
 
@@ -372,7 +442,7 @@ export function DownloadTaskBar({
       {(task.status === "cancelled" || task.status === "failed") && (
         <div className="download-task-row">
           <span role="alert" className="save-error">
-            {isChapterAudio
+            {isChapterAudio || task.kind === "txt_export"
               ? task.error
               : `${task.error}\n可重新开始任务，继续未完成的章节。`}
           </span>

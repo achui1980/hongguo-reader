@@ -22,6 +22,7 @@ pub enum DownloadTaskKind {
     ChapterAudio,
     BookText,
     BookAudio,
+    TxtExport,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +138,15 @@ pub struct BookTextDownloadRequest {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TextExportRequest {
+    pub book_id: String,
+    pub chapter_id: Option<String>,
+    pub origin: Option<String>,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BookAudioExportRequest {
     pub book_id: String,
     pub origin: Option<String>,
@@ -231,7 +241,15 @@ fn poll_locked(state: &mut JobState) -> DownloadSnapshot {
                                 unit: (*unit).into(),
                                 cancelling: false,
                                 output_path: Some(folder.to_string_lossy().into_owned()),
-                                message: Some(format!("整本听书已导出：{}", folder.display())),
+                                message: Some(format!(
+                                    "{}：{}",
+                                    if *kind == DownloadTaskKind::TxtExport {
+                                        "TXT 已导出"
+                                    } else {
+                                        "整本听书已导出"
+                                    },
+                                    folder.display()
+                                )),
                                 error: None,
                             },
                             Ok(None) => DownloadSnapshot {
@@ -278,7 +296,13 @@ fn poll_locked(state: &mut JobState) -> DownloadSnapshot {
                                     cancelling: false,
                                     output_path: None,
                                     message: None,
-                                    error: Some(err),
+                                    error: Some(
+                                        if is_cancelled && *kind == DownloadTaskKind::TxtExport {
+                                            "任务已取消，未生成 TXT 文件。".into()
+                                        } else {
+                                            err
+                                        },
+                                    ),
                                 }
                             }
                         };
@@ -520,6 +544,14 @@ fn validate_chapter_mp3_path_precheck(
     raw_path: &str,
     canonical_root: &Path,
 ) -> Result<PathBuf, String> {
+    validate_export_file_precheck(raw_path, canonical_root, "mp3")
+}
+
+fn validate_export_file_precheck(
+    raw_path: &str,
+    canonical_root: &Path,
+    extension: &str,
+) -> Result<PathBuf, String> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err("请输入保存路径".into());
@@ -530,9 +562,9 @@ fn validate_chapter_mp3_path_precheck(
     let mut candidate = PathBuf::from(trimmed);
     if !candidate
         .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
     {
-        candidate.as_mut_os_string().push(".mp3");
+        candidate.as_mut_os_string().push(format!(".{extension}"));
     }
     let valid_stem = candidate
         .file_stem()
@@ -1031,6 +1063,116 @@ impl PreviewLibrary {
             })
     }
 
+    pub fn start_txt_export(&self, req: TextExportRequest) -> Result<DownloadSnapshot, String> {
+        let root = self.canonical_library_root()?;
+        let origin = self.resolve_download_origin(&req.book_id, req.origin.as_deref())?;
+        let projected = validate_export_file_precheck(&req.path, &root, "txt")?;
+        let (ticket, cancelled) = self.downloads.begin_prepare(
+            DownloadTaskKind::TxtExport,
+            req.book_id.clone(),
+            String::new(),
+            req.chapter_id.clone(),
+            None,
+            None,
+            "章",
+        )?;
+        let prepared = (|| -> Result<(BookDownload, Option<PathBuf>, PathBuf), String> {
+            let (input, cache) = match origin.as_str() {
+                "local" => {
+                    let input = self.with_local_book(&req.book_id, |saved, parsed| {
+                        let chapters: Vec<_> = parsed
+                            .chapters
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, chapter)| {
+                                req.chapter_id
+                                    .as_ref()
+                                    .is_none_or(|id| id == &chapter.item_id)
+                            })
+                            .map(|(index, ch)| ChapterItem {
+                                item_id: ch.item_id.clone(),
+                                title: ch.title.clone(),
+                                chapter_index: index as u32,
+                            })
+                            .collect();
+                        if chapters.is_empty() {
+                            return Err("找不到要导出的章节".into());
+                        }
+                        let bodies = parsed
+                            .chapters
+                            .iter()
+                            .filter(|ch| req.chapter_id.as_ref().is_none_or(|id| id == &ch.item_id))
+                            .map(|ch| (ch.item_id.clone(), ch.text.clone()))
+                            .collect();
+                        Ok(BookDownload {
+                            book: saved.book.clone(),
+                            chapters,
+                            source: ChapterSource::Local(bodies),
+                        })
+                    })?;
+                    (input, None)
+                }
+                "hongguo" => {
+                    let (book, mut chapters, text) = self.online_book_for_download(
+                        &req.book_id,
+                        req.chapter_id.as_deref(),
+                        false,
+                    )?;
+                    if let Some(id) = &req.chapter_id {
+                        chapters.retain(|chapter| &chapter.item_id == id);
+                        let text = text.ok_or("本章没有可导出的正文")?;
+                        let bodies = HashMap::from([(id.clone(), text)]);
+                        (
+                            BookDownload {
+                                book,
+                                chapters,
+                                source: ChapterSource::Local(bodies),
+                            },
+                            None,
+                        )
+                    } else {
+                        if chapters.is_empty() {
+                            return Err("当前书籍目录为空".into());
+                        }
+                        (
+                            BookDownload {
+                                book,
+                                chapters,
+                                source: ChapterSource::Online(self.online_downloads_sender()?),
+                            },
+                            Some(root.join("reader-cache.sqlite")),
+                        )
+                    }
+                }
+                _ => return Err("未知的书籍来源".into()),
+            };
+            if cancelled.load(Ordering::Acquire) {
+                return Err("任务已取消".into());
+            }
+            let path = materialize_chapter_mp3_path(&projected, &root)?;
+            Ok((input, cache, path))
+        })();
+        let (input, cache, path) = match prepared {
+            Ok(value) => value,
+            Err(error) => {
+                self.downloads.abort_prepare(ticket);
+                return Err(error);
+            }
+        };
+        let title = input.book.title.clone();
+        let chapter_title = req
+            .chapter_id
+            .as_ref()
+            .and_then(|_| input.chapters.first().map(|ch| ch.title.clone()));
+        let total = input.chapters.len();
+        self.downloads
+            .finish_prepare(ticket, title, chapter_title, total, move || {
+                let job =
+                    book_download::Job::start(input, Destination::ExportText { path, cache })?;
+                Ok(ActiveHandle::Book(job))
+            })
+    }
+
     pub fn start_book_audio_export(
         &self,
         req: BookAudioExportRequest,
@@ -1224,7 +1366,7 @@ fn pick_folder_macos() -> Result<Option<String>, String> {
     let output = std::process::Command::new("/usr/bin/osascript")
         .args([
             "-e",
-            "POSIX path of (choose folder with prompt \"选择整本听书 MP3 保存目录\")",
+            "POSIX path of (choose folder with prompt \"选择导出目录\")",
         ])
         .output()
         .map_err(|_| "无法调用系统文件夹选择器".to_owned())?;
@@ -1282,6 +1424,17 @@ pub async fn start_book_text_download(
 ) -> Result<DownloadSnapshot, String> {
     let library = state.inner().clone()?;
     tauri::async_runtime::spawn_blocking(move || library.start_book_text_download(request))
+        .await
+        .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+pub async fn start_txt_export(
+    state: tauri::State<'_, Result<Arc<PreviewLibrary>, String>>,
+    request: TextExportRequest,
+) -> Result<DownloadSnapshot, String> {
+    let library = state.inner().clone()?;
+    tauri::async_runtime::spawn_blocking(move || library.start_txt_export(request))
         .await
         .map_err(|err| err.to_string())?
 }
@@ -1435,6 +1588,141 @@ mod tests {
             &[("10", "起风第一段。\n起风第二段。")],
         );
         (dir, local_id, preview)
+    }
+
+    #[test]
+    fn txt_exports_local_book_and_single_chapter_without_overwriting() {
+        let (_dir, id, preview) = seed_local_and_online();
+        let out = tempfile::tempdir().unwrap();
+        let book_path = out.path().join("book.txt");
+        preview
+            .start_txt_export(TextExportRequest {
+                book_id: id.clone(),
+                chapter_id: None,
+                origin: Some("local".into()),
+                path: book_path.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        wait_until(|| preview.download_task_state().unwrap().status != DownloadStatus::Running);
+        assert_eq!(
+            preview.download_task_state().unwrap().status,
+            DownloadStatus::Finished
+        );
+        let book = std::fs::read_to_string(&book_path).unwrap();
+        assert!(book.contains("第一段正文"));
+        assert!(book.contains("夜航第二段"));
+        assert!(
+            preview
+                .start_txt_export(TextExportRequest {
+                    book_id: id.clone(),
+                    chapter_id: None,
+                    origin: Some("local".into()),
+                    path: book_path.to_string_lossy().into_owned(),
+                })
+                .is_err()
+        );
+        let chapter_path = out.path().join("chapter.txt");
+        preview
+            .start_txt_export(TextExportRequest {
+                book_id: id,
+                chapter_id: Some("local-chapter:0".into()),
+                origin: Some("local".into()),
+                path: chapter_path.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        wait_until(|| preview.download_task_state().unwrap().status != DownloadStatus::Running);
+        assert_eq!(
+            preview.download_task_state().unwrap().status,
+            DownloadStatus::Finished
+        );
+        let chapter = std::fs::read_to_string(chapter_path).unwrap();
+        assert!(chapter.contains("第一段正文"));
+        assert!(!chapter.contains("夜航第二段"));
+    }
+
+    #[test]
+    fn txt_export_fetches_missing_online_chapters_and_pins_them() {
+        let (dir, _, preview) = seed_local_and_online();
+        let output = tempfile::tempdir().unwrap();
+        let path = output.path().join("online.txt");
+        let (cmd_tx, _cmd_rx) = mpsc::sync_channel(2);
+        let (_evt_tx, evt_rx) = mpsc::sync_channel(2);
+        let (dl_tx, dl_rx) = mpsc::sync_channel::<DownloadChapter>(1);
+        preview.inject_online_worker_for_test(WorkerHandle::from_channels_with_downloads(
+            cmd_tx,
+            None,
+            Some(dl_tx),
+            evt_rx,
+        ));
+        let server = std::thread::spawn(move || {
+            while let Ok(req) = dl_rx.recv_timeout(Duration::from_secs(2)) {
+                let _ = req.reply.send(Ok(format!("章节{}正文", req.item)));
+            }
+        });
+        preview
+            .start_txt_export(TextExportRequest {
+                book_id: "100".into(),
+                chapter_id: None,
+                origin: Some("hongguo".into()),
+                path: path.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        wait_until(|| preview.download_task_state().unwrap().status != DownloadStatus::Running);
+        assert_eq!(
+            preview.download_task_state().unwrap().status,
+            DownloadStatus::Finished
+        );
+        let text = std::fs::read_to_string(path).unwrap();
+        for id in ["10", "11", "12"] {
+            assert!(text.contains(&format!("章节{id}正文")));
+        }
+        let db = rusqlite::Connection::open(dir.path().join("reader-cache.sqlite")).unwrap();
+        let count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM offline_v1 WHERE item <> ''",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 3);
+        drop(preview);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cancelled_txt_export_reports_no_output_without_claiming_saved_chapters() {
+        let (_dir, _, preview) = seed_local_and_online();
+        let output = tempfile::tempdir().unwrap();
+        let path = output.path().join("cancel.txt");
+        let (cmd_tx, _cmd_rx) = mpsc::sync_channel(2);
+        let (_evt_tx, evt_rx) = mpsc::sync_channel(2);
+        let (dl_tx, dl_rx) = mpsc::sync_channel::<DownloadChapter>(1);
+        preview.inject_online_worker_for_test(WorkerHandle::from_channels_with_downloads(
+            cmd_tx,
+            None,
+            Some(dl_tx),
+            evt_rx,
+        ));
+        preview
+            .start_txt_export(TextExportRequest {
+                book_id: "100".into(),
+                chapter_id: None,
+                origin: Some("hongguo".into()),
+                path: path.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        let request = dl_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        preview.download_task_cancel().unwrap();
+        wait_until(|| preview.download_task_state().unwrap().status != DownloadStatus::Running);
+        let result = preview.download_task_state().unwrap();
+        assert_eq!(result.status, DownloadStatus::Cancelled);
+        assert_eq!(
+            result.error.as_deref(),
+            Some("任务已取消，未生成 TXT 文件。")
+        );
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 0);
+        drop(request);
     }
 
     #[test]
@@ -2110,7 +2398,10 @@ mod tests {
             chapter_id: "30".into(),
             origin: Some("hongguo".into()),
         });
-        assert!(sqlite_err.is_err(), "directory at sqlite path must fail offline save");
+        assert!(
+            sqlite_err.is_err(),
+            "directory at sqlite path must fail offline save"
+        );
         let after_bytes = std::fs::read(dir.path().join("library.json")).unwrap();
         assert_eq!(
             before_bytes, after_bytes,

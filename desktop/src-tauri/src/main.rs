@@ -9,6 +9,7 @@ mod downloads_bridge;
 mod find;
 mod heatmap_bridge;
 mod local_reader;
+mod management;
 mod online_reader;
 mod preview_store;
 mod read_aloud_bridge;
@@ -70,6 +71,8 @@ fn main() {
             local_reader::local_chapter,
             local_reader::save_local_position,
             local_reader::save_reading_settings,
+            management::reading_storage_usage,
+            management::set_export_directory,
             heatmap_bridge::set_chapter_read,
             heatmap_bridge::ai_settings_get,
             heatmap_bridge::ai_settings_save,
@@ -119,6 +122,7 @@ fn main() {
             downloads_bridge::download_offline_chapter,
             downloads_bridge::start_chapter_audio_export,
             downloads_bridge::start_book_text_download,
+            downloads_bridge::start_txt_export,
             downloads_bridge::start_book_audio_export,
             downloads_bridge::download_task_cancel,
             downloads_bridge::download_task_dismiss,

@@ -3,13 +3,15 @@
 import json
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 
 from package_read_aloud import package_read_aloud
+from package_java import package_java
 
 
-def build_tauri(root: Path, bundles: str, release: bool, include_read_aloud: bool = True) -> Path:
+def build_tauri(root: Path, bundles: str, release: bool, include_read_aloud: bool = True, include_java_runtime: bool = True) -> Path:
     desktop = root / "desktop"
     tauri = desktop / "src-tauri"
     profile = "release" if release else "debug"
@@ -26,6 +28,7 @@ def build_tauri(root: Path, bundles: str, release: bool, include_read_aloud: boo
 
     resources.mkdir(parents=True)
     try:
+        package_java(root, resources, include_runtime=include_java_runtime)
         suffix = ".exe" if sys.platform == "win32" else ""
         shutil.copy2(
             root / f"target/{profile}/hongguo-reader-demo{suffix}",
@@ -47,6 +50,11 @@ def build_tauri(root: Path, bundles: str, release: bool, include_read_aloud: boo
                 destination = relative
             source_path = Path("target/qidu-package-resources") / relative
             mappings[source_path.as_posix()] = destination.as_posix()
+            previous = tauri / "target" / profile / destination
+            if previous.is_symlink():
+                raise RuntimeError(f"refusing to overwrite symlinked package resource: {previous}")
+            if previous.is_file():
+                previous.chmod(previous.stat().st_mode | stat.S_IWRITE)
         command = ["npm", "run", "tauri", "--", "build", "--bundles", bundles]
         if not release:
             command.append("--debug")

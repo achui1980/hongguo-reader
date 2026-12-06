@@ -62,6 +62,12 @@ pub struct Settings {
     pub line_height: f32,
     pub text_width: f32,
     pub paragraph_gap: f32,
+    pub reading_theme: String,
+    pub reading_font: String,
+    pub reading_align: String,
+    pub reading_indent: bool,
+    pub reading_brightness: u8,
+    pub export_directory: String,
     pub auto_load_lists: bool,
     pub auto_next_chapter: bool,
     pub shelf_sort: u8,
@@ -78,6 +84,12 @@ impl Default for Settings {
             line_height: 1.8,
             text_width: 720.0,
             paragraph_gap: 12.0,
+            reading_theme: "paper".into(),
+            reading_font: "serif".into(),
+            reading_align: "left".into(),
+            reading_indent: false,
+            reading_brightness: 100,
+            export_directory: String::new(),
             auto_load_lists: true,
             auto_next_chapter: true,
             shelf_sort: 0,
@@ -215,6 +227,28 @@ impl Library {
         } else {
             21.0
         };
+        for (value, allowed, default) in [
+            (
+                &mut library.settings.reading_theme,
+                &["paper", "green", "sepia"][..],
+                "paper",
+            ),
+            (
+                &mut library.settings.reading_font,
+                &["serif", "sans", "kai"][..],
+                "serif",
+            ),
+            (
+                &mut library.settings.reading_align,
+                &["left", "justify"][..],
+                "left",
+            ),
+        ] {
+            if !allowed.contains(&value.as_str()) {
+                *value = default.into();
+            }
+        }
+        library.settings.reading_brightness = library.settings.reading_brightness.clamp(50, 100);
         for book in &mut library.books {
             for p in book.position.iter_mut().chain(book.bookmarks.iter_mut()) {
                 if !p.scroll.is_finite() || p.scroll < 0.0 {

@@ -19,6 +19,9 @@ use serde::{
     de::{self, MapAccess, Visitor},
 };
 
+#[path = "signer_resources.rs"]
+mod resources;
+
 pub type Result<T> = std::result::Result<T, SignerError>;
 
 /// No Debug implementation: arguments/environment may contain runtime secrets.
@@ -241,7 +244,9 @@ fn read_line(reader: &mut impl BufRead, limit: usize) -> Result<Vec<u8>> {
 impl Signer {
     /// Starts the process. The wire protocol has no ready frame: initialization
     /// is confirmed only by the first correlated sign response, under its deadline.
-    pub fn start(config: SignerConfig) -> Result<Signer> {
+    pub fn start(mut config: SignerConfig) -> Result<Signer> {
+        let executable = std::env::current_exe().map_err(|_| SignerError::Config)?;
+        resources::apply(&mut config, &executable)?;
         if config.request_timeout.is_zero()
             || config.max_request_bytes == 0
             || config.max_response_bytes == 0

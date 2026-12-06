@@ -349,7 +349,7 @@ export function LocalReader({ chapter, settings, overlayOpen = false, spokenRang
         <p className="eyebrow">{chapter.book_title} / 第 {index + 1} 章</p>
         <h1 ref={heading} tabIndex={-1}>{title}</h1>
       </header>
-      <div className="chapter-text local-text" ref={text} style={{ fontSize: settings.font_size, lineHeight: settings.line_height }}>
+      <div className="chapter-text local-text" ref={text} data-font={settings.reading_font} data-indent={settings.reading_indent} style={{ fontSize: settings.font_size, lineHeight: settings.line_height, textAlign: settings.reading_align }}>
         {chapter.chapter_text.split("\n").map((line, number) => (
           <p key={number} style={{ marginTop: number ? settings.paragraph_gap : 0 }}>{line || <br />}</p>
         ))}

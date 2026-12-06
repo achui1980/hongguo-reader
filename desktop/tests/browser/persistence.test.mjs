@@ -409,6 +409,12 @@ async function fixture(writable = true) {
         if (command === "plugin:event|unlisten") return;
         if (command === "plugin:window|destroy") { window.destroyed = true; return; }
         if (command === "local_shelf") return structuredClone(window.fixture);
+        if (command === "reading_storage_usage") return { cache_bytes: 4096, offline_bytes: 8192 };
+        if (command === "set_export_directory") {
+          window.fixture.settings.export_directory = args.directory;
+          localStorage.setItem("fixture", JSON.stringify(window.fixture));
+          return args.directory;
+        }
         if (command === "ai_settings_get") return {
           ...(window.fixture.ai_config || { base_url: "", model: "", api_key: "" }),
           configured: Boolean(window.fixture.ai_config?.base_url && window.fixture.ai_config?.model),
@@ -779,6 +785,11 @@ async function fixture(writable = true) {
         if (command === "download_task_state") {
           return structuredClone(window.downloadTaskState);
         }
+        if (command === "start_txt_export") {
+          if (window.failTxtExport) throw new Error("文件已存在，请换一个文件名");
+          window.downloadTaskState = { ...window.downloadTaskState, status: window.runningTxtExport ? "running" : "finished", kind: "txt_export", message: "TXT 已导出", output_path: args.request.path, total: 2, done: window.runningTxtExport ? 1 : 2 };
+          return structuredClone(window.downloadTaskState);
+        }
         if (command === "download_offline_chapter") {
           const run = () => {
             const { book_id, chapter_id, origin } = args.request;
@@ -882,7 +893,7 @@ async function fixture(writable = true) {
                 status: "cancelled",
                 cancelling: false,
                 output_path: undefined,
-                error: window.downloadTaskState.kind === "chapter_audio" ? "已取消导出" : "任务已取消，已完成的章节已保留。",
+                error: window.downloadTaskState.kind === "txt_export" ? "任务已取消，未生成 TXT 文件。" : window.downloadTaskState.kind === "chapter_audio" ? "已取消导出" : "任务已取消，已完成的章节已保留。",
               };
             }
           }
@@ -1364,6 +1375,107 @@ test("find highlights follow heading-only resize and Escape closes from a jumped
     await page.getByRole("heading", { name: "第二章 渡口", exact: true }).waitFor();
     await page.keyboard.press("Escape");
     await input.waitFor({ state: "hidden" });
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("TXT export offers chapter and whole book with editable default paths", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await openBook(page);
+    await page.getByRole("button", { name: "下载", exact: true }).click();
+    await page.getByRole("button", { name: "导出本章 TXT" }).click();
+    const dialog = page.getByRole("dialog", { name: "导出本章 TXT" });
+    const path = dialog.getByLabel("TXT 保存路径");
+    assert.match(await path.inputValue(), /第一章 起点\.txt$/);
+    await path.fill("/tmp/one.txt");
+    await dialog.getByRole("button", { name: "开始导出" }).click();
+    await page.getByText("TXT 已导出", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => calls.find(c => c.command === "start_txt_export").args.request.chapter_id), "local-chapter:0");
+    await page.getByRole("button", { name: "下载", exact: true }).click();
+    await page.getByRole("button", { name: "导出整本 TXT" }).click();
+    const bookDialog = page.getByRole("dialog", { name: "导出整本 TXT" });
+    assert.match(await bookDialog.getByLabel("TXT 保存路径").inputValue(), /测试手记\.txt$/);
+    await bookDialog.getByRole("button", { name: "开始导出" }).click();
+    await page.waitForFunction(() => calls.filter(c => c.command === "start_txt_export").length === 2);
+    assert.equal(await page.evaluate(() => calls.filter(c => c.command === "start_txt_export")[1].args.request.chapter_id), null);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("TXT export displays start errors and running cancellation", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await openBook(page);
+    await page.evaluate(() => { window.failTxtExport = true; });
+    await page.getByRole("button", { name: "下载", exact: true }).click();
+    await page.getByRole("button", { name: "导出整本 TXT" }).click();
+    const dialog = page.getByRole("dialog", { name: "导出整本 TXT" });
+    await dialog.getByRole("button", { name: "开始导出" }).click();
+    await dialog.getByRole("alert").getByText("文件已存在，请换一个文件名").waitFor();
+    await page.evaluate(() => { window.failTxtExport = false; window.runningTxtExport = true; });
+    await dialog.getByRole("button", { name: "开始导出" }).click();
+    await page.getByText("1 / 2 章", { exact: false }).waitFor();
+    await page.getByRole("button", { name: "取消任务" }).click();
+    await page.getByRole("alert").getByText("任务已取消，未生成 TXT 文件。").waitFor();
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("application management shows storage, saves export directory and opens existing tools", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await page.getByRole("button", { name: "应用管理" }).click();
+    const dialog = page.getByRole("dialog", { name: "应用管理" });
+    await dialog.getByText("临时阅读缓存：4.0 KiB").waitFor();
+    await dialog.getByText("离线正文：8.0 KiB").waitFor();
+    await dialog.getByLabel("默认导出目录").fill("/tmp/qidu-export");
+    await dialog.getByRole("button", { name: "保存目录" }).click();
+    await dialog.getByText("导出目录已保存").waitFor();
+    await page.reload();
+    await page.getByRole("button", { name: "应用管理" }).click();
+    assert.equal(await dialog.getByLabel("默认导出目录").inputValue(), "/tmp/qidu-export");
+    await dialog.getByRole("button", { name: "关闭应用管理" }).click();
+    await openBook(page);
+    await page.getByRole("button", { name: "下载", exact: true }).click();
+    await page.getByRole("button", { name: "导出本章听书 MP3" }).click();
+    assert.match(await page.getByLabel("保存到（完整路径）").inputValue(), /^\/tmp\/qidu-export\//);
+    await page.getByRole("button", { name: "取消", exact: true }).click();
+    await page.getByRole("button", { name: "下载", exact: true }).click();
+    await page.getByRole("button", { name: "导出本章 TXT" }).click();
+    assert.match(await page.getByLabel("TXT 保存路径").inputValue(), /^\/tmp\/qidu-export\//);
+    await page.getByRole("button", { name: "取消", exact: true }).click();
+    await page.getByRole("button", { name: "收藏", exact: true }).click();
+    await page.getByRole("button", { name: "应用管理" }).click();
+    await dialog.getByRole("button", { name: "备份与恢复" }).click();
+    await page.getByRole("dialog", { name: "备份与恢复" }).waitFor();
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("reading appearance applies immediately and survives reload", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await openBook(page);
+    await page.getByRole("button", { name: "排版" }).click();
+    await page.getByLabel("阅读主题").selectOption("green");
+    await page.getByLabel("阅读字体").selectOption("sans");
+    await page.getByLabel("正文对齐").selectOption("justify");
+    await page.getByLabel("首行缩进").check();
+    await page.getByRole("slider", { name: "阅读亮度" }).fill("70");
+    assert.equal(await page.locator(".workspace").getAttribute("data-reading-theme"), "green");
+    assert.equal(await page.locator(".local-text").evaluate(el => getComputedStyle(el).textAlign), "justify");
+    assert.match(await page.locator(".local-text").evaluate(el => getComputedStyle(el).fontFamily), /PingFang SC/);
+    assert.equal(await page.locator(".local-text p").first().evaluate(el => parseFloat(getComputedStyle(el).textIndent) / parseFloat(getComputedStyle(el).fontSize)), 2);
+    await page.waitForFunction(() => fixture.settings.reading_brightness === 70);
+    await page.reload();
+    await openBook(page);
+    assert.equal(await page.locator(".workspace").getAttribute("data-reading-theme"), "green");
+    assert.equal(await page.locator(".local-text").evaluate(el => getComputedStyle(el).textAlign), "justify");
+    assert.equal(await page.locator(".workspace").evaluate(el => getComputedStyle(el).filter), "brightness(0.7)");
+    const lightColor = await page.locator(".workspace").evaluate(el => getComputedStyle(el).backgroundColor);
+    await page.getByRole("button", { name: "夜间模式" }).click();
+    assert.notEqual(await page.locator(".workspace").evaluate(el => getComputedStyle(el).backgroundColor), lightColor);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
@@ -2424,6 +2536,7 @@ test("reader more menu opens About with privacy and shortcut details and restore
     await page.getByRole("button", { name: "关于栖读", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "关于栖读" });
     await dialog.waitFor();
+    await dialog.getByText("版本：0.3.0", { exact: true }).waitFor();
     await dialog.getByText(/隐私/).waitFor();
     await dialog.getByText(/快捷键/).waitFor();
     await page.keyboard.press("Escape");

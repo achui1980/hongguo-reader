@@ -6,9 +6,10 @@ import { Dialog, Popover } from "radix-ui";
 import { Button } from "./components/ui/button";
 import { LocalReader, type ReaderHandle } from "./LocalReader";
 import { ReaderAloud } from "./ReaderAloud";
-import { DownloadMenuPopover, DownloadTaskBar, Mp3ExportDialog, type Mp3ExportDialogMode } from "./ReaderDownloads";
+import { DownloadMenuPopover, DownloadTaskBar, Mp3ExportDialog, TxtExportDialog, type Mp3ExportDialogMode } from "./ReaderDownloads";
 import { ReaderFind } from "./ReaderFind";
 import { ReaderAuxDialogs } from "./ReaderAuxDialogs";
+import { ApplicationManagement } from "./ApplicationManagement";
 import { matchStillValid, type TextMatch } from "./text-find";
 import { HongguoDiscover } from "./HongguoDiscover";
 import { Bookmarks } from "./Bookmarks";
@@ -40,6 +41,7 @@ export function App() {
   const [importOpen, setImportOpen] = useState(false);
   const [sourceOpen, setSourceOpen] = useState(false);
   const [backupOpen, setBackupOpen] = useState(false);
+  const [managementOpen, setManagementOpen] = useState(false);
   const [weeklyReportOpen, setWeeklyReportOpen] = useState(false);
   const weeklyReportButton = useRef<HTMLButtonElement>(null);
   const [windowFocused, setWindowFocused] = useState(() =>
@@ -80,6 +82,7 @@ export function App() {
   const aloudTarget = useRef<{ bookId: string; chapterId: string } | undefined>(undefined);
   const [downloadMenuOpen, setDownloadMenuOpen] = useState(false);
   const [mp3ExportMode, setMp3ExportMode] = useState<Mp3ExportDialogMode>(null);
+  const [txtExportMode, setTxtExportMode] = useState<Mp3ExportDialogMode>(null);
   const [savingChapterText, setSavingChapterText] = useState(false);
   const [startingBookText, setStartingBookText] = useState(false);
   const startingBookTextRef = useRef(false);
@@ -512,7 +515,7 @@ export function App() {
 
   function closeFind() { setFindOpen(false); setFindTarget(undefined); reader.current?.locate(undefined); findButton.current?.focus(); }
 
-  const anyModalOrPopoverOpen = catalogOpen || layoutOpen || bookmarksOpen || downloadMenuOpen || mp3ExportMode !== null || weeklyReportOpen || auxOverlayOpen;
+  const anyModalOrPopoverOpen = catalogOpen || layoutOpen || bookmarksOpen || downloadMenuOpen || mp3ExportMode !== null || txtExportMode !== null || weeklyReportOpen || auxOverlayOpen;
 
   useEffect(() => {
     if (scene !== "reader") {
@@ -523,6 +526,7 @@ export function App() {
       setLayoutOpen(false);
       setDownloadMenuOpen(false);
       setMp3ExportMode(null);
+      setTxtExportMode(null);
       setChapterDownloadNotice(undefined);
       return;
     }
@@ -535,6 +539,7 @@ export function App() {
         setLayoutOpen(false);
         setDownloadMenuOpen(false);
         setMp3ExportMode(null);
+        setTxtExportMode(null);
         setFocusMode((value) => !value);
       }
     };
@@ -648,6 +653,29 @@ export function App() {
     <Popover.Root open={layoutOpen} onOpenChange={setLayoutOpen}>
       <Popover.Trigger asChild><Button aria-label="排版" title="排版" size="icon" variant="ghost"><Type /></Button></Popover.Trigger>
       <Popover.Portal><Popover.Content className="layout-panel" align="end" sideOffset={10}>
+        <label>阅读主题
+          <select aria-label="阅读主题" value={settings.reading_theme} onChange={(event) => changeSettings({ ...settings, reading_theme: event.target.value as ReadingSettings["reading_theme"] })}>
+            <option value="paper">纸白</option><option value="green">护眼绿</option><option value="sepia">暖纸</option>
+          </select>
+        </label>
+        <p className="layout-hint">夜间模式开启时使用夜间配色；字体随系统可用情况回退。</p>
+        <label>阅读字体
+          <select aria-label="阅读字体" value={settings.reading_font} onChange={(event) => changeSettings({ ...settings, reading_font: event.target.value as ReadingSettings["reading_font"] })}>
+            <option value="serif">宋体</option><option value="sans">黑体</option><option value="kai">楷体</option>
+          </select>
+        </label>
+        <label>正文对齐
+          <select aria-label="正文对齐" value={settings.reading_align} onChange={(event) => changeSettings({ ...settings, reading_align: event.target.value as ReadingSettings["reading_align"] })}>
+            <option value="left">左对齐</option><option value="justify">两端对齐</option>
+          </select>
+        </label>
+        <label className="layout-checkbox">
+          <input aria-label="首行缩进" type="checkbox" checked={settings.reading_indent} onChange={(event) => changeSettings({ ...settings, reading_indent: event.target.checked })} />
+          首行缩进
+        </label>
+        <label>阅读亮度 <output>{settings.reading_brightness}%</output>
+          <input aria-label="阅读亮度" type="range" min="50" max="100" value={settings.reading_brightness} onChange={(event) => changeSettings({ ...settings, reading_brightness: event.target.valueAsNumber })} />
+        </label>
         <label>字号 <output>{settings.font_size}px</output>
           <input aria-label="字号" type="range" min="16" max="28" value={settings.font_size} onChange={(event) => changeSettings({ ...settings, font_size: event.target.valueAsNumber })} />
         </label>
@@ -730,6 +758,8 @@ export function App() {
               onOpenChapterAudio={() => setMp3ExportMode("chapter")}
               onDownloadBookText={() => void handleStartBookTextDownload(chapter)}
               onOpenBookAudio={() => setMp3ExportMode("book")}
+              onOpenChapterTxt={() => setTxtExportMode("chapter")}
+              onOpenBookTxt={() => setTxtExportMode("book")}
             />
             <ReaderAuxDialogs
               bookId={chapter.book_id}
@@ -756,7 +786,7 @@ export function App() {
               </Dialog.Portal>
             </Dialog.Root>
             {layoutControl}
-            <Button aria-label="专注阅读" title="专注阅读 (F11)" size="icon" variant="ghost" onClick={() => { setCatalogOpen(false); setBookmarksOpen(false); setLayoutOpen(false); setDownloadMenuOpen(false); setMp3ExportMode(null); setFocusMode(true); }}><Maximize2 /></Button>
+            <Button aria-label="专注阅读" title="专注阅读 (F11)" size="icon" variant="ghost" onClick={() => { setCatalogOpen(false); setBookmarksOpen(false); setLayoutOpen(false); setDownloadMenuOpen(false); setMp3ExportMode(null); setTxtExportMode(null); setFocusMode(true); }}><Maximize2 /></Button>
           </>}
           <Button aria-label="夜间模式" aria-pressed={night} size="icon" variant="ghost" onClick={() => changeSettings({ ...settings, night: !night })}>
             {night ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
@@ -836,6 +866,21 @@ export function App() {
         />
       )}
       {reading && (
+        <TxtExportDialog
+          mode={txtExportMode}
+          onClose={() => setTxtExportMode(null)}
+          returnFocusRef={downloadButton}
+          bookId={chapter.book_id}
+          bookTitle={chapter.book_title}
+          chapterId={chapter.chapter_id}
+          chapterTitle={chapter.catalog.find((c) => c.id === chapter.chapter_id)?.title ?? chapter.book_title}
+          origin={chapter.origin ?? request?.origin ?? "local"}
+          defaultDir={settings.export_directory || downloadState.default_download_dir}
+          beforeStart={async () => { flushSettings(); await saves.flush(); }}
+          onStarted={(snap) => { bumpDownloadPoll(); setChapterDownloadNotice(undefined); setDownloadState(snap); }}
+        />
+      )}
+      {reading && (
         <Mp3ExportDialog
           mode={mp3ExportMode}
           onClose={() => { setMp3ExportMode(null); downloadButton.current?.focus(); }}
@@ -846,7 +891,7 @@ export function App() {
           chapterTitle={chapter.catalog.find((c) => c.id === chapter.chapter_id)?.title ?? chapter.book_title}
           chapterCount={chapter.catalog.length}
           origin={chapter.origin ?? request?.origin ?? "local"}
-          defaultDir={downloadState.default_download_dir}
+          defaultDir={settings.export_directory || downloadState.default_download_dir}
           voices={aloudVoices}
           defaultVoice={settings.read_aloud_voice}
           beforeStart={async () => {
@@ -862,7 +907,7 @@ export function App() {
       )}
       </header>
 
-      <main className="workspace" ref={workspaceRef}>
+      <main className="workspace" ref={workspaceRef} data-reading-theme={reading ? settings.reading_theme : undefined} style={reading && settings.reading_brightness < 100 ? { filter: `brightness(${settings.reading_brightness / 100})` } : undefined}>
         {reading && readStateError && <p role="alert" className="reader-state-error">{readStateError}</p>}
         {reading ? <LocalReader key={`${chapter.book_id}/${chapter.chapter_id}`} ref={reader} chapter={chapter} settings={settings} overlayOpen={anyModalOrPopoverOpen || findOpen} spokenRange={aloudState.status !== "idle" && aloudState.book_id === chapter.book_id && aloudState.chapter_id === chapter.chapter_id ? aloudState.active_range : undefined} followSpoken={Boolean(aloudState.status === "playing" && settings.read_aloud_follow && !anyModalOrPopoverOpen && aloudState.book_id === chapter.book_id && aloudState.chapter_id === chapter.chapter_id)} initialMatch={findOpen && !result?.findError && findTarget?.bookId === chapter.book_id && findTarget.chapterId === chapter.chapter_id ? findTarget.match : undefined} onSelect={selectChapter} onPosition={onPosition} onHumanScroll={() => {
           if (isTauri() && writable && windowFocused) {
@@ -908,6 +953,7 @@ export function App() {
             {cacheState.error && <div><p role="alert">{cacheState.error}</p><Button onClick={() => void clearCache(true)}>重试清除缓存</Button></div>}
             {writable && (
               <div className="shelf-tools">
+                <Button variant="ghost" onClick={() => setManagementOpen(true)}>应用管理</Button>
                 <Button ref={weeklyReportButton} variant="ghost" onClick={() => setWeeklyReportOpen(true)}>阅读周报</Button>
                 <Button variant="ghost" onClick={() => setImportOpen(true)}>导入书籍…</Button>
                 <Button variant="ghost" onClick={() => setSourceOpen(true)}>书源管理…</Button>
@@ -991,6 +1037,7 @@ export function App() {
               setScene("reader");
             }} />
             <SourceConfigDialog open={sourceOpen} currentName={hongguoName} onOpenChange={setSourceOpen} beforeWrite={flushBeforeShelfMutation} onSaved={async () => { setShelfNotice(undefined); await loadShelf(false); }} />
+            <ApplicationManagement open={managementOpen} onOpenChange={setManagementOpen} directory={settings.export_directory} defaultDirectory={downloadState.default_download_dir} beforeWrite={flushBeforeShelfMutation} onDirectorySaved={(directory) => setSettings((current) => ({ ...current, export_directory: directory }))} onBackup={() => { setManagementOpen(false); setBackupOpen(true); }} onClear={() => { setManagementOpen(false); void clearCache(); }} />
             <BackupRestoreDialog open={backupOpen} defaultPath={defaultBackupPath} onOpenChange={setBackupOpen} beforeWrite={flushBeforeShelfMutation} onRestored={async () => {
               setShelfNotice(undefined);
               setRequest(undefined);

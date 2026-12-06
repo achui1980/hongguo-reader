@@ -1916,6 +1916,11 @@ mod tests {
                 shelf_sort: None,
                 read_aloud_voice: None,
                 read_aloud_follow: None,
+                reading_theme: None,
+                reading_font: None,
+                reading_align: None,
+                reading_indent: None,
+                reading_brightness: None,
             })
             .expect("preload preference must persist");
         assert!(!preview.shelf().unwrap().settings.preload);

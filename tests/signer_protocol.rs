@@ -281,7 +281,7 @@ fn timeout_kills_descendants_holding_inherited_pipes() {
 /// Offline signing only; all native resources and writable state are isolated.
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "requires an external runtime.json and a locally installed SDKMAN JDK"]
+#[ignore = "requires external runtime.json; optional QIDU_SIGNER_PROBE_JAVA/JAR or staged QIDU_SIGNER_PROBE_BUNDLED"]
 fn real_java_native_signer_runs_with_finder_environment() {
     let runtime =
         std::env::var_os("QIDU_SIGNER_PROBE_RUNTIME").expect("external runtime config required");
@@ -291,6 +291,7 @@ fn real_java_native_signer_runs_with_finder_environment() {
     let isolated = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir_in(isolated.path()).unwrap();
     let mut cfg = SignerConfig {
+        program: std::env::var_os("QIDU_SIGNER_PROBE_JAVA").unwrap_or_else(|| "java".into()),
         request_timeout: Duration::from_secs(60),
         ..SignerConfig::default()
     };
@@ -302,7 +303,16 @@ fn real_java_native_signer_runs_with_finder_environment() {
         "HG_SIGNER_PREFIX_CONSTANT",
         "HG_SIGNER_LICENSE",
     ] {
-        let source = paths.get(key).expect("signer asset not configured");
+        if key == "HG_SIGNER_JAR" && std::env::var_os("QIDU_SIGNER_PROBE_BUNDLED").is_some() {
+            continue;
+        }
+        let jar_override = (key == "HG_SIGNER_JAR")
+            .then(|| std::env::var_os("QIDU_SIGNER_PROBE_JAR").map(std::path::PathBuf::from))
+            .flatten();
+        let source = jar_override
+            .as_ref()
+            .or_else(|| paths.get(key))
+            .expect("signer asset not configured");
         let directory = isolated.path().join(key);
         std::fs::create_dir(&directory).unwrap();
         let copied = directory.join(source.file_name().expect("signer asset filename required"));
@@ -313,8 +323,11 @@ fn real_java_native_signer_runs_with_finder_environment() {
             cfg.env.insert(key.into(), copied.into_os_string());
         }
     }
-    cfg.env
-        .insert("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into());
+    cfg.env.insert(
+        "PATH".into(),
+        std::env::var_os("QIDU_SIGNER_PROBE_PATH")
+            .unwrap_or_else(|| "/usr/bin:/bin:/usr/sbin:/sbin".into()),
+    );
     cfg.env.insert("JAVA_HOME".into(), "".into());
     cfg.env.insert("SDKMAN_DIR".into(), "".into());
     cfg.env

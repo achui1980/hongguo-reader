@@ -824,6 +824,11 @@ mod tests {
                 shelf_sort: Some(0),
                 read_aloud_voice: Some("xiaoxiao".into()),
                 read_aloud_follow: Some(true),
+                reading_theme: None,
+                reading_font: None,
+                reading_align: None,
+                reading_indent: None,
+                reading_brightness: None,
             })
             .unwrap();
         thread::sleep(Duration::from_millis(80));

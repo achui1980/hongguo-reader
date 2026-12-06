@@ -7,6 +7,7 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
+    io::Write,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -15,6 +16,56 @@ use std::{
     },
     time::Duration,
 };
+
+fn export_text(
+    path: &Path,
+    book: &Book,
+    chapters: &[ChapterItem],
+    mut cache: Option<&mut ReaderCache>,
+    cancelled: &AtomicBool,
+    mut load: impl FnMut(&ChapterItem) -> Result<String, String>,
+    mut progress: impl FnMut(usize, usize),
+) -> Result<PathBuf, String> {
+    check_cancelled(cancelled)?;
+    if let Some(db) = cache.as_deref_mut() {
+        db.save_offline_catalog(book, chapters)
+            .map_err(|e| format!("无法保存目录：{e}"))?;
+    }
+    let parent = path.parent().ok_or("无效的导出路径")?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| format!("无法创建临时导出文件：{e}"))?;
+    writeln!(temporary, "{}\n", book.title).map_err(|e| format!("无法写入导出文件：{e}"))?;
+    for (index, chapter) in chapters.iter().enumerate() {
+        check_cancelled(cancelled)?;
+        let cached = cache
+            .as_deref()
+            .and_then(|db| db.chapter(&book.book_id, &chapter.item_id));
+        let text = match cached {
+            Some(text) => text,
+            None => load(chapter).map_err(|e| format!("{}：{e}", chapter.title))?,
+        };
+        check_cancelled(cancelled)?;
+        if text.trim().is_empty() {
+            return Err(format!("{}：正文为空", chapter.title));
+        }
+        if let Some(db) = cache.as_deref_mut() {
+            db.save_offline_body(&book.book_id, &chapter.item_id, &text)
+                .map_err(|e| format!("{}：无法保存正文：{e}", chapter.title))?;
+        }
+        writeln!(temporary, "{}\n\n{}\n", chapter.title, text)
+            .map_err(|e| format!("无法写入导出文件：{e}"))?;
+        progress(index + 1, chapters.len());
+    }
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|e| format!("无法保存导出文件：{e}"))?;
+    check_cancelled(cancelled)?;
+    temporary
+        .persist_noclobber(path)
+        .map_err(|e| format!("无法保存导出文件（可能已存在）：{}", e.error))?;
+    Ok(path.to_path_buf())
+}
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
     if cancelled.load(Ordering::Relaxed) {
@@ -99,8 +150,7 @@ fn download_audio(
         }
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(&folder)
-                .map_err(|err| format!("无法创建目标文件夹：{err}"))?;
+            std::fs::create_dir_all(&folder).map_err(|err| format!("无法创建目标文件夹：{err}"))?;
             let meta = folder
                 .symlink_metadata()
                 .map_err(|err| format!("无法检查目标文件夹：{err}"))?;
@@ -214,6 +264,10 @@ pub struct BookDownload {
 pub enum Destination {
     Text(PathBuf),
     Audio(PathBuf, Voice),
+    ExportText {
+        path: PathBuf,
+        cache: Option<PathBuf>,
+    },
 }
 
 pub enum Event {
@@ -279,6 +333,15 @@ impl Job {
                         )
                         .map(Some)
                     }
+                    Destination::ExportText { path, cache } => cache
+                        .map(|path| {
+                            ReaderCache::open(&path).ok_or_else(|| "无法打开离线存储".to_owned())
+                        })
+                        .transpose()
+                        .and_then(|mut db| {
+                            export_text(&path, &book, &chapters, db.as_mut(), &stop, load, progress)
+                                .map(Some)
+                        }),
                 };
                 let result = if result.is_err() && stop.load(Ordering::Relaxed) {
                     check_cancelled(&stop).map(|()| None)
@@ -314,6 +377,105 @@ mod tests {
         path::Path,
         sync::atomic::{AtomicBool, Ordering},
     };
+
+    #[test]
+    fn txt_export_is_atomic_and_keeps_fetched_chapters_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("book.txt");
+        let mut cache = ReaderCache::open(&dir.path().join("cache.sqlite")).unwrap();
+        let book = Book {
+            book_id: "book".into(),
+            title: "示例".into(),
+            author: "作者".into(),
+        };
+        let chapters = (0..2)
+            .map(|i| ChapterItem {
+                item_id: i.to_string(),
+                title: format!("第{i}章"),
+                chapter_index: i,
+            })
+            .collect::<Vec<_>>();
+        let cancelled = AtomicBool::new(false);
+        let result = super::export_text(
+            &file,
+            &book,
+            &chapters,
+            Some(&mut cache),
+            &cancelled,
+            |chapter| {
+                if chapter.item_id == "1" {
+                    Err("网络错误".into())
+                } else {
+                    Ok("正文".into())
+                }
+            },
+            |_, _| {},
+        );
+        assert!(result.is_err());
+        assert!(!file.exists());
+        assert_eq!(cache.chapter("book", "0").as_deref(), Some("正文"));
+        let result = super::export_text(
+            &file,
+            &book,
+            &chapters,
+            Some(&mut cache),
+            &cancelled,
+            |chapter| {
+                assert_eq!(chapter.item_id, "1");
+                Ok("末章".into())
+            },
+            |_, _| {},
+        );
+        assert!(result.is_ok());
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("第0章\n\n正文"));
+        assert!(text.contains("第1章\n\n末章"));
+        assert!(
+            super::export_text(
+                &file,
+                &book,
+                &chapters,
+                Some(&mut cache),
+                &cancelled,
+                |_| unreachable!(),
+                |_, _| {}
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+
+    #[test]
+    fn cancelled_txt_export_does_not_leave_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.txt");
+        let book = Book {
+            book_id: "b".into(),
+            title: "书".into(),
+            author: "".into(),
+        };
+        let chapters = vec![ChapterItem {
+            item_id: "1".into(),
+            title: "一".into(),
+            chapter_index: 0,
+        }];
+        let cancelled = AtomicBool::new(false);
+        let result = super::export_text(
+            &path,
+            &book,
+            &chapters,
+            None,
+            &cancelled,
+            |_| {
+                cancelled.store(true, Ordering::Relaxed);
+                Ok("正文".into())
+            },
+            |_, _| {},
+        );
+        assert!(result.is_err());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn interrupted_text_download_resumes_from_pinned_chapters() {

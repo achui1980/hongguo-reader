@@ -246,14 +246,32 @@ the identity directory to troubleshoot a network error.
 
 The platform scripts install the locked desktop dependencies, build the Tauri
 reader and bundle the legacy egui executable as a rollback helper. macOS and
-Windows also bundle the read-aloud runtime; private Java/runtime configuration
-and user data are never copied. The macOS app is ad-hoc signed, not notarized.
+Windows also bundle the read-aloud runtime. Choose a Java package variant:
+
+| Variant | Java needed on the user's machine | Contents |
+| --- | --- | --- |
+| `bundled` (default) | No | Trimmed Java 21 runtime and signer JAR |
+| `system` | Yes, a compatible Java runtime (Java 21 recommended) | Signer JAR only |
+
+Both variants use Java/Unidbg and the original native signing library; neither is
+a pure-Rust signer. Local books do not require Java. For online reading, both
+variants require separately configured private APK, native library, license and
+other signing assets; these, runtime configuration and user data are not included.
+On Windows, put Java on `PATH` for the system variant. Building either variant
+requires a Java 21 JDK and Maven; `bundled` also uses `jdeps` and `jlink`.
+The macOS app is ad-hoc signed, not notarized.
 
 ```sh
-python3 tools/package_macos.py --release
-python tools/package_windows.py --release
-python3 tools/package_linux.py
+python3 tools/package_macos.py --release --java-runtime bundled
+python3 tools/package_macos.py --release --java-runtime system
+python tools/package_windows.py --release --java-runtime bundled
+python tools/package_windows.py --release --java-runtime system
+python3 tools/package_linux.py --java-runtime bundled
+python3 tools/package_linux.py --java-runtime system
 ```
+
+The macOS script writes each build to the same intermediate `.app` path; copy or
+archive it before building the other variant.
 
 The macOS script requires [`uv`](https://docs.astral.sh/uv/) on `PATH`; Windows
 also requires `uv` and the Rust build tools. On Linux, launch the installed
@@ -270,18 +288,19 @@ When running an unpackaged development binary, install `edge-tts` with
 
 After [Package Qidu](.github/workflows/package.yml) reaches the default branch,
 open **Actions → Package Qidu → Run workflow** to build test packages. The run
-page lists the three downloadable artifacts. Each contains one archive:
+page lists six downloadable artifacts, one per platform and variant. Each contains
+one archive (replace `{variant}` with `bundled` or `system`):
 
 | Platform | Archive | How to start |
 | --- | --- | --- |
-| Windows x64 | `qidu-windows-x64.zip` | Extract and run the included Tauri setup installer. |
-| macOS Apple Silicon | `qidu-macos-arm64.zip` | Extract and open `栖读.app`. The app is ad-hoc signed, not notarized. |
-| Linux x86_64 | `qidu-linux-x86_64.tar.gz` | Extract and install the included `.deb` package. Ubuntu 24.04 is the build baseline. |
+| Windows x64 | `qidu-windows-x64-{variant}.zip` | Extract and run the included Tauri setup installer. |
+| macOS Apple Silicon | `qidu-macos-arm64-{variant}.zip` | Extract and open `栖读.app`. The app is ad-hoc signed, not notarized. |
+| Linux x86_64 | `qidu-linux-x86_64-{variant}.tar.gz` | Extract and install the included `.deb` package. Ubuntu 24.04 is the build baseline. |
 
 To publish a release, tag a commit containing the workflow and all of its build
 inputs, then push that tag (example: `git tag v0.3.0` and
-`git push origin v0.3.0`). GitHub Releases receives all three archives only after
-all three jobs pass. Manual runs only upload Actions artifacts. Private online
+`git push origin v0.3.0`). GitHub Releases receives all six archives only after
+all six jobs pass. Manual runs only upload Actions artifacts. Private online
 reader assets and configuration are not included in any package.
 
 For a local Linux release build on Ubuntu 24.04, install the Tauri WebKit,

@@ -152,6 +152,11 @@ impl PreviewStore {
         payload["settings"]["line_height"] = serde_json::json!(normalized.settings.line_height);
         payload["settings"]["text_width"] = serde_json::json!(normalized.settings.text_width);
         payload["settings"]["paragraph_gap"] = serde_json::json!(normalized.settings.paragraph_gap);
+        payload["settings"]["reading_theme"] = serde_json::json!(normalized.settings.reading_theme);
+        payload["settings"]["reading_font"] = serde_json::json!(normalized.settings.reading_font);
+        payload["settings"]["reading_align"] = serde_json::json!(normalized.settings.reading_align);
+        payload["settings"]["reading_brightness"] =
+            serde_json::json!(normalized.settings.reading_brightness);
         let sort = if normalized.settings.shelf_sort > 2 {
             0
         } else {

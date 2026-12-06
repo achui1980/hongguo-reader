@@ -185,7 +185,98 @@ mod tests {
             shelf_sort: Some(2),
             read_aloud_voice: Some("yunxi".into()),
             read_aloud_follow: Some(false),
+            reading_theme: None,
+            reading_font: None,
+            reading_align: None,
+            reading_indent: None,
+            reading_brightness: None,
         }
+    }
+
+    #[test]
+    fn reading_appearance_persists_and_rejects_invalid_values() {
+        let (directory, _) = fixture();
+        let reader = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
+        let mut data = serde_json::to_value(preferences()).unwrap();
+        data["reading_theme"] = serde_json::json!("green");
+        data["reading_font"] = serde_json::json!("sans");
+        data["reading_align"] = serde_json::json!("justify");
+        data["reading_indent"] = serde_json::json!(true);
+        data["reading_brightness"] = serde_json::json!(70);
+        reader
+            .save_settings(serde_json::from_value(data.clone()).unwrap())
+            .unwrap();
+        drop(reader);
+        let reader = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
+        let restored = serde_json::to_value(reader.shelf().unwrap().settings).unwrap();
+        for key in [
+            "reading_theme",
+            "reading_font",
+            "reading_align",
+            "reading_indent",
+            "reading_brightness",
+        ] {
+            assert_eq!(restored[key], data[key]);
+        }
+        data["reading_theme"] = serde_json::json!("invalid");
+        assert!(
+            reader
+                .save_settings(serde_json::from_value(data.clone()).unwrap())
+                .is_err()
+        );
+        data["reading_theme"] = serde_json::json!("green");
+        data["reading_brightness"] = serde_json::json!(20);
+        assert!(
+            reader
+                .save_settings(serde_json::from_value(data).unwrap())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn invalid_stored_appearance_is_normalized_when_opening_library() {
+        let (directory, _) = fixture();
+        let path = directory.path().join("library.json");
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        raw["settings"]["reading_theme"] = serde_json::json!("unknown");
+        raw["settings"]["reading_font"] = serde_json::json!("unknown");
+        raw["settings"]["reading_align"] = serde_json::json!("unknown");
+        raw["settings"]["reading_brightness"] = serde_json::json!(0);
+        std::fs::write(path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let reader = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
+        let settings = serde_json::to_value(reader.shelf().unwrap().settings).unwrap();
+        assert_eq!(settings["reading_theme"], "paper");
+        assert_eq!(settings["reading_font"], "serif");
+        assert_eq!(settings["reading_align"], "left");
+        assert_eq!(settings["reading_brightness"], 50);
+    }
+
+    #[test]
+    fn export_directory_persists_and_rejects_internal_or_missing_paths() {
+        let (directory, _) = fixture();
+        let export = tempfile::tempdir().unwrap();
+        let reader = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
+        reader
+            .save_export_directory(export.path().to_str().unwrap())
+            .unwrap();
+        drop(reader);
+        let reader = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
+        let settings = serde_json::to_value(reader.shelf().unwrap().settings).unwrap();
+        assert_eq!(
+            settings["export_directory"],
+            export.path().canonicalize().unwrap().to_str().unwrap()
+        );
+        assert!(
+            reader
+                .save_export_directory(directory.path().to_str().unwrap())
+                .is_err()
+        );
+        assert!(
+            reader
+                .save_export_directory(export.path().join("missing").to_str().unwrap())
+                .is_err()
+        );
     }
 
     #[test]
@@ -297,6 +388,16 @@ pub struct ReadingPreferences {
     pub(super) paragraph_gap: f32,
     pub(super) night: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reading_theme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reading_font: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reading_align: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reading_indent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reading_brightness: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) preload: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) auto_next_chapter: Option<bool>,
@@ -351,6 +452,39 @@ pub struct ReaderChapter {
 }
 
 impl PreviewLibrary {
+    pub(super) fn save_export_directory(&self, directory: &str) -> Result<String, String> {
+        let root = self.root.as_ref().ok_or("尚未连接书库")?;
+        let value = if directory.is_empty() {
+            String::new()
+        } else {
+            let path = Path::new(directory);
+            if !path.is_absolute() {
+                return Err("导出目录必须是绝对路径".into());
+            }
+            let path = path
+                .canonicalize()
+                .map_err(|e| format!("无法打开导出目录：{e}"))?;
+            if !path.is_dir() {
+                return Err("导出路径不是文件夹".into());
+            }
+            if path.starts_with(root) {
+                return Err("导出目录不能位于阅读器内部数据目录中".into());
+            }
+            path.to_str().ok_or("导出目录无法表示为文本")?.to_owned()
+        };
+        self.store.as_ref().ok_or("尚未连接书库")?.update(|raw| {
+            if raw["settings"].is_null() {
+                raw["settings"] = serde_json::json!({});
+            }
+            raw["settings"]
+                .as_object_mut()
+                .ok_or("无效的设置")?
+                .insert("export_directory".into(), serde_json::json!(value));
+            Ok(())
+        })?;
+        Ok(value)
+    }
+
     pub(super) fn validated_position(
         &self,
         id: &str,
@@ -407,6 +541,24 @@ impl PreviewLibrary {
     }
 
     pub(super) fn save_settings(&self, settings: ReadingPreferences) -> Result<(), String> {
+        if settings
+            .reading_theme
+            .as_deref()
+            .is_some_and(|v| !["paper", "green", "sepia"].contains(&v))
+            || settings
+                .reading_font
+                .as_deref()
+                .is_some_and(|v| !["serif", "sans", "kai"].contains(&v))
+            || settings
+                .reading_align
+                .as_deref()
+                .is_some_and(|v| !["left", "justify"].contains(&v))
+            || settings
+                .reading_brightness
+                .is_some_and(|v| !(50..=100).contains(&v))
+        {
+            return Err("无效的阅读外观设置".into());
+        }
         for (value, min, max) in [
             (settings.font_size, 16.0, 28.0),
             (settings.line_height, 1.3, 2.4),

@@ -26,6 +26,12 @@ export type ReadingSettings = {
   line_height: number;
   text_width: number;
   paragraph_gap: number;
+  reading_theme: "paper" | "green" | "sepia";
+  reading_font: "serif" | "sans" | "kai";
+  reading_align: "left" | "justify";
+  reading_indent: boolean;
+  reading_brightness: number;
+  export_directory: string;
   night: boolean;
   preload: boolean;
   auto_next_chapter: boolean;
@@ -75,6 +81,12 @@ export const defaultReadingSettings: ReadingSettings = {
   line_height: 1.8,
   text_width: 720,
   paragraph_gap: 12,
+  reading_theme: "paper",
+  reading_font: "serif",
+  reading_align: "left",
+  reading_indent: false,
+  reading_brightness: 100,
+  export_directory: "",
   night: false,
   preload: true,
   auto_next_chapter: true,
@@ -103,8 +115,16 @@ export function savePosition(bookId: string, position: Position) {
 
 export function saveSettings(settings: ReadingSettings) {
   // Shelf responses also include legacy preferences: send only this command's contract.
-  const { font_size, line_height, text_width, paragraph_gap, night, preload, auto_next_chapter, shelf_sort, read_aloud_voice, read_aloud_follow } = settings;
-  return invoke<void>("save_reading_settings", { settings: { font_size, line_height, text_width, paragraph_gap, night, preload, auto_next_chapter, shelf_sort, read_aloud_voice, read_aloud_follow } });
+  const { font_size, line_height, text_width, paragraph_gap, reading_theme, reading_font, reading_align, reading_indent, reading_brightness, night, preload, auto_next_chapter, shelf_sort, read_aloud_voice, read_aloud_follow } = settings;
+  return invoke<void>("save_reading_settings", { settings: { font_size, line_height, text_width, paragraph_gap, reading_theme, reading_font, reading_align, reading_indent, reading_brightness, night, preload, auto_next_chapter, shelf_sort, read_aloud_voice, read_aloud_follow } });
+}
+
+export function readingStorageUsage() {
+  return invoke<{ cache_bytes: number; offline_bytes: number }>("reading_storage_usage");
+}
+
+export function setExportDirectory(directory: string) {
+  return invoke<string>("set_export_directory", { directory });
 }
 
 export function readChapter(bookId: string, chapterId?: string) {
@@ -239,7 +259,7 @@ export function stopReadAloud() {
   return invoke<ReadAloudSnapshot>("read_aloud_stop");
 }
 
-export type DownloadTaskKind = "chapter_audio" | "book_text" | "book_audio";
+export type DownloadTaskKind = "chapter_audio" | "book_text" | "book_audio" | "txt_export";
 export type DownloadStatus = "idle" | "running" | "finished" | "failed" | "cancelled";
 
 export type DownloadSnapshot = {
@@ -261,7 +281,7 @@ export type DownloadSnapshot = {
   error?: string;
 };
 
-export { suggestedChapterMp3Path } from "./download-path";
+export { suggestedChapterMp3Path, suggestedTxtPath } from "./download-path";
 
 export async function readDownloadTaskState(): Promise<DownloadSnapshot> {
   if (!isTauri()) {
@@ -301,6 +321,15 @@ export function startBookTextDownload(request: {
   origin?: BookSource;
 }) {
   return invoke<DownloadSnapshot>("start_book_text_download", { request });
+}
+
+export function startTxtExport(request: {
+  book_id: string;
+  chapter_id: string | null;
+  origin?: BookSource;
+  path: string;
+}) {
+  return invoke<DownloadSnapshot>("start_txt_export", { request });
 }
 
 export function startBookAudioExport(request: {

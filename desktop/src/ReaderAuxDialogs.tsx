@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { Dialog, Popover } from "radix-ui";
+import { version } from "../src-tauri/tauri.conf.json";
 import { Button } from "./components/ui/button";
 import {
   cancelHeatmap,
@@ -224,10 +225,7 @@ export function ReaderAuxDialogs({
               <Dialog.Close asChild><Button aria-label="关闭关于栖读" size="icon" variant="ghost">×</Button></Dialog.Close>
             </header>
             <div className="dialog-stack">
-              <p>栖读 · 私人的阅读时光</p>
-              <p>版本：0.1.0</p>
-              <p>隐私：书籍与阅读进度保存在本机。仅在你主动配置并运行章节热力图时，已读章节正文会发送到所选模型服务。</p>
-              <p>快捷键：方向键切换章节；⌘/Ctrl+F 查找；F11 专注阅读；Esc 退出专注或关闭弹层。</p>
+              <AboutDetails />
             </div>
           </Dialog.Content>
         </Dialog.Portal>
@@ -347,4 +345,13 @@ export function ReaderAuxDialogs({
       <span className="sr-only" aria-live="polite">{currentChapterTitle}</span>
     </>
   );
+}
+
+export function AboutDetails() {
+  return <>
+    <p>栖读 · 私人的阅读时光</p>
+    <p>版本：{version}</p>
+    <p>隐私：书籍与阅读进度保存在本机。仅在你主动配置并运行章节热力图时，已读章节正文会发送到所选模型服务。</p>
+    <p>快捷键：方向键切换章节；⌘/Ctrl+F 查找；F11 专注阅读；Esc 退出专注或关闭弹层。</p>
+  </>;
 }
