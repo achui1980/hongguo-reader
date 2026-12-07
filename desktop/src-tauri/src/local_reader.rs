@@ -182,6 +182,7 @@ mod tests {
             night: true,
             preload: None,
             auto_next_chapter: Some(false),
+            auto_scroll_speed: None,
             shelf_sort: Some(2),
             read_aloud_voice: Some("yunxi".into()),
             read_aloud_follow: Some(false),
@@ -218,6 +219,7 @@ mod tests {
         ] {
             assert_eq!(restored[key], data[key]);
         }
+
         data["reading_theme"] = serde_json::json!("invalid");
         assert!(
             reader
@@ -231,6 +233,20 @@ mod tests {
                 .save_settings(serde_json::from_value(data).unwrap())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn auto_scroll_speed_persists_and_rejects_out_of_range() {
+        let (directory, _) = fixture();
+        let reader = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
+        let mut settings = preferences();
+        settings.auto_scroll_speed = Some(75);
+        reader.save_settings(settings).unwrap();
+        assert_eq!(reader.shelf().unwrap().settings.auto_scroll_speed, 75);
+        let mut invalid = preferences();
+        invalid.auto_scroll_speed = Some(101);
+        assert!(reader.save_settings(invalid).is_err());
+        assert_eq!(reader.shelf().unwrap().settings.auto_scroll_speed, 75);
     }
 
     #[test]
@@ -402,6 +418,8 @@ pub struct ReadingPreferences {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) auto_next_chapter: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) auto_scroll_speed: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) shelf_sort: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) read_aloud_voice: Option<String>,
@@ -571,6 +589,9 @@ impl PreviewLibrary {
         }
         if settings.shelf_sort.is_some_and(|sort| sort > 2) {
             return Err("无效的书架排序选项".into());
+        }
+        if settings.auto_scroll_speed.is_some_and(|speed| !(10..=100).contains(&speed)) {
+            return Err("无效的自动滚动速度".into());
         }
         if let Some(voice_id) = &settings.read_aloud_voice
             && hongguo_reader_demo::read_aloud::Voice::parse_id(voice_id).is_none()

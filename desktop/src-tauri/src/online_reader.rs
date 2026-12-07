@@ -1913,6 +1913,7 @@ mod tests {
                 night: false,
                 preload: Some(false),
                 auto_next_chapter: None,
+                auto_scroll_speed: None,
                 shelf_sort: None,
                 read_aloud_voice: None,
                 read_aloud_follow: None,

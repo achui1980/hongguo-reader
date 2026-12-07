@@ -821,6 +821,7 @@ mod tests {
                 night: false,
                 preload: Some(true),
                 auto_next_chapter: Some(true),
+                auto_scroll_speed: None,
                 shelf_sort: Some(0),
                 read_aloud_voice: Some("xiaoxiao".into()),
                 read_aloud_follow: Some(true),

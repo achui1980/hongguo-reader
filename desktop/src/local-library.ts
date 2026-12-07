@@ -35,6 +35,7 @@ export type ReadingSettings = {
   night: boolean;
   preload: boolean;
   auto_next_chapter: boolean;
+  auto_scroll_speed: number;
   shelf_sort: number;
   read_aloud_voice: string;
   read_aloud_follow: boolean;
@@ -90,6 +91,7 @@ export const defaultReadingSettings: ReadingSettings = {
   night: false,
   preload: true,
   auto_next_chapter: true,
+  auto_scroll_speed: 30,
   shelf_sort: 0,
   read_aloud_voice: "xiaoxiao",
   read_aloud_follow: true,
@@ -115,8 +117,8 @@ export function savePosition(bookId: string, position: Position) {
 
 export function saveSettings(settings: ReadingSettings) {
   // Shelf responses also include legacy preferences: send only this command's contract.
-  const { font_size, line_height, text_width, paragraph_gap, reading_theme, reading_font, reading_align, reading_indent, reading_brightness, night, preload, auto_next_chapter, shelf_sort, read_aloud_voice, read_aloud_follow } = settings;
-  return invoke<void>("save_reading_settings", { settings: { font_size, line_height, text_width, paragraph_gap, reading_theme, reading_font, reading_align, reading_indent, reading_brightness, night, preload, auto_next_chapter, shelf_sort, read_aloud_voice, read_aloud_follow } });
+  const { font_size, line_height, text_width, paragraph_gap, reading_theme, reading_font, reading_align, reading_indent, reading_brightness, night, preload, auto_next_chapter, auto_scroll_speed, shelf_sort, read_aloud_voice, read_aloud_follow } = settings;
+  return invoke<void>("save_reading_settings", { settings: { font_size, line_height, text_width, paragraph_gap, reading_theme, reading_font, reading_align, reading_indent, reading_brightness, night, preload, auto_next_chapter, auto_scroll_speed, shelf_sort, read_aloud_voice, read_aloud_follow } });
 }
 
 export function readingStorageUsage() {

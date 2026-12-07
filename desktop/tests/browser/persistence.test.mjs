@@ -1453,6 +1453,41 @@ test("application management shows storage, saves export directory and opens exi
   } finally { await context.close(); }
 });
 
+test("automatic reading scroll advances chapters, pauses on interaction, and remembers speed", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await openBook(page);
+    await page.getByRole("button", { name: "自动滚动", exact: true }).click();
+    const speed = page.getByRole("slider", { name: "自动滚动速度" });
+    await page.setViewportSize({ width: 480, height: 720 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await page.setViewportSize({ width: 1000, height: 720 });
+    await speed.fill("100");
+    await page.waitForFunction(() => fixture.settings.auto_scroll_speed === 100);
+    const workspace = page.locator(".workspace");
+    const start = await workspace.evaluate(el => el.scrollTop);
+    await page.waitForFunction(initial => document.querySelector(".workspace").scrollTop > initial + 5, start);
+    await workspace.hover();
+    await page.mouse.wheel(0, -20);
+    await page.getByRole("button", { name: "继续自动滚动" }).waitFor();
+    await page.getByRole("button", { name: "继续自动滚动" }).click();
+    await workspace.evaluate(el => { el.scrollTop = el.scrollHeight - el.clientHeight - 2; });
+    await page.getByRole("heading", { name: "第二章 渡口", exact: true }).waitFor();
+    await page.getByRole("button", { name: "暂停自动滚动" }).waitFor();
+    await page.getByRole("button", { name: "排版" }).click();
+    await page.getByRole("button", { name: "继续自动滚动" }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "继续自动滚动" }).click();
+    await workspace.evaluate(el => { el.scrollTop = el.scrollHeight - el.clientHeight - 2; });
+    await page.getByRole("button", { name: "继续自动滚动" }).waitFor();
+    await page.reload();
+    await openBook(page);
+    await page.getByRole("button", { name: "自动滚动", exact: true }).click();
+    assert.equal(await page.getByRole("slider", { name: "自动滚动速度" }).inputValue(), "100");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("reading appearance applies immediately and survives reload", async () => {
   const { context, page, errors } = await fixture();
   try {

@@ -1,4 +1,4 @@
-import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
+import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { Button } from "./components/ui/button";
 import { BottomLatch } from "./bottom-latch";
 import type { BookSource, LocalChapter, Position, ReadingSettings, SpokenRange } from "./local-library";
@@ -18,6 +18,8 @@ type Props = {
   overlayOpen?: boolean;
   spokenRange?: SpokenRange;
   followSpoken?: boolean;
+  autoScrolling?: boolean;
+  onPauseAutoScroll: () => void;
   onSelect: (id: string, markCurrentRead?: boolean) => void;
   onPosition: (bookId: string, position: Position, origin?: BookSource) => void;
   onHumanScroll?: () => void;
@@ -27,7 +29,7 @@ type Props = {
 
 let lastAutoNextAt = 0;
 
-export function LocalReader({ chapter, settings, overlayOpen = false, spokenRange, followSpoken = false, onSelect, onPosition, onHumanScroll, initialMatch, ref }: Props) {
+export function LocalReader({ chapter, settings, overlayOpen = false, spokenRange, followSpoken = false, autoScrolling = false, onPauseAutoScroll, onSelect, onPosition, onHumanScroll, initialMatch, ref }: Props) {
   const text = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const layout = useRef(settings);
@@ -220,6 +222,52 @@ export function LocalReader({ chapter, settings, overlayOpen = false, spokenRang
     window.addEventListener("resize", measureSpoken);
     return () => { observer.disconnect(); window.removeEventListener("resize", measureSpoken); };
   }, [spokenRange?.start, spokenRange?.end, followSpoken, settings]);
+
+  useEffect(() => {
+    if (!autoScrolling || overlayOpen || followSpoken || !chapter.chapter_text.trim()) return;
+    const viewport = text.current?.closest<HTMLElement>(".workspace");
+    if (!viewport) return;
+    let frame = 0;
+    let previousTime: number | undefined;
+    let position = viewport.scrollTop;
+    let advancing = false;
+    const pause = () => onPauseAutoScroll();
+    const onKey = (event: KeyboardEvent) => {
+      if (!event.defaultPrevented && !event.altKey && !event.ctrlKey && !event.metaKey &&
+          !(event.target instanceof Element && event.target.closest("button, a, input, select, textarea, [contenteditable]")) &&
+          ["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " "].includes(event.key)) pause();
+    };
+    const tick = (now: number) => {
+      if (document.body.inert || document.hidden) { pause(); return; }
+      if (previousTime !== undefined) {
+        position = Math.max(position, viewport.scrollTop) + Math.min(now - previousTime, 100) * settings.auto_scroll_speed / 1000;
+        viewport.scrollTop = position;
+        programmaticScrollTop.current = viewport.scrollTop;
+        if (viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 1) {
+          if (!advancing) {
+            advancing = true;
+            if (next?.id) onSelect(next.id, true);
+            else pause();
+          }
+          return;
+        }
+      }
+      previousTime = now;
+      frame = requestAnimationFrame(tick);
+    };
+    viewport.addEventListener("wheel", pause, { passive: true });
+    viewport.addEventListener("touchstart", pause, { passive: true });
+    viewport.addEventListener("pointerdown", pause, { passive: true });
+    window.addEventListener("keydown", onKey);
+    frame = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(frame);
+      viewport.removeEventListener("wheel", pause);
+      viewport.removeEventListener("touchstart", pause);
+      viewport.removeEventListener("pointerdown", pause);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [autoScrolling, overlayOpen, followSpoken, settings.auto_scroll_speed, chapter, next?.id, onPauseAutoScroll, onSelect]);
 
   useLayoutEffect(() => {
     const viewport = text.current?.closest<HTMLElement>(".workspace");

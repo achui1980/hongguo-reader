@@ -66,6 +66,7 @@ export function App() {
   const [layoutOpen, setLayoutOpen] = useState(false);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
+  const [autoScroll, setAutoScroll] = useState<"off" | "running" | "paused">("off");
   const [findOpen, setFindOpen] = useState(false);
   const [auxOverlayOpen, setAuxOverlayOpen] = useState(false);
   const [readStateError, setReadStateError] = useState<string>();
@@ -518,6 +519,13 @@ export function App() {
   const anyModalOrPopoverOpen = catalogOpen || layoutOpen || bookmarksOpen || downloadMenuOpen || mp3ExportMode !== null || txtExportMode !== null || weeklyReportOpen || auxOverlayOpen;
 
   useEffect(() => {
+    if (scene !== "reader" || chapterError) setAutoScroll("off");
+    else if (anyModalOrPopoverOpen || findOpen || aloudState.status !== "idle" || !windowFocused) {
+      setAutoScroll((current) => current === "running" ? "paused" : current);
+    }
+  }, [scene, chapterError, anyModalOrPopoverOpen, findOpen, aloudState.status, windowFocused]);
+
+  useEffect(() => {
     if (scene !== "reader") {
       stopAloud(true);
       setFocusMode(false);
@@ -702,6 +710,15 @@ export function App() {
     </Popover.Root>
   );
 
+  const autoScrollControl = (
+    <div className="auto-scroll-controls">
+      <Button variant="ghost" aria-label={autoScroll === "off" ? "自动滚动" : autoScroll === "running" ? "暂停自动滚动" : "继续自动滚动"} onClick={() => setAutoScroll(autoScroll === "running" ? "paused" : "running")}>
+        {autoScroll === "running" ? "暂停滚动" : autoScroll === "paused" ? "继续滚动" : "自动滚动"}
+      </Button>
+      {autoScroll !== "off" && <label>速度 <input aria-label="自动滚动速度" type="range" min="10" max="100" step="5" value={settings.auto_scroll_speed} onChange={(event) => changeSettings({ ...settings, auto_scroll_speed: event.target.valueAsNumber })} /></label>}
+    </div>
+  );
+
   return (
     <div className={focusedReader ? "desktop desktop-focused" : "desktop"}>
       <header>
@@ -720,6 +737,7 @@ export function App() {
         </nav>
         <div className="actions">
           {reading && <>
+            {autoScrollControl}
             {aloudState.supported && (
               <Button
                 ref={aloudButton}
@@ -794,6 +812,7 @@ export function App() {
         </div>
       </div> : (
         <div className="focus-controls">
+          {reading && !findOpen && !aloudOpen && aloudState.status === "idle" && autoScrollControl}
           {reading && layoutControl}
           <Button aria-label="退出专注" title="退出专注 (F11 / Esc)" size="icon" variant="ghost" onClick={() => { setLayoutOpen(false); setFocusMode(false); }}><Minimize2 /></Button>
         </div>
@@ -909,7 +928,7 @@ export function App() {
 
       <main className="workspace" ref={workspaceRef} data-reading-theme={reading ? settings.reading_theme : undefined} style={reading && settings.reading_brightness < 100 ? { filter: `brightness(${settings.reading_brightness / 100})` } : undefined}>
         {reading && readStateError && <p role="alert" className="reader-state-error">{readStateError}</p>}
-        {reading ? <LocalReader key={`${chapter.book_id}/${chapter.chapter_id}`} ref={reader} chapter={chapter} settings={settings} overlayOpen={anyModalOrPopoverOpen || findOpen} spokenRange={aloudState.status !== "idle" && aloudState.book_id === chapter.book_id && aloudState.chapter_id === chapter.chapter_id ? aloudState.active_range : undefined} followSpoken={Boolean(aloudState.status === "playing" && settings.read_aloud_follow && !anyModalOrPopoverOpen && aloudState.book_id === chapter.book_id && aloudState.chapter_id === chapter.chapter_id)} initialMatch={findOpen && !result?.findError && findTarget?.bookId === chapter.book_id && findTarget.chapterId === chapter.chapter_id ? findTarget.match : undefined} onSelect={selectChapter} onPosition={onPosition} onHumanScroll={() => {
+        {reading ? <LocalReader key={`${chapter.book_id}/${chapter.chapter_id}`} ref={reader} chapter={chapter} settings={settings} autoScrolling={autoScroll === "running"} onPauseAutoScroll={() => setAutoScroll((current) => current === "running" ? "paused" : current)} overlayOpen={anyModalOrPopoverOpen || findOpen} spokenRange={aloudState.status !== "idle" && aloudState.book_id === chapter.book_id && aloudState.chapter_id === chapter.chapter_id ? aloudState.active_range : undefined} followSpoken={Boolean(aloudState.status === "playing" && settings.read_aloud_follow && !anyModalOrPopoverOpen && aloudState.book_id === chapter.book_id && aloudState.chapter_id === chapter.chapter_id)} initialMatch={findOpen && !result?.findError && findTarget?.bookId === chapter.book_id && findTarget.chapterId === chapter.chapter_id ? findTarget.match : undefined} onSelect={selectChapter} onPosition={onPosition} onHumanScroll={() => {
           if (isTauri() && writable && windowFocused) {
             void observeReaderActivity({
               visible: true,
