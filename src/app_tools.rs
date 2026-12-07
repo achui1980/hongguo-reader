@@ -38,18 +38,15 @@ impl ReaderApp {
                 }
             });
             if self.import_pending {
-                ui.label("恢复将替换当前书架、进度、书签和设置，原记录会先自动备份。");
+                ui.label("恢复将替换当前书架、进度、书签、阅读统计和设置，原记录会先自动备份。");
                 ui.horizontal(|ui| {
                     if ui.button("取消恢复").clicked() {
                         self.import_pending = false;
                     }
                     if ui.button("确认恢复").clicked() {
                         self.local_message = Some(
-                            if self
-                                .library
-                                .import_backup(std::path::Path::new(&self.backup_path))
-                                .is_ok()
-                            {
+                            if self.restore_reading_backup() {
+                                self.reset_heatmap();
                                 self.font_size = self.library.settings.font_size;
                                 self.night = self.library.settings.night;
                                 self.dirty = false;

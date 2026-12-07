@@ -240,6 +240,12 @@ outcome. Stop the app and establish the remote outcome before operator recovery;
 Retry never deletes that marker. There is no destructive reset UI. Do not delete
 the identity directory to troubleshoot a network error.
 
+### AI 章节张力热力图
+
+在桌面顶部打开「系统设置 → AI 模型」，填写 OpenAI 兼容 API 的基础地址（例如 `http://localhost:11434/v1`）、模型名和可选的 API Key。点击「测试连接」只会发送一段固定测试文字。模型和 Key 留在本机，不包含在阅读备份中。
+
+在阅读页「更多」中打开「章节热力图」。读到章末再翻下一章会标记已读，也可以在「更多」手动标记或撤销。主动点击「分析已读章节」后，只有本机已有正文的已读章会发送到窗口中显示的模型地址。每章得到 1–5 级张力分；点击色格可跳回章节。缺正文、未读和分析失败会分别显示。同一正文和模型配置的有效分数可重复使用，取消可停止后续请求。
+
 ## Local macOS app bundle
 
 The build machine needs [`uv`](https://docs.astral.sh/uv/) on `PATH` to bundle

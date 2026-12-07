@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>栖读 · 桌面新版预览</title>
+<style>
+  :root { color-scheme: light; --desk:#dfe4db; --shell:#fbfcf8; --paper:#f7f3e9; --ink:#242d26; --soft:#626d62; --line:#d8ded3; --tint:#e7eee6; --forest:#285344; --on-forest:#fff; --serif:'Songti SC','Noto Serif CJK SC',STSong,serif; }
+  :root[data-theme=night] { color-scheme:dark; --desk:#202722; --shell:#242c26; --paper:#292d26; --ink:#e7eadd; --soft:#b6c1b2; --line:#475348; --tint:#374639; --forest:#b8d9bf; --on-forest:#203329; }
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  body { margin:0; background:radial-gradient(ellipse at top,var(--shell),var(--desk) 72%); color:var(--ink); font:14px/1.5 'PingFang SC','Microsoft YaHei',sans-serif; }
+  button,input { font:inherit; color:inherit; }
+  button { display:inline-flex; align-items:center; justify-content:center; gap:7px; min-height:36px; border:1px solid transparent; border-radius:8px; padding:0 12px; background:transparent; cursor:pointer; white-space:nowrap; }
+  button:hover,button[aria-pressed=true] { background:var(--tint); }
+  button:active { transform:translateY(1px); }
+  button:focus-visible,input:focus-visible { outline:2px solid var(--forest); outline-offset:3px; }
+  button:disabled { opacity:.42; cursor:default; transform:none; }
+  button.primary { background:var(--forest); color:var(--on-forest); font-weight:650; }
+  button.primary:hover:not(:disabled) { background:color-mix(in srgb,var(--forest),var(--on-forest) 13%); }
+  button.secondary { background:var(--tint); }
+  button.secondary:hover:not(:disabled) { border-color:var(--forest); }
+  button.icon { width:36px; padding:0; }
+  svg { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.55; stroke-linecap:round; stroke-linejoin:round; }
+  h1,h2,p { margin:0; }
+  .preview { width:min(1220px,calc(100% - 48px)); margin:24px auto 68px; }
+  .caption { display:flex; align-items:center; justify-content:space-between; margin:0 3px 12px; color:var(--soft); font-size:12px; }
+  .caption strong { color:var(--ink); letter-spacing:.12em; }
+  .window { position:relative; isolation:isolate; display:grid; grid-template-rows:auto minmax(0,1fr) auto; height:calc(100dvh - 122px); min-height:430px; overflow:hidden; background:var(--shell); border:1px solid var(--line); border-radius:16px; box-shadow:0 24px 80px #172a2430; }
+  .bar,.bottom { display:flex; align-items:center; gap:12px; border-bottom:1px solid var(--line); padding:10px 18px; }
+  .bar nav,.tools { display:flex; align-items:center; gap:4px; }
+  .brand { display:flex; gap:18px; align-items:center; font:700 19px var(--serif); white-space:nowrap; }
+  .lights { display:flex; gap:6px; }
+  .lights i { width:9px; height:9px; border-radius:50%; background:#ec8172; }
+  .lights i:nth-child(2) { background:#eac16e; } .lights i:nth-child(3) { background:#92b58a; }
+  .bar .tools { margin-left:auto; }
+  .workspace { display:flex; min-height:0; position:relative; background:var(--paper); }
+  .scroll { flex:1; min-width:0; overflow:auto; scrollbar-width:thin; }
+  .reader { width:min(100%,710px); margin:auto; padding:clamp(34px,6vh,68px) 28px 42px; }
+  .reader header { text-align:center; margin-bottom:30px; }
+  .eyebrow { color:var(--forest); font-size:11px; font-weight:700; letter-spacing:.19em; }
+  .reader h1,.shelf h1 { margin:10px 0; font:700 clamp(28px,4vw,47px)/1.25 var(--serif); letter-spacing:.045em; }
+  .metadata { color:var(--soft); font-size:12px; }
+  .rule { width:26px; height:1px; margin:23px auto 0; background:var(--forest); }
+  .copy { font:var(--size,21px)/1.95 var(--serif); letter-spacing:.03em; }
+  .copy p + p { margin-top:.8em; } .copy p { text-indent:2em; }
+  .pager { display:flex; justify-content:space-between; border-top:1px solid var(--line); margin-top:32px; padding-top:16px; }
+  .bottom { border-top:1px solid var(--line); border-bottom:0; justify-content:space-between; color:var(--soft); padding-block:8px; font-size:12px; }
+  progress { accent-color:var(--forest); width:65px; height:7px; vertical-align:middle; margin-right:4px; }
+  .toc { padding:18px; width:min(252px,75vw); flex:none; background:var(--shell); border-right:1px solid var(--line); overflow:auto; }
+  .toc header,.setting-header { display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; }
+  h2 { font-size:16px; }
+  .toc button.chapter { display:flex; width:100%; justify-content:flex-start; margin:2px 0; }
+  .toc button.chapter small { color:var(--soft); }
+  body:not([data-variant=B]) .toc { position:absolute; z-index:2; inset:0 auto 0 0; box-shadow:8px 0 28px #172a241e; }
+  .dock { display:none; }
+  body[data-variant=B] .reader header { text-align:left; }
+  body[data-variant=B] .reader .rule { margin-left:0; }
+  body[data-variant=C] .bar .tools { visibility:hidden; pointer-events:none; }
+  body[data-variant=C] .dock { display:flex; position:absolute; z-index:1; bottom:14px; left:50%; transform:translateX(-50%); background:var(--shell); padding:4px; border:1px solid var(--line); border-radius:12px; box-shadow:0 8px 30px #172a2426; }
+  body[data-variant=C] .reader { padding-bottom:84px; }
+  .shelf { max-width:860px; padding:40px 26px; margin:auto; }
+  .book { display:flex; align-items:center; margin-top:26px; gap:25px; padding:20px; border:1px solid var(--line); border-radius:14px; background:var(--shell); }
+  .cover { display:grid; place-items:center; width:90px; aspect-ratio:3/4; flex:none; background:linear-gradient(145deg,#467061,#214839); color:#fcf4dd; border:1px solid #6f9683; box-shadow:2px 4px 12px #112c2736; border-radius:4px 8px 8px 4px; font:700 21px var(--serif); writing-mode:vertical-rl; letter-spacing:.12em; }
+  .book p { color:var(--soft); margin:5px 0 13px; }
+  dialog { width:min(350px,calc(100% - 32px)); padding:18px; border:1px solid var(--line); border-radius:12px; background:var(--shell); color:var(--ink); box-shadow:0 16px 65px #182b2860; }
+  dialog::backdrop { background:#14241b55; }
+  .size { display:flex; align-items:center; gap:10px; margin-bottom:15px; }
+  input[type=range] { flex:1; width:80px; accent-color:var(--forest); }
+  .switcher { display:flex; align-items:center; gap:4px; position:fixed; z-index:4; bottom:12px; left:50%; transform:translateX(-50%); padding:4px 7px; border-radius:24px; background:#23382f; color:#f1f5ee; box-shadow:0 5px 20px #172a2440; white-space:nowrap; }
+  .switcher small { color:#b6c7bc; margin-left:7px; }
+  .switcher button { min-height:30px; }
+  .switcher button:hover { background:#3d5549; }
+  .switcher output { min-width:104px; text-align:center; }
+  @media(max-width:680px) { .preview { width:calc(100% - 16px); margin:10px auto 62px; } .window { height:calc(100dvh - 92px); } .bar { gap:4px; padding:7px; } .lights,.caption span,.tool-label { display:none; } .bar button { padding:0 8px; } .reader { padding-inline:19px; } body[data-variant=B] .toc { position:absolute; z-index:2; inset:0 auto 0 0; box-shadow:8px 0 28px #172a241e; } }
+  @media(prefers-reduced-motion:no-preference) { button { transition:background-color .15s,border-color .15s; } }
+</style>
+</head>
+<body>
+<!-- Throwaway visual preview: compare three tool layouts via ?variant=A|B|C using invented book data. -->
+<div class="preview">
+  <div class="caption"><strong>栖读 / 桌面设计预览</strong><span>书架与阅读器 · 示例内容</span></div>
+  <div class="window">
+    <header class="bar">
+      <div class="brand"><span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>栖读</div>
+      <nav aria-label="页面"><button data-scene="shelf">书架</button><button data-scene="reader">阅读</button></nav>
+      <div class="tools" id="tools"></div>
+    </header>
+    <main class="workspace">
+      <aside class="toc" id="toc" hidden><header><h2>目录</h2><button class="icon" data-action="toc" aria-label="关闭目录">×</button></header><div id="chapters"></div></aside>
+      <div class="scroll" id="scroll" tabindex="0"></div>
+      <div class="dock" id="dock" aria-label="阅读工具"></div>
+    </main>
+    <footer class="bottom"><span id="status"></span><span id="position"></span></footer>
+  </div>
+</div>
+<div class="switcher" aria-label="切换原型布局"><small>布局对比</small><button data-variant-step="-1" aria-label="上一种布局">←</button><output id="variant" aria-live="polite"></output><button data-variant-step="1" aria-label="下一种布局">→</button></div>
+<dialog id="settings" aria-labelledby="setting-title">
+  <div class="setting-header"><h2 id="setting-title">阅读设置</h2><form method="dialog"><button class="icon" aria-label="关闭设置">×</button></form></div>
+  <label class="size">正文字号 <input type="range" id="size" min="16" max="28" value="21"><output id="size-value">21 px</output></label>
+  <button data-theme="paper">纸面浅色</button> <button data-theme="night">夜间</button>
+</dialog>
+<script>
+  const icons = {
+    toc:'M3 5h10M3 10h10M3 15h10m3-10h1m-1 5h1m-1 5h1',
+    moon:'M17 12a7 7 0 0 1-9-9 7 7 0 1 0 9 9Z',
+    prev:'m12 4-6 6 6 6', next:'m8 4 6 6-6 6',
+    book:'M2.5 4c3-1 5-.7 7.5 1.2C12.5 3.3 14.5 3 17.5 4v11c-3-1-5-.7-7.5 1.2C7.5 14.3 5.5 14 2.5 15Zm7.5 1.2v11'
+  };
+  const icon = name => `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="${icons[name]}"/></svg>`;
+  const chapters = [
+    ['江南来的雨','入夜以后，江面上的雨细得像雾。渡口已经收了最后一班船，唯独靠岸的木桩上，还挂着一盏颜色很旧的灯。','沈砚提着一只空书箱走下石阶。雨水沿着箱角滴进江里，他停了一会儿，听对岸有人敲了三下梆子。','「要过江吗？」身后有人问。那人撑着一把青竹伞，伞面被水汽润得极深，像从山里裁下来的一小片夜色。','他回身看去，渡口的灯在水里轻轻摇晃。那人什么也没再说，只把伞往他这边偏了一点。'],
+    ['渡口旧灯','江上的雾一阵轻一阵重。船家把灯移到船头，照出一条窄窄的水路。','沈砚把书箱放在脚边。箱里明明没有东西，他却听见一张纸翻过的声音。','「过了这道弯，就能看见镇上的钟楼。」船家说。'],
+    ['城南书铺','书铺的门没有上锁。门后的风铃被江风吹响，声音很轻。','柜台正中摆着一本没有署名的书。沈砚走近时，一缕天光正好落在扉页上。']
+  ];
+  const variants = { A:'顶部工具栏', B:'常驻目录', C:'底部浮动栏' };
+  const $ = id => document.getElementById(id);
+  const url = new URL(location.href);
+  let variant = Object.hasOwn(variants,url.searchParams.get('variant')) ? url.searchParams.get('variant') : 'A';
+  let scene = 'reader', chapter = 0, tocOpen = variant === 'B', theme = 'paper';
+  const tools = () => `<button class="secondary" data-action="toc" aria-controls="toc" aria-expanded="${tocOpen}" aria-label="目录">${icon('toc')}<span class="tool-label">目录</span></button><button data-action="settings" aria-label="排版设置"><strong>Aa</strong><span class="tool-label">排版</span></button><button class="icon" data-action="theme" aria-label="切换夜间模式" aria-pressed="${theme === 'night'}">${icon('moon')}</button>`;
+
+  function render() {
+    const reading = scene === 'reader';
+    document.body.dataset.variant = variant;
+    document.documentElement.dataset.theme = theme;
+    $('variant').value = `${variant} · ${variants[variant]}`;
+    document.querySelectorAll('[data-scene], [data-theme]').forEach(button => button.setAttribute('aria-pressed',String((button.dataset.scene ?? button.dataset.theme) === (button.dataset.scene ? scene : theme))));
+    $('tools').innerHTML = reading && variant !== 'C' ? tools() : '';
+    $('dock').hidden = !reading || variant !== 'C';
+    $('dock').innerHTML = $('dock').hidden ? '' : tools();
+    $('toc').hidden = !reading || !tocOpen;
+    $('chapters').innerHTML = chapters.map(([title],index) => `<button class="chapter" data-chapter="${index}" aria-pressed="${index === chapter}"><small>0${index + 1}</small>${title}</button>`).join('');
+    const [title,...paragraphs] = chapters[chapter];
+    $('scroll').innerHTML = reading ? `<article class="reader"><header><p class="eyebrow">雾渡手记 / 第 0${chapter + 1} 章</p><h1>${title}</h1><p class="metadata">卷一 · 南岸</p><div class="rule"></div></header><div class="copy">${paragraphs.map(text => `<p>${text}</p>`).join('')}</div><nav class="pager" aria-label="翻章"><button data-page="-1" ${chapter === 0 ? 'disabled' : ''}>${icon('prev')}上一章</button><button class="secondary" data-page="1" ${chapter === chapters.length - 1 ? 'disabled' : ''}>下一章${icon('next')}</button></nav></article>` : `<section class="shelf"><p class="eyebrow">本地书库</p><h1>我的书架</h1><div class="book"><div class="cover" aria-hidden="true">雾渡手记</div><div><h2>雾渡手记</h2><p>林照 · 读至「${title}」</p><button class="primary" data-scene="reader">${icon('book')}继续阅读</button></div></div></section>`;
+    $('status').textContent = reading ? '雾渡手记 · 本地书籍' : '本地书架 · 1 本';
+    $('position').innerHTML = reading ? `<progress aria-label="章节进度" max="${chapters.length}" value="${chapter + 1}"></progress> ${chapter + 1} / ${chapters.length} 章` : '预览数据';
+  }
+
+  function switchVariant(step) {
+    const keys = Object.keys(variants);
+    variant = keys[(keys.indexOf(variant) + step + keys.length) % keys.length];
+    tocOpen = variant === 'B';
+    url.searchParams.set('variant',variant);
+    try { history.replaceState(null,'',url); } catch { /* Some browsers restrict changing file URLs. */ }
+    render();
+  }
+
+  document.addEventListener('click', event => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    const state = button.dataset;
+    if (state.variantStep) return switchVariant(Number(state.variantStep));
+    if (state.action === 'settings') return $('settings').showModal();
+    const locationChanged = state.scene || state.page || state.chapter !== undefined;
+    if (state.scene) scene = state.scene;
+    else if (state.page) chapter += Number(state.page);
+    else if (state.chapter !== undefined) { chapter = Number(state.chapter); tocOpen = variant === 'B'; }
+    else if (state.action === 'toc') tocOpen = !tocOpen;
+    else if (state.action === 'theme') theme = theme === 'night' ? 'paper' : 'night';
+    else if (state.theme) theme = state.theme;
+    else return;
+    const scrollTop = $('scroll').scrollTop;
+    render();
+    $('scroll').scrollTop = locationChanged ? 0 : scrollTop;
+    if (state.action === 'toc' || state.action === 'theme') {
+      document.querySelector(`#${variant === 'C' ? 'dock' : 'tools'} [data-action="${state.action}"]`)?.focus();
+    } else if (locationChanged) $('scroll').focus({preventScroll:true});
+  });
+  $('size').addEventListener('input',event => {
+    const value = `${event.target.value}px`;
+    document.documentElement.style.setProperty('--size',value);
+    $('size-value').value = value;
+  });
+  document.addEventListener('keydown',event => {
+    if ($('settings').open || event.target.closest('input,textarea,[contenteditable=true]')) return;
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      event.preventDefault();
+      switchVariant(event.key === 'ArrowLeft' ? -1 : 1);
+    }
+  });
+  render();
+</script>
+</body>
+</html>

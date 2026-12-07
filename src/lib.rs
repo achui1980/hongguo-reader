@@ -1,10 +1,13 @@
 pub mod api;
+pub mod ai_model;
+pub mod chapter_heatmap;
 pub mod app;
 pub mod bookstore;
 pub mod covers;
 pub mod crypto;
 pub mod identity;
 pub mod library;
+pub mod reading_stats;
 mod import_http;
 pub mod local_books;
 pub mod source_config;

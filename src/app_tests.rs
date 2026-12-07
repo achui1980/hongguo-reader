@@ -5,6 +5,53 @@ use crate::{
 };
 use std::sync::mpsc;
 
+#[test]
+fn heatmap_only_end_advance_marks_read() {
+    let (mut app, _commands, _) = setup();
+    app.book = Some(book("100"));
+    app.replace_chapters(chapters());
+    app.selected_index = Some(0);
+    assert!(app.advance_from_reader_end(true));
+    assert!(!app.current_chapter_is_read());
+    app.loading = None;
+    app.selected_index = Some(0);
+    assert!(!app.current_chapter_is_read());
+    app.plaintext = "正文".into();
+    assert!(app.advance_from_reader_end(true));
+    assert!(!app.current_chapter_is_read());
+    app.selected_index = Some(0);
+    assert!(app.current_chapter_is_read());
+}
+
+#[test]
+fn book_search_counts_available_chapters_and_finds_exact_text_in_catalog_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reader-cache.sqlite");
+    let mut cache = crate::reader_cache::ReaderCache::open(&path).unwrap();
+    let mut catalog = chapters();
+    catalog.push(ChapterItem {
+        item_id: "12".into(),
+        title: "Unavailable".into(),
+        chapter_index: 2,
+    });
+    cache.put_chapter("100", "10", "星光");
+    cache.save_offline_body("100", "10", "旧城的星光").unwrap();
+    cache.put_chapter("100", "11", "🌟星光");
+    cache.put_chapter("101", "12", "星光");
+
+    let found =
+        crate::app::book_find::scan_cached(&path, "100", &catalog, "星光", || false).unwrap();
+    assert_eq!((found.scanned, found.total), (2, 3));
+    assert_eq!(
+        found
+            .hits
+            .iter()
+            .map(|hit| (hit.index, hit.start))
+            .collect::<Vec<_>>(),
+        vec![(0, 9), (1, 4)]
+    );
+}
+
 fn book(id: &str) -> Book {
     Book {
         book_id: id.into(),
@@ -419,4 +466,34 @@ fn native_ui_draws_large_unicode_chapter_without_laying_out_entire_body() {
         "drawing the reader must not start a bookstore request"
     );
     output.textures_delta.clear();
+}
+#[test]
+fn weekly_programmatic_scroll_and_refocus_do_not_activate() {
+    use crate::reading_stats::Sample;
+    let (mut app, _, _) = setup();
+    app.book = Some(book("100"));
+    app.replace_chapters(chapters());
+    app.selected_index = Some(0);
+    let start = Sample::now();
+    let at = |s| Sample {
+        mono: start.mono + std::time::Duration::from_secs(s),
+        utc: start.utc + chrono::TimeDelta::seconds(s as i64),
+    };
+    app.observe_reader_body(at(0), true, true, false);
+    app.observe_reader_body(at(1), true, false, false);
+    app.observe_reader_body(at(2), true, true, false);
+    app.observe_reader_body(at(3), true, true, true);
+    app.observe_reader_body(at(4), false, true, false);
+    app.observe_reader_body(at(5), true, true, false);
+    app.advance_reading_stats(at(6), None);
+    let date = start.utc.with_timezone(&chrono::Local).date_naive();
+    assert_eq!(app.reading_report_for_test(date).totals.reading_ms, 3000);
+}
+#[test]
+fn weekly_report_duration_labels() {
+    use crate::app::reading_report::format_duration;
+    assert_eq!(format_duration(0), "0 分钟");
+    assert_eq!(format_duration(1), "不到 1 分钟");
+    assert_eq!(format_duration(60_000), "1 分钟");
+    assert_eq!(format_duration(3_900_000), "1 小时 5 分钟");
 }

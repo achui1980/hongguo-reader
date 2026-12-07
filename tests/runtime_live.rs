@@ -21,6 +21,53 @@ fn receive(worker: &WorkerHandle) -> WorkerEvent {
 }
 
 #[test]
+#[ignore = "requires provisioned private runtime and performs live book/chapter GETs"]
+fn jiang_daren_opens_first_chapter() {
+    let worker = WorkerHandle::start(eframe::egui::Context::default());
+    let send = |generation, command| {
+        worker
+            .enqueue(WorkerRequest {
+                generation,
+                command,
+                retry_target: None,
+            })
+            .unwrap();
+    };
+    send(
+        1,
+        WorkerCommand::Search {
+            query: "那妖魔是姜大人".into(),
+        },
+    );
+    let WorkerEvent::SearchLoaded { page, .. } = receive(&worker) else {
+        panic!("expected search results")
+    };
+    let book_id = page
+        .books
+        .iter()
+        .find(|entry| entry.book.title.contains("那妖魔是姜大人"))
+        .expect("target book should be found")
+        .book
+        .book_id
+        .clone();
+    send(
+        2,
+        WorkerCommand::LoadBook {
+            book_id: book_id.clone(),
+        },
+    );
+    let WorkerEvent::BookLoaded { chapters, .. } = receive(&worker) else {
+        panic!("expected book catalog")
+    };
+    let item_id = chapters.first().expect("nonempty catalog").item_id.clone();
+    send(3, WorkerCommand::LoadChapter { book_id, item_id });
+    let WorkerEvent::ChapterLoaded { plaintext, .. } = receive(&worker) else {
+        panic!("expected chapter")
+    };
+    assert!(!plaintext.trim().is_empty());
+}
+
+#[test]
 #[ignore = "requires private runtime assets and performs paginated live search"]
 fn search_pagination_filters_non_novels() {
     let worker = WorkerHandle::start(eframe::egui::Context::default());
@@ -185,6 +232,58 @@ fn bookstore_two_pages_to_decrypted_chapter() {
     assert!(!plaintext.trim().is_empty());
     println!(
         "Verified two distinct bookstore pages, book detail/catalog and decrypted chapter (content not logged)"
+    );
+}
+
+#[test]
+#[ignore = "requires provisioned private runtime and performs cross-category GETs"]
+fn hot_browse_categories_are_available() {
+    let worker = WorkerHandle::start(eframe::egui::Context::default());
+    let mut failures = Vec::new();
+    for (generation, (category_id, name)) in hongguo_reader_demo::bookstore::CATEGORIES
+        .iter()
+        .enumerate()
+    {
+        if [512, 1141].contains(category_id) {
+            continue;
+        }
+        println!("Checking hot category {category_id} ({name})");
+        worker
+            .enqueue(WorkerRequest {
+                generation: generation as u64 + 1,
+                command: WorkerCommand::Browse {
+                    query: hongguo_reader_demo::bookstore::BrowseQuery {
+                        category_id: *category_id,
+                        ..Default::default()
+                    },
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            assert!(Instant::now() < deadline, "category request timed out");
+            match worker.try_recv() {
+                Ok(result) => match result.event {
+                    WorkerEvent::Progress { .. } => {}
+                    WorkerEvent::BrowseLoaded { .. } => break,
+                    WorkerEvent::Failed { message, .. } => {
+                        println!("Category {category_id}: {message}");
+                        failures.push(*category_id);
+                        break;
+                    }
+                    _ => panic!("expected browse result"),
+                },
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => panic!("reader worker disconnected"),
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "unavailable hot categories: {failures:?}"
     );
 }
 

@@ -1,7 +1,9 @@
 //! Local metadata and reading position only. Chapter bodies never enter this schema.
 use crate::{bookstore::ListingBook, model::Book, read_aloud::Voice};
+use crate::reading_stats::{ReadingDelta, ReadingStats, WeeklyReport};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     io::{self, Read, Write},
     path::PathBuf,
 };
@@ -21,6 +23,8 @@ pub struct SavedBook {
     pub origin: BookOrigin,
     pub listing: Option<ListingBook>,
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     pub position: Option<ReadingPosition>,
     #[serde(default)]
     pub catalog_ids: Option<Vec<String>>,
@@ -81,7 +85,13 @@ impl Default for Settings {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Library {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    read_chapters: BTreeMap<String, BTreeSet<String>>,
+    #[serde(skip_serializing_if = "ReadingStats::is_empty")]
+    reading_stats: ReadingStats,
     pub books: Vec<SavedBook>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<String>,
     pub settings: Settings,
     pub search_history: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,6 +108,99 @@ pub fn data_root() -> Option<PathBuf> {
         })
 }
 impl Library {
+    pub fn chapter_is_read(&self, book_id: &str, item_id: &str) -> bool {
+        self.read_chapters.get(book_id).is_some_and(|ids| ids.contains(item_id))
+    }
+
+    pub fn set_chapter_read(&mut self, book_id: &str, item_id: &str, read: bool) -> bool {
+        if read {
+            return self.read_chapters.entry(book_id.into()).or_default().insert(item_id.into());
+        }
+        let Some(ids) = self.read_chapters.get_mut(book_id) else { return false };
+        let changed = ids.remove(item_id);
+        if ids.is_empty() {
+            self.read_chapters.remove(book_id);
+        }
+        changed
+    }
+
+    pub fn add_reading_delta(&mut self, delta: ReadingDelta) {
+        self.reading_stats.add(delta);
+    }
+
+    pub fn weekly_report(&self, date: chrono::NaiveDate) -> WeeklyReport {
+        self.reading_stats.week(date)
+    }
+
+    pub fn groups(&self) -> &[String] {
+        &self.groups
+    }
+
+    fn validate_group(&self, name: &str, except: Option<&str>) -> Result<(), &'static str> {
+        if name.is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
+            return Err("分组名称须为 1–40 个字符，且不能包含控制字符。");
+        }
+        if matches!(name, "所有分组" | "未分组") {
+            return Err("这是书架保留的名称，请换一个。");
+        }
+        if self
+            .groups
+            .iter()
+            .any(|g| g == name && Some(g.as_str()) != except)
+        {
+            return Err("已有同名分组。");
+        }
+        Ok(())
+    }
+
+    pub fn create_group(&mut self, name: &str) -> Result<(), &'static str> {
+        let name = name.trim();
+        self.validate_group(name, None)?;
+        self.groups.push(name.into());
+        Ok(())
+    }
+
+    pub fn rename_group(&mut self, old: &str, name: &str) -> Result<(), &'static str> {
+        let name = name.trim();
+        self.validate_group(name, Some(old))?;
+        let group = self
+            .groups
+            .iter_mut()
+            .find(|g| g.as_str() == old)
+            .ok_or("分组不存在。")?;
+        *group = name.into();
+        for book in &mut self.books {
+            if book.group.as_deref() == Some(old) {
+                book.group = Some(name.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn delete_group(&mut self, name: &str) -> bool {
+        let Some(index) = self.groups.iter().position(|g| g == name) else {
+            return false;
+        };
+        self.groups.remove(index);
+        for book in &mut self.books {
+            if book.group.as_deref() == Some(name) {
+                book.group = None;
+            }
+        }
+        true
+    }
+
+    pub fn move_to_group(&mut self, id: &str, group: Option<&str>) -> bool {
+        if group.is_some_and(|name| !self.groups.iter().any(|g| g == name)) {
+            return false;
+        }
+        let Some(book) = self.books.iter_mut().find(|b| b.book.book_id == id) else {
+            return false;
+        };
+        book.group = group.map(str::to_owned);
+        true
+    }
+
     pub(crate) fn storage_root(&self) -> Option<PathBuf> {
         self.path.as_deref().and_then(std::path::Path::parent).map(std::path::Path::to_path_buf).or_else(data_root)
     }
@@ -134,6 +237,7 @@ impl Library {
             origin: BookOrigin::Local { format },
             listing: None,
             pinned: true,
+            group: None,
             position: None,
             catalog_ids: None,
             unread_updates: Vec::new(),
@@ -160,6 +264,13 @@ impl Library {
             21.0
         };
         for book in &mut library.books {
+            if book
+                .group
+                .as_ref()
+                .is_some_and(|name| !library.groups.contains(name))
+            {
+                book.group = None;
+            }
             for p in book.position.iter_mut().chain(book.bookmarks.iter_mut()) {
                 if !p.scroll.is_finite() || p.scroll < 0.0 {
                     p.scroll = 0.0;
@@ -237,6 +348,7 @@ impl Library {
                 origin: BookOrigin::Hongguo,
                 listing,
                 pinned: false,
+                group: None,
                 position: None,
                 catalog_ids: None,
                 unread_updates: Vec::new(),

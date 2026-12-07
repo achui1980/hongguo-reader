@@ -145,7 +145,7 @@ impl ReaderApp {
             item_id: chapter.item_id.clone(), title: chapter.title.clone(), chapter_index: i as u32,
         }).collect());
         self.book = Some(book);
-        self.local_book = Some(parsed);
+        self.local_book = Some(Arc::new(parsed));
         self.screen = Screen::Reader;
         self.continue_reading();
     }

@@ -523,6 +523,13 @@ enum AudioDownload {
     Finished(Result<std::path::PathBuf, String>),
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum ShelfGroupFilter {
+    All,
+    Ungrouped,
+    Group(String),
+}
+
 pub struct ReaderApp {
     pub browse: BrowseState,
     screen: Screen,
@@ -547,6 +554,7 @@ pub struct ReaderApp {
     layout_key: Option<(u64, usize, u32, u32)>,
     reading_scroll: f32,
     read_aloud: crate::read_aloud::ReadAloud,
+    reading_stats: reading_activity::ReadingActivity,
     audio_download: Option<AudioDownload>,
     whole_book_download: Option<WholeBookDownload>,
     download_notice: Option<String>,
@@ -576,6 +584,7 @@ pub struct ReaderApp {
     import_pending: bool,
     local_message: Option<String>,
     show_about: bool,
+    reading_report_week: Option<bool>,
     trends: Option<Vec<crate::search::TrendCell>>,
     catalog_query: String,
     catalog_filter: Option<(String, Vec<usize>)>,
@@ -586,19 +595,38 @@ pub struct ReaderApp {
     source_screen: Screen,
     discover_screen: Screen,
     shelf_query: String,
+    shelf_group: ShelfGroupFilter,
+    shelf_group_name: String,
+    shelf_group_error: Option<&'static str>,
+    shelf_group_confirm_delete: bool,
     shelf_favorites: bool,
     remove_candidate: Option<String>,
     update_target: Option<String>,
     update_message: Option<String>,
     show_reader_settings: bool,
+    ai_settings: AiSettings,
+    heatmap: Heatmap,
     show_reader_find: bool,
     imports: imports::Imports,
-    local_book: Option<crate::local_books::ParsedBook>,
+    local_book: Option<std::sync::Arc<crate::local_books::ParsedBook>>,
+    book_find: book_find::BookFind,
 }
 #[path = "app_import.rs"]
 mod imports;
 #[path = "app_tools.rs"]
 mod tools;
+#[path = "app_ai_settings.rs"]
+mod ai_settings;
+use ai_settings::AiSettings;
+#[path = "app_heatmap.rs"]
+mod heatmap;
+use heatmap::Heatmap;
+#[path = "app_reading_stats.rs"]
+mod reading_activity;
+#[path = "app_reading_report.rs"]
+pub(crate) mod reading_report;
+#[path = "app_book_find.rs"]
+pub(crate) mod book_find;
 
 #[cfg(test)]
 mod local_reader_tests {
@@ -662,6 +690,7 @@ impl ReaderApp {
             layout_key: None,
             reading_scroll: 0.0,
             read_aloud: crate::read_aloud::ReadAloud::default(),
+            reading_stats: Default::default(),
             audio_download: None,
             whole_book_download: None,
             download_notice: None,
@@ -692,7 +721,8 @@ impl ReaderApp {
                 .unwrap_or_default(),
             import_pending: false,
             local_message: None,
-            show_about: false,
+                show_about: false,
+                reading_report_week: None,
             trends: None,
             catalog_query: String::new(),
             catalog_filter: None,
@@ -703,14 +733,21 @@ impl ReaderApp {
             source_screen: Screen::Store,
             discover_screen: Screen::Store,
             shelf_query: String::new(),
+            shelf_group: ShelfGroupFilter::All,
+            shelf_group_name: String::new(),
+            shelf_group_error: None,
+            shelf_group_confirm_delete: false,
             shelf_favorites: false,
             remove_candidate: None,
             update_target: None,
             update_message: None,
             show_reader_settings: false,
+            ai_settings: AiSettings::load(),
+            heatmap: Heatmap::default(),
             show_reader_find: false,
             imports: Default::default(),
             local_book: None,
+            book_find: Default::default(),
         }
     }
     pub fn chapters(&self) -> &[ChapterItem] {
@@ -720,6 +757,7 @@ impl ReaderApp {
     pub(crate) fn replace_chapters(&mut self, chapters: Vec<ChapterItem>) {
         self.chapters = chapters;
         self.catalog_filter = None;
+        self.book_find = Default::default();
     }
 
     fn refresh_catalog_filter(&mut self) {
@@ -819,6 +857,7 @@ impl ReaderApp {
         self.resume = saved.position;
     }
     fn save_local(&mut self, force: bool) {
+        self.flush_reading_stats();
         if self.dirty && (force || self.last_save.elapsed().as_secs() >= 2) {
             match self.library.save() {
                 Ok(()) => {
@@ -1075,23 +1114,27 @@ impl ReaderApp {
         self.send(command.clone(), command, Stage::Detail);
     }
     fn clear_text(&mut self) {
+        self.end_reader_body();
+        self.book_find.jump = None;
         self.download_notice = None;
         self.read_aloud.stop();
         self.plaintext.clear();
         self.invalidate_chapter_find();
     }
     pub fn select_chapter(&mut self, index: usize) {
+        self.book_find.jump = None;
         let Some(book) = &self.book else {
             return;
         };
         let Some(chapter) = self.chapters.get(index) else {
             return;
         };
-        if let Some(local) = &self.local_book {
+        if let Some(local) = self.local_book.clone() {
             let Some(chapter) = local.chapters.get(index) else {
                 return;
             };
             self.read_aloud.stop();
+            self.end_reader_body();
             self.generation = self.generation.saturating_add(1);
             self.selected_index = Some(index);
             self.screen = Screen::Reader;
@@ -1120,6 +1163,36 @@ impl ReaderApp {
             && self.book.is_some()
             && adjacent(self.selected_index, self.chapters.len(), direction).is_some()
     }
+    fn current_chapter_identity(&self) -> Option<(&str, &str)> {
+        let book = self.book.as_ref()?;
+        let chapter = self.chapters.get(self.selected_index?)?;
+        Some((&book.book_id, &chapter.item_id))
+    }
+
+    pub(crate) fn current_chapter_is_read(&self) -> bool {
+        self.current_chapter_identity()
+            .is_some_and(|(book, item)| self.library.chapter_is_read(book, item))
+    }
+
+    fn set_current_chapter_read(&mut self, read: bool) {
+        if let Some((book, item)) = self.current_chapter_identity() {
+            let (book, item) = (book.to_owned(), item.to_owned());
+            self.dirty |= self.library.set_chapter_read(&book, &item, read);
+            self.heatmap.invalidate_preview();
+        }
+    }
+
+    pub(crate) fn advance_from_reader_end(&mut self, at_end: bool) -> bool {
+        if !self.can_navigate(Direction::Next) {
+            return false;
+        }
+        if at_end && !self.plaintext.trim().is_empty() && self.error.is_none() {
+            self.set_current_chapter_read(true);
+        }
+        self.navigate(Direction::Next);
+        true
+    }
+
     pub fn navigate(&mut self, direction: Direction) {
         if !self.can_navigate(direction) {
             return;
@@ -1289,6 +1362,7 @@ impl ReaderApp {
                     self.invalidate_chapter_find();
                     self.loading = None;
                     self.error = None;
+                    self.finish_book_find_jump();
                     if self.library.settings.preload {
                         if let Some(next) =
                             self.selected_index.and_then(|i| self.chapters.get(i + 1))

@@ -195,6 +195,74 @@ mod reader_settings_tests {
     }
 
     #[test]
+    fn weekly_report_view_switches_week_and_shows_empty_state() {
+        use crate::reading_stats::ReadingDelta;
+        use chrono::NaiveDate;
+
+        let (tx, _) = std::sync::mpsc::sync_channel(8);
+        let (_, rx) = std::sync::mpsc::sync_channel(8);
+        let mut app = ReaderApp::new(WorkerHandle::from_channels(tx, rx));
+        let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        app.library.add_reading_delta(ReadingDelta {
+            date: NaiveDate::from_ymd_opt(2026, 11, 24).unwrap(),
+            book_id: "old-book".into(),
+            title: "上周读的书".into(),
+            reading_ms: 60_000,
+            listening_ms: 120_000,
+        });
+        app.reading_report_week = Some(false);
+        let ctx = egui::Context::default();
+        let mut report_frame = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1120.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |_| app.reading_report_view(&ctx, today),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        report_frame(vec![]);
+        let current = report_frame(vec![]);
+        assert!(text_position(&current, "2026-11-30 至 2026-12-06").is_some());
+        assert!(text_position(&current, "暂无记录").is_some());
+        let pos = text_position(&current, "上周").unwrap();
+        for pressed in [true, false] {
+            report_frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ]);
+        }
+        let previous = report_frame(vec![]);
+        for label in [
+            "2026-11-23 至 2026-11-29",
+            "总时长 3 分钟",
+            "阅读 1 分钟 · 朗读 2 分钟",
+            "上周读的书 · 3 分钟",
+            "周一  11-23  0 分钟",
+            "周二  11-24  3 分钟",
+            "周三  11-25  0 分钟",
+            "周四  11-26  0 分钟",
+            "周五  11-27  0 分钟",
+            "周六  11-28  0 分钟",
+            "周日  11-29  0 分钟",
+        ] {
+            assert!(text_position(&previous, label).is_some(), "{label}");
+        }
+        assert!(text_position(&previous, "暂无记录").is_none());
+    }
+
+    #[test]
     fn text_selection_has_readable_contrast_in_both_themes() {
         fn luminance(color: Color32) -> f32 {
             let linear = |channel: u8| {
@@ -521,6 +589,9 @@ impl ReaderApp {
                         if ui.button("关于栖读").clicked() {
                             self.show_about = true;
                         }
+                        if ui.button("系统设置").clicked() {
+                            self.open_ai_settings();
+                        }
                         if ui.button("搜索 ⌘K").clicked() {
                             self.show_quick_search = true;
                             ui.memory_mut(|m| {
@@ -567,6 +638,7 @@ impl ReaderApp {
     }
 
     pub(super) fn draw_qidu(&mut self, ui: &mut egui::Ui) {
+        self.draw_ai_settings(ui.ctx());
         self.poll();
         self.poll_imports(ui.ctx());
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
@@ -685,12 +757,14 @@ impl ReaderApp {
         if self.screen != Screen::Reader {
             self.show_catalog = false;
             self.read_aloud.stop();
+            self.end_reader_body();
         }
         self.removal_dialog(ui.ctx());
         self.book_import_dialog(ui.ctx());
         self.source_import_dialog(ui.ctx());
         self.audio_download_window(ui.ctx());
         self.whole_book_download_window(ui.ctx());
+        self.reading_report_view(ui.ctx(), chrono::Local::now().date_naive());
         if self.show_about {
             let mut open = true;
             egui::Window::new("关于栖读")
@@ -710,6 +784,7 @@ impl ReaderApp {
             self.library.settings.night = self.night;
             self.dirty = true;
         }
+        self.draw_heatmap(ui.ctx());
         self.save_local(false);
         if self.dirty {
             ui.ctx()
@@ -722,6 +797,11 @@ impl ReaderApp {
         ui.weak("继续上次的故事，或去书城发现下一本。阅读记录仅保存在这台 Mac。");
         ui.add_space(24.0);
         self.library_tools(ui);
+        self.shelf_group_tools(ui);
+        if ui.button("阅读周报").clicked() {
+            self.flush_reading_stats();
+            self.reading_report_week = Some(false);
+        }
         ui.horizontal_wrapped(|ui| {
             if ui.button("导入书籍…").clicked() {
                 self.open_book_import();
@@ -769,6 +849,11 @@ impl ReaderApp {
             .iter()
             .filter(|b| {
                 (!self.shelf_favorites || b.pinned)
+                    && match &self.shelf_group {
+                        ShelfGroupFilter::All => true,
+                        ShelfGroupFilter::Ungrouped => b.group.is_none(),
+                        ShelfGroupFilter::Group(name) => b.group.as_ref() == Some(name),
+                    }
                     && (query.is_empty()
                         || b.book.title.to_lowercase().contains(&query)
                         || b.book.author.to_lowercase().contains(&query))
@@ -804,6 +889,108 @@ impl ReaderApp {
             self.open_saved_book(&id);
             self.read_first = read && !id.starts_with("local:");
         }
+    }
+
+    fn shelf_group_tools(&mut self, ui: &mut egui::Ui) {
+        use ShelfGroupFilter::{All, Group, Ungrouped};
+
+        let groups = self.library.groups().to_vec();
+        if matches!(&self.shelf_group, Group(name) if !groups.contains(name)) {
+            self.shelf_group = All;
+            self.shelf_group_confirm_delete = false;
+        }
+        ui.horizontal_wrapped(|ui| {
+            let before = self.shelf_group.clone();
+            egui::ComboBox::from_id_salt("shelf-group")
+                .selected_text(match &before {
+                    All => "所有分组",
+                    Ungrouped => "未分组",
+                    Group(name) => name,
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.shelf_group, All, "所有分组");
+                    ui.selectable_value(&mut self.shelf_group, Ungrouped, "未分组");
+                    for name in &groups {
+                        ui.selectable_value(&mut self.shelf_group, Group(name.clone()), name);
+                    }
+                });
+            if self.shelf_group != before {
+                self.shelf_group_error = None;
+                self.shelf_group_confirm_delete = false;
+            }
+            ui.menu_button("管理分组", |ui| {
+                if self.shelf_group_confirm_delete {
+                    if let Group(name) = self.shelf_group.clone() {
+                        ui.label(format!("删除「{name}」？书籍将移至未分组。"));
+                        if ui.button("确认删除").clicked() {
+                            self.dirty |= self.library.delete_group(&name);
+                            self.shelf_group = All;
+                            self.shelf_group_confirm_delete = false;
+                            ui.close();
+                        }
+                        if ui.button("取消").clicked() {
+                            self.shelf_group_confirm_delete = false;
+                        }
+                        return;
+                    }
+                }
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.shelf_group_name)
+                            .hint_text("输入分组名称"),
+                    )
+                    .changed()
+                {
+                    self.shelf_group_error = None;
+                }
+                let name = self.shelf_group_name.trim();
+                let mut result = None;
+                if ui.button("新建分组").clicked() {
+                    result = Some(self.library.create_group(name));
+                }
+                if let Group(old) = &self.shelf_group {
+                    if ui.button("重命名当前分组").clicked() {
+                        result = Some(self.library.rename_group(old, name));
+                    }
+                    if ui.button("删除当前分组…").clicked() {
+                        self.shelf_group_confirm_delete = true;
+                    }
+                }
+                if let Some(result) = result {
+                    self.shelf_group_error = result.err();
+                    if result.is_ok() {
+                        self.shelf_group = Group(name.to_owned());
+                        self.shelf_group_name.clear();
+                        self.dirty = true;
+                        ui.close();
+                    }
+                }
+                if let Some(error) = self.shelf_group_error {
+                    ui.label(error);
+                }
+            });
+        });
+    }
+
+    fn shelf_move_menu(&mut self, ui: &mut egui::Ui, id: &str) {
+        let group = self
+            .library
+            .books
+            .iter()
+            .find(|b| b.book.book_id == id)
+            .and_then(|b| b.group.clone());
+        ui.menu_button("移动到分组", |ui| {
+            let groups = self.library.groups().to_vec();
+            for dest in std::iter::once(None).chain(groups.iter().map(|name| Some(name.as_str()))) {
+                if ui
+                    .selectable_label(group.as_deref() == dest, dest.unwrap_or("未分组"))
+                    .clicked()
+                {
+                    self.dirty |= self.library.move_to_group(id, dest);
+                    ui.close();
+                }
+            }
+        });
     }
 
     fn removal_dialog(&mut self, ctx: &egui::Context) {
@@ -1273,7 +1460,7 @@ impl ReaderApp {
                                         RichText::new(format!("新增 {updates} 章未读")).strong(),
                                     );
                                 }
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     if !card.book.book_id.starts_with("local:")
                                         && ui
                                             .add_enabled(
@@ -1284,6 +1471,7 @@ impl ReaderApp {
                                     {
                                         self.check_book_updates(card.book.book_id.clone());
                                     }
+                                    self.shelf_move_menu(ui, &card.book.book_id);
                                     if ui.small_button("移除…").clicked() {
                                         self.remove_candidate = Some(card.book.book_id.clone());
                                     }
@@ -1905,7 +2093,7 @@ impl ReaderApp {
     }
 
     fn reader_view(&mut self, ui: &mut egui::Ui) {
-        use crate::read_aloud::{ReadAloud, Status, Voice};
+        use crate::read_aloud::{ReadAloud, SleepTimer, Status, Voice};
 
         self.read_aloud.poll();
         let compact = ui.available_width() < 660.0;
@@ -1922,6 +2110,19 @@ impl ReaderApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.menu_button("更多", |ui| {
+                    if ui.button("章节热力图").clicked() {
+                        self.heatmap.open = true;
+                        self.heatmap.invalidate_preview();
+                        ui.close();
+                    }
+                    let read = self.current_chapter_is_read();
+                    if ui.add_enabled(
+                        self.current_chapter_identity().is_some(),
+                        egui::Button::new(if read { "撤销本章已读" } else { "标记本章已读" }),
+                    ).clicked() {
+                        self.set_current_chapter_read(!read);
+                        ui.close();
+                    }
                     if ui.button("返回详情").clicked() {
                         self.screen = Screen::Detail;
                         ui.close();
@@ -1966,11 +2167,7 @@ impl ReaderApp {
                         },
                         |(byte, _)| byte,
                     );
-                    self.read_aloud.start(
-                        &self.plaintext,
-                        anchor,
-                        self.library.settings.read_aloud_voice,
-                    );
+                    self.start_reading_audio(anchor, ui.ctx());
                 }
                 if ui
                     .add_enabled(
@@ -2037,6 +2234,31 @@ impl ReaderApp {
                     {
                         self.read_aloud.toggle_pause();
                     }
+                    let timer = self.read_aloud.sleep_timer();
+                    let timer_label =
+                        match self.read_aloud.sleep_remaining(std::time::Instant::now()) {
+                            Some(remaining) => {
+                                let seconds =
+                                    remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+                                format!("定时 {:02}:{:02}", seconds / 60, seconds % 60)
+                            }
+                            None if timer == SleepTimer::ChapterEnd => "定时：本章结束".to_owned(),
+                            None => "定时停止".to_owned(),
+                        };
+                    ui.menu_button(timer_label, |ui| {
+                        for (option, label) in [
+                            (SleepTimer::Minutes15, "15 分钟后"),
+                            (SleepTimer::Minutes30, "30 分钟后"),
+                            (SleepTimer::ChapterEnd, "本章结束"),
+                            (SleepTimer::Off, "关闭定时"),
+                        ] {
+                            if ui.selectable_label(timer == option, label).clicked() {
+                                self.read_aloud
+                                    .set_sleep_timer(option, std::time::Instant::now());
+                                ui.close();
+                            }
+                        }
+                    });
                     if ui.button("停止").clicked() {
                         self.read_aloud.stop();
                     }
@@ -2047,21 +2269,7 @@ impl ReaderApp {
             }
         }
         if self.show_reader_find {
-            ui.horizontal(|ui| {
-                ui.label("章内查找");
-                ui.add(egui::TextEdit::singleline(&mut self.find_text).desired_width(200.0));
-                if ui.button("下一处").clicked() {
-                    self.find_in_chapter();
-                }
-                if ui.button("关闭").clicked() {
-                    self.show_reader_find = false;
-                    self.find_text.clear();
-                    self.local_message = None;
-                }
-            });
-            if let Some(message) = &self.local_message {
-                ui.weak(message);
-            }
+            self.draw_reader_find(ui);
         }
         ui.add_space(if ReadAloud::SUPPORTED { 4.0 } else { 12.0 });
         if let Some(chapter) = self.selected_index.and_then(|i| self.chapters.get(i)) {
@@ -2069,6 +2277,7 @@ impl ReaderApp {
         }
         ui.add_space(12.0);
         if self.plaintext.is_empty() {
+            self.end_reader_body();
             ui.weak(if self.loading.is_some() {
                 "正文正在路上…"
             } else if self.chapters.is_empty() {
@@ -2217,15 +2426,44 @@ impl ReaderApp {
                 }
             });
         });
-        self.reading_scroll = output.state.clamped_offset().y;
+        let offset = output.state.clamped_offset().y;
+        let body_keys_available = ui.memory(|m| m.focused().is_none());
+        let human_scroll = !restoring
+            && !follow
+            && !self.show_catalog
+            && !self.show_quick_search
+            && (offset - self.reading_scroll).abs() > 0.1
+            && ui.input(|input| {
+                let over_body = input
+                    .pointer
+                    .hover_pos()
+                    .is_some_and(|p| output.inner_rect.expand(12.0).contains(p));
+                over_body && (input.raw.events.iter().any(|event| matches!(event,
+                    egui::Event::MouseWheel { delta, source, .. }
+                        if delta.y != 0.0 && *source != egui::MouseWheelSource::Momentum
+                ) || matches!(event, egui::Event::PointerMoved(_) if input.pointer.primary_down()))
+                    || (body_keys_available
+                        && [egui::Key::PageUp, egui::Key::PageDown, egui::Key::Home, egui::Key::End]
+                            .into_iter().any(|key| input.key_pressed(key))))
+            });
+        let at = self.flush_reading_stats();
+        self.observe_reader_body(at, true, ui.input(|i| i.focused), human_scroll);
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(250));
+        self.reading_scroll = offset;
         self.remember_scroll(output.state.clamped_offset().y);
         let bottom = output.state.clamped_offset().y + output.inner_rect.height()
             >= output.content_size.y - 8.0;
         if let Some(turn) = turn {
-            self.navigate(turn);
+            if turn == Direction::Next {
+                self.advance_from_reader_end(bottom);
+            } else {
+                self.navigate(turn);
+            }
             return;
         }
         let downward = !restoring
+            && !follow
             && !self.show_catalog
             && !self.show_quick_search
             && downward_scroll(ui, output.inner_rect);
@@ -2234,11 +2472,12 @@ impl ReaderApp {
             bottom,
             downward,
             !restoring
+                && !follow
                 && self.library.settings.auto_next_chapter
                 && self.error.is_none()
                 && self.can_navigate(Direction::Next),
         ) {
-            self.navigate(Direction::Next);
+            self.advance_from_reader_end(bottom);
         }
     }
 
