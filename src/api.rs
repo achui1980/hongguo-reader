@@ -127,6 +127,7 @@ pub enum ApiError {
     Timeout,
     Http { status: u16 },
     ResponseTooLarge,
+    EmptyResponse,
     InvalidJson,
     InvalidShape,
     Business { code: i64 },
@@ -151,6 +152,9 @@ impl fmt::Display for ApiError {
             Self::Transport => "HTTP transport failed",
             Self::Timeout => "HTTP request deadline exceeded",
             Self::ResponseTooLarge => "response exceeds byte limit",
+            Self::EmptyResponse => {
+                "server returned an empty response; the request may have been rejected upstream"
+            }
             Self::InvalidJson => "response is not valid JSON",
             Self::InvalidShape => "response has an invalid shape",
             Self::Signer(_) | Self::Http { .. } | Self::Business { .. } => unreachable!(),
@@ -535,6 +539,9 @@ impl ApiClient {
             })?;
         if bytes.len() > self.max_response_bytes {
             return Err(ApiError::ResponseTooLarge);
+        }
+        if bytes.is_empty() {
+            return Err(ApiError::EmptyResponse);
         }
         Ok(bytes)
     }

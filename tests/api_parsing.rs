@@ -594,6 +594,31 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn empty_success_responses_report_upstream_failure_without_retries() {
+        for reply in [
+            response(200, b""),
+            response(204, b""),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
+                .to_vec(),
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec(),
+        ] {
+            let (url, rx, server) = server(reply, Duration::ZERO);
+            let mut api = client("ok", 1024, Duration::from_secs(2));
+            let error = api
+                .get_json::<hongguo_reader_demo::api::ChapterResponse>(url, HeaderMap::new())
+                .err()
+                .expect("an empty chapter response must fail");
+            assert_eq!(
+                error.to_string(),
+                "server returned an empty response; the request may have been rejected upstream"
+            );
+            assert!(error.source().is_none());
+            assert_eq!(rx.recv().unwrap().method, "GET");
+            assert_eq!(server.join().unwrap(), 0);
+        }
+    }
+
+    #[test]
     fn response_errors_are_distinct_bounded_and_redacted_without_retries() {
         let cases = [
             (response(503, b"PRIVATE_MARKER"), ApiError::Http { status: 503 }),

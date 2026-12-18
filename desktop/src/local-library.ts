@@ -38,6 +38,8 @@ export type ReadingSettings = {
   auto_scroll_speed: number;
   shelf_sort: number;
   read_aloud_voice: string;
+  read_aloud_speed: number;
+  prevent_sleep: boolean;
   read_aloud_follow: boolean;
 };
 
@@ -94,6 +96,8 @@ export const defaultReadingSettings: ReadingSettings = {
   auto_scroll_speed: 30,
   shelf_sort: 0,
   read_aloud_voice: "xiaoxiao",
+  read_aloud_speed: 1,
+  prevent_sleep: false,
   read_aloud_follow: true,
 };
 
@@ -117,8 +121,8 @@ export function savePosition(bookId: string, position: Position) {
 
 export function saveSettings(settings: ReadingSettings) {
   // Shelf responses also include legacy preferences: send only this command's contract.
-  const { font_size, line_height, text_width, paragraph_gap, reading_theme, reading_font, reading_align, reading_indent, reading_brightness, night, preload, auto_next_chapter, auto_scroll_speed, shelf_sort, read_aloud_voice, read_aloud_follow } = settings;
-  return invoke<void>("save_reading_settings", { settings: { font_size, line_height, text_width, paragraph_gap, reading_theme, reading_font, reading_align, reading_indent, reading_brightness, night, preload, auto_next_chapter, auto_scroll_speed, shelf_sort, read_aloud_voice, read_aloud_follow } });
+  const { font_size, line_height, text_width, paragraph_gap, reading_theme, reading_font, reading_align, reading_indent, reading_brightness, night, preload, auto_next_chapter, auto_scroll_speed, shelf_sort, read_aloud_voice, read_aloud_speed, prevent_sleep, read_aloud_follow } = settings;
+  return invoke<void>("save_reading_settings", { settings: { font_size, line_height, text_width, paragraph_gap, reading_theme, reading_font, reading_align, reading_indent, reading_brightness, night, preload, auto_next_chapter, auto_scroll_speed, shelf_sort, read_aloud_voice, read_aloud_speed, prevent_sleep, read_aloud_follow } });
 }
 
 export function readingStorageUsage() {
@@ -254,6 +258,9 @@ export function toggleReadAloudPause() {
 export function setReadAloudVoice(voice: string) {
   return invoke<ReadAloudSnapshot>("read_aloud_set_voice", { voice });
 }
+export function setReadAloudSpeed(speed: number) {
+  return invoke<ReadAloudSnapshot>("read_aloud_set_speed", { speed });
+}
 export function setReadAloudSleepTimer(timer: SleepTimerMode) {
   return invoke<ReadAloudSnapshot>("read_aloud_set_sleep_timer", { timer });
 }
@@ -262,6 +269,11 @@ export function stopReadAloud() {
 }
 
 export type DownloadTaskKind = "chapter_audio" | "book_text" | "book_audio" | "txt_export";
+export type DownloadRetryRequest =
+  | { kind: "book_text"; book_id: string; origin?: BookSource }
+  | { kind: "txt_export"; request: { book_id: string; chapter_id: string | null; origin?: BookSource; path: string } }
+  | { kind: "chapter_audio"; request: { book_id: string; chapter_id: string; origin?: BookSource; path: string; voice?: string } }
+  | { kind: "book_audio"; request: { book_id: string; origin?: BookSource; folder: string; voice?: string } };
 export type DownloadStatus = "idle" | "running" | "finished" | "failed" | "cancelled";
 
 export type DownloadSnapshot = {
@@ -363,6 +375,10 @@ export function pickAudioExportFolder() {
   return invoke<string | null>("pick_audio_export_folder");
 }
 
+export function pickTxtExportFile(defaultName?: string) {
+  return invoke<string | null>("pick_txt_export_file", { defaultName });
+}
+
 export type ObserveReaderRequest = {
   visible: boolean;
   focused: boolean;
@@ -412,6 +428,15 @@ export function observeReaderActivity(request: ObserveReaderRequest) {
 
 export function flushReadingStats() {
   return invoke<void>("reading_stats_flush");
+}
+
+export type PowerSnapshot = { supported: boolean; active: boolean };
+export async function readPowerState(): Promise<PowerSnapshot> {
+  if (!isTauri()) return { supported: false, active: false };
+  return invoke<PowerSnapshot>("power_state");
+}
+export function setPowerActive(active: boolean) {
+  return invoke<PowerSnapshot>("power_set_active", { active });
 }
 
 export function readWeeklyReport(previousWeek = false) {

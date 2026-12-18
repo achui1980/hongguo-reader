@@ -185,6 +185,8 @@ mod tests {
             auto_scroll_speed: None,
             shelf_sort: Some(2),
             read_aloud_voice: Some("yunxi".into()),
+            read_aloud_speed: None,
+            prevent_sleep: None,
             read_aloud_follow: Some(false),
             reading_theme: None,
             reading_font: None,
@@ -247,6 +249,82 @@ mod tests {
         invalid.auto_scroll_speed = Some(101);
         assert!(reader.save_settings(invalid).is_err());
         assert_eq!(reader.shelf().unwrap().settings.auto_scroll_speed, 75);
+    }
+
+    #[test]
+    fn read_aloud_speed_defaults_for_old_libraries_and_validates_persisted_range() {
+        let (directory, _) = fixture();
+        let path = directory.path().join("library.json");
+        let reader = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
+        assert_eq!(
+            serde_json::to_value(reader.shelf().unwrap().settings).unwrap()["read_aloud_speed"],
+            1.0
+        );
+
+        let mut settings = serde_json::to_value(preferences()).unwrap();
+        settings["read_aloud_speed"] = serde_json::json!(0.5);
+        reader
+            .save_settings(serde_json::from_value(settings.clone()).unwrap())
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(reader.shelf().unwrap().settings).unwrap()["read_aloud_speed"],
+            0.5
+        );
+
+        settings["read_aloud_speed"] = serde_json::json!(2.0);
+        reader
+            .save_settings(serde_json::from_value(settings.clone()).unwrap())
+            .unwrap();
+        settings["read_aloud_speed"] = serde_json::json!(2.1);
+        assert!(reader
+            .save_settings(serde_json::from_value(settings.clone()).unwrap())
+            .is_err());
+        settings["read_aloud_speed"] = serde_json::json!(0.0);
+        assert!(reader
+            .save_settings(serde_json::from_value(settings).unwrap())
+            .is_err());
+
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        raw["settings"].as_object_mut().unwrap().remove("read_aloud_speed");
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        drop(reader);
+        let old_reader = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
+        assert_eq!(
+            serde_json::to_value(old_reader.shelf().unwrap().settings).unwrap()["read_aloud_speed"],
+            1.0
+        );
+    }
+
+    #[test]
+    fn prevent_sleep_defaults_off_for_old_libraries_and_persists_when_enabled() {
+        let (directory, _) = fixture();
+        let reader = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
+        let mut settings = serde_json::to_value(preferences()).unwrap();
+        settings["prevent_sleep"] = serde_json::json!(true);
+        reader
+            .save_settings(serde_json::from_value(settings).unwrap())
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(reader.shelf().unwrap().settings).unwrap()["prevent_sleep"],
+            true
+        );
+
+        let path = directory.path().join("library.json");
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        raw["settings"].as_object_mut().unwrap().remove("prevent_sleep");
+        std::fs::write(
+            directory.path().join("library.json"),
+            serde_json::to_vec(&raw).unwrap(),
+        )
+        .unwrap();
+        drop(reader);
+        let old_reader = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
+        assert_eq!(
+            serde_json::to_value(old_reader.shelf().unwrap().settings).unwrap()["prevent_sleep"],
+            false
+        );
     }
 
     #[test]
@@ -424,6 +502,10 @@ pub struct ReadingPreferences {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) read_aloud_voice: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) read_aloud_speed: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) prevent_sleep: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) read_aloud_follow: Option<bool>,
 }
 
@@ -592,6 +674,12 @@ impl PreviewLibrary {
         }
         if settings.auto_scroll_speed.is_some_and(|speed| !(10..=100).contains(&speed)) {
             return Err("无效的自动滚动速度".into());
+        }
+        if settings
+            .read_aloud_speed
+            .is_some_and(|speed| !speed.is_finite() || !(0.5..=2.0).contains(&speed))
+        {
+            return Err("朗读速度必须在 0.5 到 2.0 倍之间".into());
         }
         if let Some(voice_id) = &settings.read_aloud_voice
             && hongguo_reader_demo::read_aloud::Voice::parse_id(voice_id).is_none()

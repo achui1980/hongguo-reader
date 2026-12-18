@@ -1021,6 +1021,9 @@ mod tests {
             fn empty(&self) -> bool {
                 self.0.load(Ordering::Acquire)
             }
+            fn set_speed(&self, _speed: f32, _restart: bool) -> Result<(), String> {
+                Ok(())
+            }
         }
         struct HoldOutput(Arc<AtomicBool>);
         impl SpeechOutput for HoldOutput {

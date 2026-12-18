@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { BookOpen, List, Maximize2, Minimize2, Moon, Search, Sun, Type, Volume2, X } from "lucide-react";
+import { BookOpen, Download, History, List, Maximize2, Minimize2, Moon, Search, Sun, Type, Volume2, X } from "lucide-react";
 import { Dialog, Popover } from "radix-ui";
 import { Button } from "./components/ui/button";
 import { LocalReader, type ReaderHandle } from "./LocalReader";
 import { ReaderAloud } from "./ReaderAloud";
-import { DownloadMenuPopover, DownloadTaskBar, Mp3ExportDialog, TxtExportDialog, type Mp3ExportDialogMode } from "./ReaderDownloads";
+import { DownloadMenuPopover, DownloadTaskBar, DownloadTaskCenter, Mp3ExportDialog, TxtExportDialog, type Mp3ExportDialogMode } from "./ReaderDownloads";
 import { ReaderFind } from "./ReaderFind";
 import { ReaderAuxDialogs } from "./ReaderAuxDialogs";
 import { ApplicationManagement } from "./ApplicationManagement";
@@ -16,7 +16,7 @@ import { Bookmarks } from "./Bookmarks";
 import { BookCover } from "./BookCover";
 import { BackupRestoreDialog, BookImportDialog, GroupManager, RemovalConfirmDialog, SourceConfigDialog, type GroupFilter } from "./ShelfTools";
 import { WeeklyReportDialog } from "./WeeklyReportDialog";
-import { cancelDownloadTask, defaultReadingSettings, dismissDownloadTask, downloadOfflineChapter, flushReadingStats, moveShelfBookGroup, observeReaderActivity, readAloudOptions, readAloudState, readChapter, readDownloadTaskState, readShelf, savePosition, saveSettings, setChapterRead, setReadAloudSleepTimer, setReadAloudVoice, setShelfPin, shutdownDownloadTask, shutdownHeatmap, startBookTextDownload, startReadAloud, stopReadAloud, toggleReadAloudPause, type BookSource, type DownloadSnapshot, type DownloadStatus, type LocalChapter, type Position, type ReadAloudSnapshot, type ReadingSettings, type ShelfBook, type SleepTimerMode, type VoiceOption } from "./local-library";
+import { cancelDownloadTask, defaultReadingSettings, dismissDownloadTask, downloadOfflineChapter, flushReadingStats, moveShelfBookGroup, observeReaderActivity, readAloudOptions, readAloudState, readChapter, readDownloadTaskState, readPowerState, readShelf, savePosition, saveSettings, setChapterRead, setPowerActive, setReadAloudSleepTimer, setReadAloudSpeed, setReadAloudVoice, setShelfPin, shutdownDownloadTask, shutdownHeatmap, startBookAudioExport, startBookTextDownload, startChapterAudioExport, startReadAloud, startTxtExport, stopReadAloud, toggleReadAloudPause, type BookSource, type DownloadRetryRequest, type DownloadSnapshot, type DownloadStatus, type LocalChapter, type Position, type ReadAloudSnapshot, type ReadingSettings, type ShelfBook, type SleepTimerMode, type VoiceOption } from "./local-library";
 import { checkOnlineUpdates, clearOnlineCache, readOnlineChapter, saveOnlinePosition } from "./online-library";
 import { SaveQueue, type SaveState } from "./persistence";
 
@@ -26,6 +26,8 @@ const scenes = [
   ["reader", "沉浸阅读"],
 ] as const;
 type Scene = (typeof scenes)[number][0];
+type AutoScrollTimerMode = "off" | "minutes15" | "minutes30" | "chapter_end";
+type ReadingReturn = { bookId: string; bookTitle: string; origin: BookSource; chapterId: string; position: Position };
 
 export function App() {
   const [scene, setScene] = useState<Scene>("collection");
@@ -60,6 +62,10 @@ export function App() {
   const [filter, setFilter] = useState("");
   const [collection, setCollection] = useState<"pinned" | "history" | "all">("pinned");
   const [request, setRequest] = useState<{ bookId: string; origin?: BookSource; chapterId?: string; position?: Position; find?: TextMatch & { query: string } }>();
+  const [readingHistory, setReadingHistory] = useState<ReadingReturn[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyError, setHistoryError] = useState<string>();
+  const returningHistory = useRef(false);
   const [result, setResult] = useState<{ request: typeof request; chapter?: LocalChapter; error?: string; findError?: string }>();
   const [catalogOpen, setCatalogOpen] = useState(false);
   const activeCatalogChapter = useRef<HTMLButtonElement>(null);
@@ -67,6 +73,8 @@ export function App() {
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
   const [autoScroll, setAutoScroll] = useState<"off" | "running" | "paused">("off");
+  const [autoScrollTimer, setAutoScrollTimer] = useState<AutoScrollTimerMode>("off");
+  const [autoScrollDeadline, setAutoScrollDeadline] = useState<number>();
   const [findOpen, setFindOpen] = useState(false);
   const [auxOverlayOpen, setAuxOverlayOpen] = useState(false);
   const [readStateError, setReadStateError] = useState<string>();
@@ -79,9 +87,14 @@ export function App() {
   const [aloudOpen, setAloudOpen] = useState(false);
   const [aloudStarting, setAloudStarting] = useState(false);
   const [aloudState, setAloudState] = useState<ReadAloudSnapshot>({ supported: false, status: "idle", sleep_timer: "off" });
+  const [powerSupported, setPowerSupported] = useState(false);
+  const [powerError, setPowerError] = useState<string>();
   const aloudRevision = useRef(0);
   const aloudTarget = useRef<{ bookId: string; chapterId: string } | undefined>(undefined);
   const [downloadMenuOpen, setDownloadMenuOpen] = useState(false);
+  const [downloadCenterOpen, setDownloadCenterOpen] = useState(false);
+  const [downloadRetryRequest, setDownloadRetryRequest] = useState<DownloadRetryRequest>();
+  const [downloadRetryError, setDownloadRetryError] = useState<string>();
   const [mp3ExportMode, setMp3ExportMode] = useState<Mp3ExportDialogMode>(null);
   const [txtExportMode, setTxtExportMode] = useState<Mp3ExportDialogMode>(null);
   const [savingChapterText, setSavingChapterText] = useState(false);
@@ -114,6 +127,7 @@ export function App() {
   const reader = useRef<ReaderHandle>(null);
   const pendingSettings = useRef<ReadingSettings | undefined>(undefined);
   const settingsTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const powerQueue = useRef(Promise.resolve());
 
   const flushSettings = useCallback(() => {
     clearTimeout(settingsTimer.current);
@@ -130,6 +144,27 @@ export function App() {
     setSaveState((previous) => ({ ...previous, pending: true }));
     clearTimeout(settingsTimer.current);
     settingsTimer.current = setTimeout(flushSettings, 350);
+  }
+
+  async function retryDownloadTask() {
+    const retry = downloadRetryRequest;
+    if (!retry || downloadState.status === "running") return;
+    setDownloadRetryError(undefined);
+    try {
+      flushSettings();
+      await saves.flush();
+      const snap = retry.kind === "book_text"
+        ? await startBookTextDownload({ book_id: retry.book_id, origin: retry.origin })
+        : retry.kind === "txt_export"
+          ? await startTxtExport(retry.request)
+          : retry.kind === "chapter_audio"
+            ? await startChapterAudioExport(retry.request)
+            : await startBookAudioExport(retry.request);
+      setDownloadState(snap);
+      bumpDownloadPoll();
+    } catch (error) {
+      setDownloadRetryError(String(error));
+    }
   }
 
   const onPosition = useCallback((bookId: string, position: Position, origin: BookSource = "local") => {
@@ -219,6 +254,9 @@ export function App() {
         reader.current?.capture();
         flushSettings();
         await stopReadAloud().catch(() => {});
+        await setPowerActive(false).catch((error: unknown) => {
+          setPowerError(`无法释放系统防休眠：${String(error)}`);
+        });
         await observeReaderActivity({ visible: false, focused: false }).catch(() => {});
         await flushReadingStats().catch(() => {});
         downloadPollRevision.current += 1;
@@ -288,6 +326,11 @@ export function App() {
       setAloudVoices(options.voices);
       setAloudState((prev) => ({ ...prev, supported: options.supported }));
     }).catch(() => {});
+    void readPowerState().then((snapshot) => {
+      if (active) setPowerSupported(snapshot.supported);
+    }).catch((error: unknown) => {
+      if (active) setPowerError(`无法读取防休眠支持状态：${String(error)}`);
+    });
     void readDownloadTaskState().then((snap) => {
       if (active) setDownloadState(snap);
     }).catch(() => {});
@@ -297,17 +340,43 @@ export function App() {
 
   useEffect(() => {
     if (!request) return;
+    const activeRequest = request;
     let current = true;
-    const load = request.origin === "hongguo" ? readOnlineChapter : readChapter;
-    flushSettings();
-    saves.flush().then(() => load(request.bookId, request.chapterId)).then(
-      (chapter) => {
+    const load = activeRequest.origin === "hongguo" ? readOnlineChapter : readChapter;
+    const historyReturn = returningHistory.current;
+    if (!historyReturn) setHistoryError(undefined);
+    async function loadRequest() {
+      try {
+        flushSettings();
+        await saves.flush();
+      } catch (error) {
         if (!current) return;
-        const invalid = request.find && !matchStillValid(chapter.chapter_text, request.find, request.find.query);
-        setResult({ request, chapter: request.position && !invalid ? { ...chapter, position: request.position } : chapter, findError: invalid ? "章节正文已变化，请重新查找。" : undefined });
-      },
-      (error: unknown) => { if (current) setResult({ request, error: String(error) }); },
-    );
+        if (historyReturn) {
+          returningHistory.current = false;
+          setHistoryError(`无法返回到该阅读位置：保存当前位置失败（${String(error)}），请修复保存问题后重试。`);
+        }
+        setResult({ request, error: String(error) });
+        return;
+      }
+      try {
+        const chapter = await load(activeRequest.bookId, activeRequest.chapterId);
+        if (!current) return;
+        if (historyReturn) {
+          returningHistory.current = false;
+        }
+        setHistoryError(undefined);
+        const invalid = activeRequest.find && !matchStillValid(chapter.chapter_text, activeRequest.find, activeRequest.find.query);
+        setResult({ request: activeRequest, chapter: activeRequest.position && !invalid ? { ...chapter, position: activeRequest.position } : chapter, findError: invalid ? "章节正文已变化，请重新查找。" : undefined });
+      } catch (error) {
+        if (!current) return;
+        if (historyReturn) {
+          returningHistory.current = false;
+          setHistoryError(`无法返回到该阅读位置：${String(error)}。书籍或章节可能已删除，或暂时无法读取。`);
+        }
+        setResult({ request: activeRequest, error: String(error) });
+      }
+    }
+    void loadRequest();
     return () => { current = false; };
   }, [request, saves, flushSettings]);
 
@@ -495,6 +564,11 @@ export function App() {
         book_id: targetChapter.book_id,
         origin: targetChapter.origin ?? request?.origin,
       });
+      setDownloadRetryRequest({
+        kind: "book_text",
+        book_id: targetChapter.book_id,
+        origin: targetChapter.origin ?? request?.origin,
+      });
       bumpDownloadPoll();
       setDownloadState(snap);
       await loadShelf(false);
@@ -516,14 +590,46 @@ export function App() {
 
   function closeFind() { setFindOpen(false); setFindTarget(undefined); reader.current?.locate(undefined); findButton.current?.focus(); }
 
-  const anyModalOrPopoverOpen = catalogOpen || layoutOpen || bookmarksOpen || downloadMenuOpen || mp3ExportMode !== null || txtExportMode !== null || weeklyReportOpen || auxOverlayOpen;
+  const anyModalOrPopoverOpen = catalogOpen || layoutOpen || bookmarksOpen || historyOpen || downloadMenuOpen || downloadCenterOpen || mp3ExportMode !== null || txtExportMode !== null || weeklyReportOpen || auxOverlayOpen;
 
   useEffect(() => {
-    if (scene !== "reader" || chapterError) setAutoScroll("off");
+    if (scene !== "reader" || chapterError) {
+      setAutoScroll("off");
+      setAutoScrollDeadline(undefined);
+    }
     else if (anyModalOrPopoverOpen || findOpen || aloudState.status !== "idle" || !windowFocused) {
       setAutoScroll((current) => current === "running" ? "paused" : current);
     }
   }, [scene, chapterError, anyModalOrPopoverOpen, findOpen, aloudState.status, windowFocused]);
+
+  useEffect(() => {
+    if (autoScroll === "off" || !autoScrollDeadline) return;
+    const expire = () => {
+      if (Date.now() >= autoScrollDeadline) {
+        setAutoScroll("off");
+        setAutoScrollDeadline(undefined);
+      }
+    };
+    expire();
+    const timer = setInterval(expire, 250);
+    return () => clearInterval(timer);
+  }, [autoScroll, autoScrollDeadline]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    const active = settings.prevent_sleep && (
+      (autoScroll === "running" && windowFocused)
+      || aloudState.status === "playing"
+    );
+    const operation = powerQueue.current.then(() => setPowerActive(active));
+    powerQueue.current = operation.then(() => undefined, () => undefined);
+    void operation.then((snapshot) => {
+      setPowerSupported(snapshot.supported);
+      setPowerError(undefined);
+    }).catch((error: unknown) => {
+      setPowerError(`无法${active ? "启用" : "释放"}系统防休眠：${String(error)}`);
+    });
+  }, [settings.prevent_sleep, autoScroll, aloudState.status, windowFocused]);
 
   useEffect(() => {
     if (scene !== "reader") {
@@ -619,8 +725,46 @@ export function App() {
     }
   }
 
-  async function selectChapter(chapterId: string, markCurrentRead = false) {
+  function recordReadingReturn() {
+    if (!chapter) return;
+    const position = reader.current?.capture();
+    if (!position) return;
+    setHistoryError(undefined);
+    setReadingHistory((history) => [
+      {
+        bookId: chapter.book_id,
+        bookTitle: chapter.book_title,
+        origin: chapter.origin ?? request?.origin ?? "local",
+        chapterId: chapter.chapter_id,
+        position,
+      },
+      ...history,
+    ].slice(0, 10));
+  }
+
+  function returnToReadingLocation(location: ReadingReturn) {
+    reader.current?.capture();
+    setAutoScroll("off");
+    setAutoScrollDeadline(undefined);
+    if (aloudState.status !== "idle" || aloudState.error) stopAloud(false);
+    setHistoryError(undefined);
+    returningHistory.current = true;
+    setRequest({
+      bookId: location.bookId,
+      origin: location.origin,
+      chapterId: location.chapterId,
+      position: location.position,
+    });
+    setHistoryOpen(false);
+  }
+
+  async function selectChapter(chapterId: string, markCurrentRead = false, saveReturn = false) {
+    if (saveReturn) recordReadingReturn();
     setFindTarget(undefined);
+    if (!markCurrentRead) {
+      setAutoScroll("off");
+      setAutoScrollDeadline(undefined);
+    }
     if (chapter && chapter.chapter_id !== chapterId) {
       if (markCurrentRead && !chapter.is_read && chapter.chapter_text.trim()) {
         await persistChapterRead(chapter, true);
@@ -703,6 +847,11 @@ export function App() {
           预载下一章
         </label>
         <label className="layout-checkbox">
+          <input aria-label="防止系统休眠" type="checkbox" checked={settings.prevent_sleep} disabled={!powerSupported} onChange={(event) => changeSettings({ ...settings, prevent_sleep: event.target.checked })} />
+          防止系统休眠{!powerSupported && "（仅 macOS 支持）"}
+        </label>
+        {powerError && <p role="alert" className="save-error">{powerError}</p>}
+        <label className="layout-checkbox">
           <input aria-label="夜间模式" type="checkbox" checked={night} onChange={(event) => changeSettings({ ...settings, night: event.target.checked })} />
           夜间模式
         </label>
@@ -712,11 +861,56 @@ export function App() {
 
   const autoScrollControl = (
     <div className="auto-scroll-controls">
-      <Button variant="ghost" aria-label={autoScroll === "off" ? "自动滚动" : autoScroll === "running" ? "暂停自动滚动" : "继续自动滚动"} onClick={() => setAutoScroll(autoScroll === "running" ? "paused" : "running")}>
+      <Button variant="ghost" aria-label={autoScroll === "off" ? "自动滚动" : autoScroll === "running" ? "暂停自动滚动" : "继续自动滚动"} onClick={() => {
+        if (autoScroll === "running") setAutoScroll("paused");
+        else {
+          if (autoScroll === "off") {
+            const duration = autoScrollTimer === "minutes15" ? 15 * 60_000 : autoScrollTimer === "minutes30" ? 30 * 60_000 : undefined;
+            setAutoScrollDeadline(duration ? Date.now() + duration : undefined);
+          }
+          setAutoScroll("running");
+        }
+      }}>
         {autoScroll === "running" ? "暂停滚动" : autoScroll === "paused" ? "继续滚动" : "自动滚动"}
       </Button>
+      <label>定时停止
+        <select aria-label="自动滚动定时" value={autoScrollTimer} onChange={(event) => {
+          const timer = event.target.value as AutoScrollTimerMode;
+          setAutoScrollTimer(timer);
+          const duration = timer === "minutes15" ? 15 * 60_000 : timer === "minutes30" ? 30 * 60_000 : undefined;
+          setAutoScrollDeadline(autoScroll !== "off" && duration ? Date.now() + duration : undefined);
+        }}>
+          <option value="off">关闭定时</option>
+          <option value="minutes15">15 分钟</option>
+          <option value="minutes30">30 分钟</option>
+          <option value="chapter_end">本章结束</option>
+        </select>
+      </label>
       {autoScroll !== "off" && <label>速度 <input aria-label="自动滚动速度" type="range" min="10" max="100" step="5" value={settings.auto_scroll_speed} onChange={(event) => changeSettings({ ...settings, auto_scroll_speed: event.target.valueAsNumber })} /></label>}
     </div>
+  );
+
+  const readingHistoryControl = (
+    <Popover.Root open={historyOpen} onOpenChange={(open) => { setHistoryOpen(open); if (open) setHistoryError(undefined); }}>
+      <Popover.Trigger asChild>
+        <Button aria-label="阅读位置历史" title="阅读位置历史" size="icon" variant="ghost" disabled={!readingHistory.length}>
+          <History />
+        </Button>
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Content className="layout-panel position-history-panel" align="end" sideOffset={10}>
+          <strong>最近跳转前的位置</strong>
+          {historyError && <p role="alert" className="save-error">{historyError}</p>}
+          <ol>{readingHistory.map((location, index) => (
+            <li key={`${location.bookId}/${location.chapterId}/${location.position.text_anchor?.[0] ?? location.position.scroll}/${index}`}>
+              <Button variant="ghost" onClick={() => returnToReadingLocation(location)}>
+                《{location.bookTitle}》 · {location.position.chapter_title}
+              </Button>
+            </li>
+          ))}</ol>
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
   );
 
   return (
@@ -736,8 +930,12 @@ export function App() {
           ))}
         </nav>
         <div className="actions">
+          <Button aria-label="下载任务中心" title="下载任务中心" size="icon" variant="ghost" onClick={() => setDownloadCenterOpen(true)}>
+            <Download />
+          </Button>
           {reading && <>
             {autoScrollControl}
+            {readingHistoryControl}
             {aloudState.supported && (
               <Button
                 ref={aloudButton}
@@ -760,7 +958,7 @@ export function App() {
               if (findOpen) closeFind(); else { setFindOpen(true); setFindFocus((value) => value + 1); }
             }}><Search /></Button>
             <Bookmarks key={chapter.book_id} chapter={chapter} open={bookmarksOpen} onOpenChange={setBookmarksOpen} writable={writable} saves={saves}
-              snapshot={() => reader.current?.capture()} onJump={(position) => { setFindTarget(undefined); setRequest({ bookId: chapter.book_id, origin: chapter.origin ?? request?.origin, chapterId: position.item_id, position }); }} />
+              snapshot={() => reader.current?.capture()} onJump={(position) => { recordReadingReturn(); setAutoScroll("off"); setAutoScrollDeadline(undefined); if (aloudState.status !== "idle" || aloudState.error) stopAloud(false); setFindTarget(undefined); setRequest({ bookId: chapter.book_id, origin: chapter.origin ?? request?.origin, chapterId: position.item_id, position }); }} />
             <DownloadMenuPopover
               open={downloadMenuOpen}
               onOpenChange={setDownloadMenuOpen}
@@ -798,7 +996,7 @@ export function App() {
                 <Dialog.Content className="catalog-panel" aria-describedby={undefined} onOpenAutoFocus={() => activeCatalogChapter.current?.scrollIntoView({ block: "center" })}>
                   <header><Dialog.Title>目录</Dialog.Title><Dialog.Close asChild><Button aria-label="关闭目录" size="icon" variant="ghost"><X /></Button></Dialog.Close></header>
                   <ol>{chapter.catalog.map(({ id, title }) => (
-                    <li key={id}><Button ref={id === chapter.chapter_id ? activeCatalogChapter : undefined} variant="ghost" aria-current={id === chapter.chapter_id ? "true" : undefined} onClick={() => selectChapter(id)}>{title}</Button></li>
+                    <li key={id}><Button ref={id === chapter.chapter_id ? activeCatalogChapter : undefined} variant="ghost" aria-current={id === chapter.chapter_id ? "true" : undefined} onClick={() => void selectChapter(id, false, true)}>{title}</Button></li>
                   ))}</ol>
                 </Dialog.Content>
               </Dialog.Portal>
@@ -812,7 +1010,9 @@ export function App() {
         </div>
       </div> : (
         <div className="focus-controls">
+          {reading && <Button aria-label="下载任务中心" title="下载任务中心" size="icon" variant="ghost" onClick={() => setDownloadCenterOpen(true)}><Download /></Button>}
           {reading && !findOpen && !aloudOpen && aloudState.status === "idle" && autoScrollControl}
+            {reading && readingHistoryControl}
           {reading && layoutControl}
           <Button aria-label="退出专注" title="退出专注 (F11 / Esc)" size="icon" variant="ghost" onClick={() => { setLayoutOpen(false); setFocusMode(false); }}><Minimize2 /></Button>
         </div>
@@ -822,6 +1022,7 @@ export function App() {
           open={aloudOpen || aloudState.status !== "idle"}
           voices={aloudVoices}
           voice={settings.read_aloud_voice}
+          speed={settings.read_aloud_speed}
           follow={settings.read_aloud_follow}
           canStart={Boolean(chapter?.chapter_text.trim())}
           starting={aloudStarting}
@@ -833,6 +1034,17 @@ export function App() {
               void setReadAloudVoice(voice)
                 .then((snap) => { if (aloudRevision.current === rev) setAloudState(snap); })
                 .catch(() => {});
+            }
+          }}
+          onSpeedChange={(speed) => {
+            changeSettings({ ...settings, read_aloud_speed: speed });
+            if (isTauri()) {
+              const rev = aloudRevision.current;
+              void setReadAloudSpeed(speed)
+                .then((snap) => { if (aloudRevision.current === rev) setAloudState(snap); })
+                .catch((error: unknown) => {
+                  if (aloudRevision.current === rev) setAloudState((prev) => ({ ...prev, error: String(error) }));
+                });
             }
           }}
           onFollowChange={(follow) => changeSettings({ ...settings, read_aloud_follow: follow })}
@@ -856,7 +1068,10 @@ export function App() {
       {scene === "reader" && request && <ReaderFind key={request.bookId} bookId={request.bookId} chapter={chapter} cachedOnly={request.origin === "hongguo"} open={findOpen} focusKey={findFocus} onClose={closeFind}
         jumpError={result?.request === request ? result.findError : undefined}
         onLocate={(match) => { if (!match) setFindTarget(undefined); reader.current?.locate(match); }} onJump={(hit, query) => {
-          reader.current?.capture();
+          recordReadingReturn();
+          setAutoScroll("off");
+          setAutoScrollDeadline(undefined);
+          if (aloudState.status !== "idle" || aloudState.error) stopAloud(false);
           setFindTarget({ bookId: request.bookId, chapterId: hit.chapter_id, match: { start: hit.start, end: hit.end } });
           setRequest({ bookId: request.bookId, origin: request.origin, chapterId: hit.chapter_id, find: { start: hit.start, end: hit.end, query }, position: { item_id: hit.chapter_id, chapter_title: hit.chapter_title, text_anchor: [hit.start, 0], scroll: 0 } });
         }} />}
@@ -884,6 +1099,37 @@ export function App() {
           onClearNotice={() => setChapterDownloadNotice(undefined)}
         />
       )}
+      <DownloadTaskCenter
+        open={downloadCenterOpen}
+        onOpenChange={setDownloadCenterOpen}
+        task={downloadState}
+        retryAvailable={Boolean(downloadRetryRequest)}
+        retryError={downloadRetryError}
+        onRetry={() => void retryDownloadTask()}
+        onCancel={() => {
+          if (!isTauri()) return;
+          const rev = bumpDownloadPoll();
+          setDownloadRetryError(undefined);
+          void cancelDownloadTask()
+            .then((snap) => { if (downloadPollRevision.current === rev) setDownloadState(snap); })
+            .catch((error: unknown) => setDownloadRetryError(String(error)));
+        }}
+        onDismiss={() => {
+          if (!isTauri()) {
+            setDownloadState((previous) => ({ ...previous, status: "idle", message: undefined, error: undefined }));
+            setDownloadRetryRequest(undefined);
+            return;
+          }
+          const rev = bumpDownloadPoll();
+          void dismissDownloadTask()
+            .then((snap) => {
+              if (downloadPollRevision.current === rev) setDownloadState(snap);
+              setDownloadRetryRequest(undefined);
+              setDownloadRetryError(undefined);
+            })
+            .catch((error: unknown) => setDownloadRetryError(String(error)));
+        }}
+      />
       {reading && (
         <TxtExportDialog
           mode={txtExportMode}
@@ -896,7 +1142,7 @@ export function App() {
           origin={chapter.origin ?? request?.origin ?? "local"}
           defaultDir={settings.export_directory || downloadState.default_download_dir}
           beforeStart={async () => { flushSettings(); await saves.flush(); }}
-          onStarted={(snap) => { bumpDownloadPoll(); setChapterDownloadNotice(undefined); setDownloadState(snap); }}
+          onStarted={(snap, retry) => { bumpDownloadPoll(); setChapterDownloadNotice(undefined); setDownloadState(snap); setDownloadRetryRequest(retry); }}
         />
       )}
       {reading && (
@@ -917,10 +1163,11 @@ export function App() {
             flushSettings();
             await saves.flush();
           }}
-          onStarted={(snap) => {
+          onStarted={(snap, retry) => {
             bumpDownloadPoll();
             setChapterDownloadNotice(undefined);
             setDownloadState(snap);
+            setDownloadRetryRequest(retry);
           }}
         />
       )}
@@ -928,7 +1175,8 @@ export function App() {
 
       <main className="workspace" ref={workspaceRef} data-reading-theme={reading ? settings.reading_theme : undefined} style={reading && settings.reading_brightness < 100 ? { filter: `brightness(${settings.reading_brightness / 100})` } : undefined}>
         {reading && readStateError && <p role="alert" className="reader-state-error">{readStateError}</p>}
-        {reading ? <LocalReader key={`${chapter.book_id}/${chapter.chapter_id}`} ref={reader} chapter={chapter} settings={settings} autoScrolling={autoScroll === "running"} onPauseAutoScroll={() => setAutoScroll((current) => current === "running" ? "paused" : current)} overlayOpen={anyModalOrPopoverOpen || findOpen} spokenRange={aloudState.status !== "idle" && aloudState.book_id === chapter.book_id && aloudState.chapter_id === chapter.chapter_id ? aloudState.active_range : undefined} followSpoken={Boolean(aloudState.status === "playing" && settings.read_aloud_follow && !anyModalOrPopoverOpen && aloudState.book_id === chapter.book_id && aloudState.chapter_id === chapter.chapter_id)} initialMatch={findOpen && !result?.findError && findTarget?.bookId === chapter.book_id && findTarget.chapterId === chapter.chapter_id ? findTarget.match : undefined} onSelect={selectChapter} onPosition={onPosition} onHumanScroll={() => {
+        {reading && historyError && <p role="alert" className="reader-state-error">{historyError}</p>}
+        {reading ? <LocalReader key={`${chapter.book_id}/${chapter.chapter_id}`} ref={reader} chapter={chapter} settings={settings} autoScrolling={autoScroll === "running"} stopAtChapterEnd={autoScrollTimer === "chapter_end"} onPauseAutoScroll={() => setAutoScroll((current) => current === "running" ? "paused" : current)} onStopAutoScroll={() => { setAutoScroll("off"); setAutoScrollDeadline(undefined); }} overlayOpen={anyModalOrPopoverOpen || findOpen} spokenRange={aloudState.status !== "idle" && aloudState.book_id === chapter.book_id && aloudState.chapter_id === chapter.chapter_id ? aloudState.active_range : undefined} followSpoken={Boolean(aloudState.status === "playing" && settings.read_aloud_follow && !anyModalOrPopoverOpen && aloudState.book_id === chapter.book_id && aloudState.chapter_id === chapter.chapter_id)} initialMatch={findOpen && !result?.findError && findTarget?.bookId === chapter.book_id && findTarget.chapterId === chapter.chapter_id ? findTarget.match : undefined} onSelect={selectChapter} onPosition={onPosition} onHumanScroll={() => {
           if (isTauri() && writable && windowFocused) {
             void observeReaderActivity({
               visible: true,
@@ -942,7 +1190,7 @@ export function App() {
         }} /> : scene === "reader" && request ? (
           <section className="empty-scene" aria-busy={!chapterError}>
             <h1>{chapterError ? "章节加载失败" : "正在读取章节"}</h1>
-            {chapterError && <><p role="alert">{chapterError}</p><Button onClick={() => setRequest({ ...request })}>重试</Button></>}
+            {chapterError && <><p role="alert">{chapterError}</p>{historyError && <p role="alert">{historyError}</p>}<Button onClick={() => setRequest({ ...request })}>重试</Button></>}
             <Button variant="ghost" onClick={() => setScene("collection")}>返回收藏</Button>
           </section>
         ) : scene === "reader" ? (

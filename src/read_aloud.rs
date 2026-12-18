@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -574,6 +574,7 @@ pub trait SpeechSink {
     fn pause(&self);
     fn stop(&self);
     fn empty(&self) -> bool;
+    fn set_speed(&self, speed: f32, restart: bool) -> Result<(), String>;
 }
 
 pub trait SpeechOutput {
@@ -666,6 +667,7 @@ struct Controls {
     sleep_deadline: Mutex<Option<Instant>>,
     paused: AtomicBool,
     playing: AtomicBool,
+    speed_percent: AtomicU64,
     active_range: Mutex<Option<std::ops::Range<usize>>>,
     voice: Mutex<VoiceSelection>,
 }
@@ -787,7 +789,21 @@ impl ReadAloud {
     }
 
     pub fn start(&mut self, text: &str, anchor: usize, voice: Voice) -> Option<u64> {
+        self.start_with_speed(text, anchor, voice, 1.0)
+    }
+
+    pub fn start_with_speed(
+        &mut self,
+        text: &str,
+        anchor: usize,
+        voice: Voice,
+        speed: f32,
+    ) -> Option<u64> {
         self.stop();
+        if !speed.is_finite() || !(0.5..=2.0).contains(&speed) {
+            self.error = Some("朗读速度必须在 0.5 到 2.0 倍之间".into());
+            return None;
+        }
         let chunks = narration_chunks(text, anchor);
         if chunks.is_empty() {
             self.error = Some("当前位置没有可朗读的正文".into());
@@ -800,6 +816,7 @@ impl ReadAloud {
         };
         let controls = Arc::new(Controls {
             playback: Some((id, Arc::clone(&self.playback))),
+            speed_percent: AtomicU64::new((speed * 100.0).round() as u64),
             ..Controls::default()
         });
         controls.set_voice(voice);
@@ -909,6 +926,19 @@ impl ReadAloud {
         }
     }
 
+    pub fn set_speed(&self, speed: f32) -> Result<(), String> {
+        if !speed.is_finite() || !(0.5..=2.0).contains(&speed) {
+            return Err("朗读速度必须在 0.5 到 2.0 倍之间".into());
+        }
+        if let Some(session) = &self.session {
+            session
+                .controls
+                .speed_percent
+                .store((speed * 100.0).round() as u64, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     pub fn stop(&mut self) {
         if let Some(session) = self.session.take() {
             session.controls.cancelled.store(true, Ordering::Relaxed);
@@ -1008,6 +1038,9 @@ mod sleep_timer_and_driver_tests {
         fn empty(&self) -> bool {
             self.done.load(Ordering::Relaxed)
         }
+        fn set_speed(&self, _speed: f32, _restart: bool) -> Result<(), String> {
+            Ok(())
+        }
     }
 
     struct SilentOutput {
@@ -1102,6 +1135,70 @@ mod sleep_timer_and_driver_tests {
         reader.poll();
         assert_eq!(reader.status(), Status::Idle);
         assert_eq!(reader.error, None);
+    }
+
+    #[test]
+    fn changing_read_aloud_speed_restarts_the_active_chunk_at_the_new_rate() {
+        struct RateSink {
+            done: Arc<AtomicBool>,
+            rates: Arc<Mutex<Vec<(f32, bool)>>>,
+        }
+        impl SpeechSink for RateSink {
+            fn play(&self) {}
+            fn pause(&self) {}
+            fn stop(&self) {
+                self.done.store(true, Ordering::Relaxed);
+            }
+            fn empty(&self) -> bool {
+                self.done.load(Ordering::Relaxed)
+            }
+            fn set_speed(&self, speed: f32, restart: bool) -> Result<(), String> {
+                self.rates.lock().unwrap().push((speed, restart));
+                Ok(())
+            }
+        }
+        struct RateOutput(Arc<Mutex<Vec<(f32, bool)>>>);
+        impl SpeechOutput for RateOutput {
+            type Audio = ();
+            type Sink = RateSink;
+            fn open_sink(&mut self, (): ()) -> Result<Self::Sink, String> {
+                Ok(RateSink {
+                    done: Arc::new(AtomicBool::new(false)),
+                    rates: Arc::clone(&self.0),
+                })
+            }
+        }
+        struct RateBackend(Arc<Mutex<Vec<(f32, bool)>>>);
+        impl SpeechBackend for RateBackend {
+            type Output = RateOutput;
+            fn synthesize(
+                &self,
+                _text: &str,
+                _voice: Voice,
+                _interrupted: &(dyn Fn() -> bool + Send + Sync),
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn create_output(&self) -> Self::Output {
+                RateOutput(Arc::clone(&self.0))
+            }
+        }
+
+        let rates = Arc::new(Mutex::new(Vec::new()));
+        let mut reader = ReadAloud::with_backend(RateBackend(Arc::clone(&rates)));
+        reader.start("这一段需要在速度变化后重读。", 0, Voice::Xiaoxiao);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while reader.status() != Status::Playing && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(reader.status(), Status::Playing);
+        reader.set_speed(1.5).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !rates.lock().unwrap().contains(&(1.5, true)) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(rates.lock().unwrap().contains(&(1.5, true)));
+        reader.stop();
     }
 
     #[test]
@@ -1258,11 +1355,24 @@ fn drive_chunks<B: SpeechBackend>(
             };
             let sink = output.open_sink(audio)?;
             sink.pause();
+            let mut active_speed = f32::from(
+                controls.speed_percent.load(Ordering::Relaxed).clamp(50, 200) as u16,
+            ) / 100.0;
+            sink.set_speed(active_speed, false)?;
             if next.is_none() {
                 next = remaining.peek().map(|chunk| begin(chunk));
             }
             let mut started = false;
             loop {
+                let speed_percent = controls.speed_percent.load(Ordering::Relaxed).clamp(50, 200);
+                let speed = speed_percent as f32 / 100.0;
+                if speed != active_speed {
+                    sink.pause();
+                    controls.output(false);
+                    sink.set_speed(speed, true)?;
+                    active_speed = speed;
+                    started = false;
+                }
                 match controls.chunk_action(selection, sink.empty()) {
                     ChunkAction::Stop => return Ok(()),
                     ChunkAction::Advance => {
@@ -1316,6 +1426,15 @@ fn play(chunks: Vec<NarrationChunk>, controls: &Arc<Controls>) -> PlaybackResult
         }
         fn empty(&self) -> bool {
             self.0.empty()
+        }
+        fn set_speed(&self, speed: f32, restart: bool) -> Result<(), String> {
+            self.0.set_speed(speed);
+            if restart {
+                self.0
+                    .try_seek(Duration::ZERO)
+                    .map_err(|error| format!("无法按新速度重读当前段落：{error}"))?;
+            }
+            Ok(())
         }
     }
 

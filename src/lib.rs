@@ -11,6 +11,7 @@ pub mod library;
 pub mod local_books;
 pub mod local_worker;
 pub mod model;
+pub mod novel_protocol;
 pub mod rankings;
 pub mod reading_layout;
 pub mod scroll_loading;

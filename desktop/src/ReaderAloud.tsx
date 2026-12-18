@@ -6,11 +6,13 @@ type Props = {
   open: boolean;
   voices: VoiceOption[];
   voice: string;
+  speed: number;
   follow: boolean;
   canStart: boolean;
   starting: boolean;
   state: ReadAloudSnapshot;
   onVoiceChange: (voice: string) => void;
+  onSpeedChange: (speed: number) => void;
   onFollowChange: (follow: boolean) => void;
   onStart: () => void;
   onTogglePause: () => void;
@@ -33,11 +35,13 @@ export function ReaderAloud({
   open,
   voices,
   voice,
+  speed,
   follow,
   canStart,
   starting,
   state,
   onVoiceChange,
+  onSpeedChange,
   onFollowChange,
   onStart,
   onTogglePause,
@@ -83,6 +87,20 @@ export function ReaderAloud({
             onChange={(event) => onFollowChange(event.target.checked)}
           />
           跟读滚动
+        </label>
+        <label className="aloud-field">
+          <span>朗读速度</span>
+          <select
+            aria-label="朗读速度"
+            title="切换后从当前小段开头按新速度重读"
+            value={speed}
+            disabled={starting}
+            onChange={(event) => onSpeedChange(Number(event.target.value))}
+          >
+            {[0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map((rate) => (
+              <option key={rate} value={rate}>{rate.toFixed(2).replace(/0+$/, "").replace(/\.$/, "")}x</option>
+            ))}
+          </select>
         </label>
         {active ? (
           <>

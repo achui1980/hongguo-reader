@@ -5,12 +5,14 @@ import { Button } from "./components/ui/button";
 import {
   type BookSource,
   type DownloadSnapshot,
+  type DownloadRetryRequest,
   type VoiceOption,
   pickAudioExportFile,
   pickAudioExportFolder,
   startBookAudioExport,
   startChapterAudioExport,
   startTxtExport,
+  pickTxtExportFile,
   suggestedChapterMp3Path,
   suggestedTxtPath,
 } from "./local-library";
@@ -121,27 +123,49 @@ export function DownloadMenuPopover({
   );
 }
 
-type TxtDialogProps = Pick<DialogProps, "mode" | "onClose" | "returnFocusRef" | "bookId" | "bookTitle" | "chapterId" | "chapterTitle" | "origin" | "defaultDir" | "beforeStart" | "onStarted">;
+type TxtDialogProps = Omit<Pick<DialogProps, "mode" | "onClose" | "returnFocusRef" | "bookId" | "bookTitle" | "chapterId" | "chapterTitle" | "origin" | "defaultDir" | "beforeStart" | "onStarted">, "onStarted"> & {
+  onStarted: (snap: DownloadSnapshot, request: DownloadRetryRequest) => void;
+};
 
 export function TxtExportDialog({ mode, onClose, returnFocusRef, bookId, bookTitle, chapterId, chapterTitle, origin, defaultDir, beforeStart, onStarted }: TxtDialogProps) {
   const [target, setTarget] = useState("");
   const [busy, setBusy] = useState(false);
+  const [browsing, setBrowsing] = useState(false);
   const [error, setError] = useState<string>();
   const inputId = useId();
+  const browseSession = useRef(0);
   useEffect(() => {
+    browseSession.current += 1;
+    setBrowsing(false);
     if (!mode) return;
     setTarget(suggestedTxtPath(defaultDir, mode === "chapter" ? chapterTitle : bookTitle));
     setError(undefined);
   }, [mode, defaultDir, chapterTitle, bookTitle]);
 
+  async function browse() {
+    if (!mode || busy || browsing) return;
+    const session = ++browseSession.current;
+    setBrowsing(true);
+    setError(undefined);
+    try {
+      const picked = await pickTxtExportFile(mode === "chapter" ? chapterTitle : bookTitle);
+      if (browseSession.current === session && picked) setTarget(picked);
+    } catch (err) {
+      if (browseSession.current === session) setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (browseSession.current === session) setBrowsing(false);
+    }
+  }
+
   async function submit() {
-    if (!mode || busy || !target.trim()) return;
+    if (!mode || busy || browsing || !target.trim()) return;
     setBusy(true);
     setError(undefined);
     try {
       await beforeStart?.();
-      const snap = await startTxtExport({ book_id: bookId, chapter_id: mode === "chapter" ? chapterId : null, origin, path: target.trim() });
-      onStarted(snap);
+      const request = { book_id: bookId, chapter_id: mode === "chapter" ? chapterId : null, origin, path: target.trim() };
+      const snap = await startTxtExport(request);
+      onStarted(snap, { kind: "txt_export", request });
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -164,13 +188,18 @@ export function TxtExportDialog({ mode, onClose, returnFocusRef, bookId, bookTit
           <form className="dialog-stack" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
             <div className="dialog-field">
               <label htmlFor={inputId}>TXT 保存路径</label>
-              <input id={inputId} type="text" value={target} disabled={busy} onChange={(event) => setTarget(event.target.value)} />
+              <div className="dialog-row">
+                <input id={inputId} type="text" value={target} disabled={busy || browsing} onChange={(event) => setTarget(event.target.value)} />
+                <Button type="button" variant="secondary" disabled={busy || browsing} onClick={() => void browse()}>
+                  浏览…
+                </Button>
+              </div>
               <span className="bookmark-hint">请输入完整的 .txt 文件路径。</span>
             </div>
             {error && <p role="alert" className="save-error">{error}</p>}
             <div className="dialog-actions">
-              <Button type="submit" disabled={busy || !target.trim()}>{busy ? "正在启动…" : "开始导出"}</Button>
-              <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>取消</Button>
+              <Button type="submit" disabled={busy || browsing || !target.trim()}>{busy ? "正在启动…" : "开始导出"}</Button>
+              <Button type="button" variant="ghost" disabled={busy || browsing} onClick={onClose}>取消</Button>
             </div>
           </form>
         </Dialog.Content>
@@ -193,7 +222,7 @@ type DialogProps = {
   voices: VoiceOption[];
   defaultVoice: string;
   beforeStart?: () => Promise<void>;
-  onStarted: (snap: DownloadSnapshot) => void;
+  onStarted: (snap: DownloadSnapshot, request: DownloadRetryRequest) => void;
 };
 
 const FALLBACK_VOICES: VoiceOption[] = [
@@ -277,21 +306,19 @@ export function Mp3ExportDialog({
     setError(undefined);
     try {
       if (beforeStart) await beforeStart();
-      const snap = isChapter
-        ? await startChapterAudioExport({
-            book_id: bookId,
-            chapter_id: chapterId,
-            origin,
-            path: target.trim(),
-            voice,
-          })
-        : await startBookAudioExport({
-            book_id: bookId,
-            origin,
-            folder: target.trim(),
-            voice,
-          });
-      onStarted(snap);
+      const request: DownloadRetryRequest = isChapter
+        ? {
+            kind: "chapter_audio",
+            request: { book_id: bookId, chapter_id: chapterId, origin, path: target.trim(), voice },
+          }
+        : {
+            kind: "book_audio",
+            request: { book_id: bookId, origin, folder: target.trim(), voice },
+          };
+      const snap = request.kind === "chapter_audio"
+        ? await startChapterAudioExport(request.request)
+        : await startBookAudioExport(request.request);
+      onStarted(snap, request);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -465,5 +492,77 @@ export function DownloadTaskBar({
         </div>
       )}
     </section>
+  );
+}
+
+type TaskCenterProps = {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  task: DownloadSnapshot;
+  retryAvailable: boolean;
+  retryError?: string;
+  onCancel: () => void;
+  onRetry: () => void;
+  onDismiss: () => void;
+};
+
+export function DownloadTaskCenter({
+  open,
+  onOpenChange,
+  task,
+  retryAvailable,
+  retryError,
+  onCancel,
+  onRetry,
+  onDismiss,
+}: TaskCenterProps) {
+  const active = task.status === "running";
+  const completed = task.status === "finished";
+  const failed = task.status === "failed" || task.status === "cancelled";
+  return (
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="catalog-overlay" />
+        <Dialog.Content className="modal-panel download-task-center">
+          <Dialog.Title>下载任务中心</Dialog.Title>
+          <Dialog.Description className="bookmark-hint">
+            任务使用现有下载状态；整本正文和听书任务可在取消或失败后重新开始并接续已有进度。
+          </Dialog.Description>
+          {task.status === "idle" && <p role="status">当前没有下载或导出任务。</p>}
+          {active && (
+            <section aria-label="当前下载任务">
+              <p>{task.book_title ? `《${task.book_title}》` : "正在准备任务"}{task.kind ? ` · ${task.kind === "book_audio" ? "整本听书" : task.kind === "book_text" ? "整本正文" : task.kind === "txt_export" ? "TXT 导出" : "章节听书"}` : ""}</p>
+              {task.total > 0 ? (
+                <div className="task-center-progress">
+                  <span>{task.done} / {task.total} {task.unit}</span>
+                  <progress value={task.done} max={Math.max(task.total, 1)} />
+                </div>
+              ) : <p role="status">正在准备…</p>}
+              <Button variant="secondary" disabled={task.cancelling} onClick={onCancel}>
+                {task.cancelling ? "正在取消…" : "取消任务"}
+              </Button>
+            </section>
+          )}
+          {completed && (
+            <p role="status" className="task-center-message">{task.message ?? "任务已完成。"}</p>
+          )}
+          {failed && (
+            <section>
+              <p role="alert" className="save-error">{task.error ?? "任务失败。"}</p>
+              {task.kind !== "chapter_audio" && task.kind !== "txt_export" && (
+                <p className="bookmark-hint">重新开始会保留已完成的章节，并继续未完成部分。</p>
+              )}
+              {retryAvailable && <Button onClick={onRetry}>重新开始任务</Button>}
+              {!retryAvailable && <p className="bookmark-hint">无法重试此任务：原始任务参数在本次运行中不可用。</p>}
+            </section>
+          )}
+          {retryError && <p role="alert" className="save-error">{retryError}</p>}
+          <div className="dialog-actions">
+            {(completed || failed) && <Button variant="ghost" onClick={onDismiss}>清除任务</Button>}
+            <Button variant="ghost" onClick={() => onOpenChange(false)}>关闭</Button>
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

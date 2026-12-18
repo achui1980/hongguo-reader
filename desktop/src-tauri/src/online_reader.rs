@@ -1916,6 +1916,8 @@ mod tests {
                 auto_scroll_speed: None,
                 shelf_sort: None,
                 read_aloud_voice: None,
+                read_aloud_speed: None,
+                prevent_sleep: None,
                 read_aloud_follow: None,
                 reading_theme: None,
                 reading_font: None,

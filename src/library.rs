@@ -73,6 +73,8 @@ pub struct Settings {
     pub auto_scroll_speed: u8,
     pub shelf_sort: u8,
     pub read_aloud_voice: Voice,
+    pub read_aloud_speed: f32,
+    pub prevent_sleep: bool,
     pub read_aloud_follow: bool,
 }
 impl Default for Settings {
@@ -96,6 +98,8 @@ impl Default for Settings {
             auto_scroll_speed: 30,
             shelf_sort: 0,
             read_aloud_voice: Voice::default(),
+            read_aloud_speed: 1.0,
+            prevent_sleep: false,
             read_aloud_follow: true,
         }
     }
@@ -252,6 +256,11 @@ impl Library {
         }
         library.settings.reading_brightness = library.settings.reading_brightness.clamp(50, 100);
         library.settings.auto_scroll_speed = library.settings.auto_scroll_speed.clamp(10, 100);
+        library.settings.read_aloud_speed = if library.settings.read_aloud_speed.is_finite() {
+            library.settings.read_aloud_speed.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
         for book in &mut library.books {
             for p in book.position.iter_mut().chain(book.bookmarks.iter_mut()) {
                 if !p.scroll.is_finite() || p.scroll < 0.0 {

@@ -11,6 +11,7 @@ mod heatmap_bridge;
 mod local_reader;
 mod management;
 mod online_reader;
+mod power;
 mod preview_store;
 mod read_aloud_bridge;
 mod reading_stats_bridge;
@@ -61,6 +62,7 @@ fn main() {
                     .collect::<Vec<_>>(),
             );
             app.manage(library.map(std::sync::Arc::new));
+            app.manage(power::PowerSession::default());
             app.get_webview_window("main")
                 .expect("main window is configured")
                 .show()?;
@@ -116,6 +118,7 @@ fn main() {
             read_aloud_bridge::read_aloud_start,
             read_aloud_bridge::read_aloud_toggle_pause,
             read_aloud_bridge::read_aloud_set_voice,
+            read_aloud_bridge::read_aloud_set_speed,
             read_aloud_bridge::read_aloud_set_sleep_timer,
             read_aloud_bridge::read_aloud_stop,
             downloads_bridge::download_task_state,
@@ -129,12 +132,22 @@ fn main() {
             downloads_bridge::download_task_shutdown,
             downloads_bridge::pick_audio_export_file,
             downloads_bridge::pick_audio_export_folder,
+            downloads_bridge::pick_txt_export_file,
             reading_stats_bridge::observe_reader_activity,
             reading_stats_bridge::reading_stats_flush,
-            reading_stats_bridge::reading_weekly_report
+            reading_stats_bridge::reading_weekly_report,
+            power::power_state,
+            power::power_set_active
         ])
-        .run(tauri::generate_context!())
-        .expect("could not start the Qidu desktop preview");
+        .build(tauri::generate_context!())
+        .expect("could not build the Qidu desktop preview")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Err(error) = app.state::<power::PowerSession>().set_active(false) {
+                    eprintln!("{error}");
+                }
+            }
+        });
 }
 
 #[cfg(test)]

@@ -320,6 +320,7 @@ async function fixture(writable = true) {
     window.fixture.default_backup_path ??= "/tmp/qidu-backup.json";
     window.fixture.settings.shelf_sort ??= 0;
     window.fixture.settings.read_aloud_voice ??= "xiaoxiao";
+    window.fixture.settings.read_aloud_speed ??= 1;
     window.fixture.settings.read_aloud_follow ??= true;
     window.fixture.read_chapters ??= {};
     window.aiConfig = JSON.parse(localStorage.getItem("aiConfig") || "null");
@@ -328,6 +329,7 @@ async function fixture(writable = true) {
     window.heatmapSnapshotOverride = null;
     window.lastHeatmapBookId = "";
     window.readAloudSupported = true;
+    window.powerActive = false;
     window.failReadAloud = "";
     window.pauseReadAloudStart = false;
     window.readAloudStartJobs = [];
@@ -380,6 +382,7 @@ async function fixture(writable = true) {
     window.existingMp3Paths = new Set();
     window.holdDownloadCancel = false;
     window.pickedExportFile = null;
+    window.pickedTxtExportFile = null;
     window.pickedExportFolder = null;
     window.downloadTaskState = {
       supported_audio: true,
@@ -771,6 +774,16 @@ async function fixture(writable = true) {
           window.lastReadAloudVoice = args.voice;
           return structuredClone(window.readAloudState);
         }
+        if (command === "read_aloud_set_speed") {
+          window.lastReadAloudSpeed = args.speed;
+          return structuredClone(window.readAloudState);
+        }
+        if (command === "power_state") return { supported: true, active: window.powerActive };
+        if (command === "power_set_active") {
+          window.powerActive = args.active;
+          (window.powerTransitions ??= []).push(args.active);
+          return { supported: true, active: window.powerActive };
+        }
         if (command === "read_aloud_set_sleep_timer") {
           window.readAloudState.sleep_timer = args.timer;
           window.readAloudState.sleep_remaining_secs =
@@ -927,6 +940,7 @@ async function fixture(writable = true) {
         }
         if (command === "pick_audio_export_file") return window.pickedExportFile;
         if (command === "pick_audio_export_folder") return window.pickedExportFolder;
+        if (command === "pick_txt_export_file") return window.pickedTxtExportFile;
         if (command === "observe_reader_activity") {
           (window.observedActivities ??= []).push(structuredClone(args.request));
           return;
@@ -1403,6 +1417,30 @@ test("TXT export offers chapter and whole book with editable default paths", asy
   } finally { await context.close(); }
 });
 
+test("TXT export chooses a native save path while preserving manual paths and cancellation", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await openBook(page);
+    await page.getByRole("button", { name: "下载", exact: true }).click();
+    await page.getByRole("button", { name: "导出本章 TXT", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "导出本章 TXT" });
+    const path = dialog.getByLabel("TXT 保存路径");
+    const suggested = await path.inputValue();
+    await page.evaluate(() => { window.pickedTxtExportFile = "/mock/Downloads/选中的.txt"; });
+    await dialog.getByRole("button", { name: "浏览…" }).click();
+    assert.equal(await path.inputValue(), "/mock/Downloads/选中的.txt");
+    await page.evaluate(() => { window.pickedTxtExportFile = null; });
+    await dialog.getByRole("button", { name: "浏览…" }).click();
+    assert.equal(await path.inputValue(), "/mock/Downloads/选中的.txt", "cancelling the native chooser keeps the current path");
+    await path.fill(suggested);
+    await path.fill("/manual/chapter.txt");
+    await dialog.getByRole("button", { name: "开始导出" }).click();
+    await page.getByText("TXT 已导出", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => calls.findLast((call) => call.command === "start_txt_export").args.request.path), "/manual/chapter.txt");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("TXT export displays start errors and running cancellation", async () => {
   const { context, page, errors } = await fixture();
   try {
@@ -1449,6 +1487,32 @@ test("application management shows storage, saves export directory and opens exi
     await page.getByRole("button", { name: "应用管理" }).click();
     await dialog.getByRole("button", { name: "备份与恢复" }).click();
     await page.getByRole("dialog", { name: "备份与恢复" }).waitFor();
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("reader toolbar keeps navigation and scroll controls visible across narrow viewport boundaries", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await openBook(page);
+    for (const state of ["off", "running", "paused"]) {
+      if (state === "running") await page.getByRole("button", { name: "自动滚动", exact: true }).click();
+      if (state === "paused") await page.getByRole("button", { name: "暂停自动滚动", exact: true }).click();
+      for (const width of [480, 500, 501, 520, 660, 661, 800, 801, 1024]) {
+        await page.setViewportSize({ width, height: 720 });
+        const layout = await page.evaluate(() => ({
+          width: document.documentElement.scrollWidth,
+          tracks: getComputedStyle(document.querySelector(".toolbar")).gridTemplateColumns,
+          controls: [...document.querySelector(".toolbar").children].map(el => `${el.className}:${el.scrollWidth}/${el.clientWidth}`),
+        }));
+        assert.ok(layout.width <= width, `${state} document overflow at ${width}px: ${JSON.stringify(layout)}`);
+        assert.equal(await page.locator(".toolbar").evaluate(el => el.scrollWidth <= el.clientWidth), true, `${state} toolbar overflow at ${width}px`);
+        assert.equal(await page.locator(".toolbar").evaluate(el => [...el.querySelectorAll("button, input")].every(control => {
+          const rect = control.getBoundingClientRect();
+          return rect.left >= 0 && rect.right <= innerWidth && rect.bottom <= el.getBoundingClientRect().bottom;
+        })), true, `${state} clipped controls at ${width}px`);
+      }
+    }
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
@@ -2373,6 +2437,134 @@ test("read-aloud starts from current paragraph or selection, highlights and foll
     await page.evaluate(() => window.triggerClose());
     await page.waitForFunction(() => window.destroyed === true);
     assert.equal(await page.evaluate(() => window.readAloudState.status), "idle");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("read-aloud speed is remembered and changes the active playback rate", async () => {
+  const { page, context, errors } = await fixture();
+  try {
+    await openBook(page);
+    await page.getByRole("button", { name: "听书", exact: true }).click();
+    await page.getByText("正在朗读", { exact: true }).waitFor();
+    const speed = page.getByRole("combobox", { name: "朗读速度" });
+    await speed.selectOption("1.5");
+    await page.waitForFunction(() => window.fixture.settings.read_aloud_speed === 1.5);
+    assert.equal(
+      await page.evaluate(() => calls.findLast((call) => call.command === "read_aloud_set_speed")?.args.speed),
+      1.5
+    );
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("automatic scrolling timers keep counting while paused and stop without advancing the chapter", async () => {
+  const { page, context, errors } = await fixture();
+  try {
+    await page.clock.install();
+    await openBook(page);
+    await page.getByRole("combobox", { name: "自动滚动定时" }).selectOption("minutes15");
+    await page.getByRole("button", { name: "自动滚动", exact: true }).click();
+    await page.getByRole("button", { name: "暂停自动滚动", exact: true }).click();
+    await page.clock.fastForward(15 * 60 * 1000);
+    await page.getByRole("button", { name: "自动滚动", exact: true }).waitFor();
+    assert.equal(await page.getByRole("heading", { name: "第一章 起点", exact: true }).count(), 1);
+    await page.getByRole("combobox", { name: "自动滚动定时" }).selectOption("chapter_end");
+    await page.getByRole("button", { name: "自动滚动", exact: true }).click();
+    await page.locator(".workspace").evaluate((element) => { element.scrollTop = element.scrollHeight - element.clientHeight; });
+    await page.clock.fastForward(1000);
+    await page.getByRole("button", { name: "自动滚动", exact: true }).waitFor();
+    assert.equal(await page.getByRole("heading", { name: "第一章 起点", exact: true }).count(), 1, "chapter-end timer stops before automatic advancement");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("prevent-sleep preference only holds an assertion during active auto-scroll or playback", async () => {
+  const { page, context, errors } = await fixture();
+  try {
+    await openBook(page);
+    await page.getByRole("button", { name: "排版", exact: true }).click();
+    const setting = page.getByRole("checkbox", { name: "防止系统休眠" });
+    assert.equal(await setting.isChecked(), false);
+    await setting.check();
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "自动滚动", exact: true }).click();
+    await page.waitForFunction(() => window.powerActive);
+    await page.getByRole("button", { name: "暂停自动滚动", exact: true }).click();
+    await page.waitForFunction(() => !window.powerActive);
+    await page.getByRole("button", { name: "听书", exact: true }).click();
+    await page.getByText("正在朗读", { exact: true }).waitFor();
+    await page.waitForFunction(() => window.powerActive);
+    await page.getByRole("button", { name: "停止", exact: true }).click();
+    await page.waitForFunction(() => !window.powerActive);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("catalog jumps save exact prior positions and return without restarting reading modes", async () => {
+  const { page, context, errors } = await fixture();
+  try {
+    await openBook(page);
+    const workspace = page.locator(".workspace");
+    await workspace.evaluate((element) => { element.scrollTop = 1700; element.dispatchEvent(new Event("scroll")); });
+    const priorTop = await workspace.evaluate((element) => element.scrollTop);
+    await page.getByRole("button", { name: "目录", exact: true }).click();
+    await page.getByRole("dialog", { name: "目录" }).getByRole("button", { name: "第二章 渡口", exact: true }).click();
+    await page.getByRole("heading", { name: "第二章 渡口", exact: true }).waitFor();
+    await page.getByRole("button", { name: "阅读位置历史" }).click();
+    await page.getByRole("button", { name: "《测试手记》 · 第一章 起点" }).click();
+    await page.getByRole("heading", { name: "第一章 起点", exact: true }).waitFor();
+    assert.ok(Math.abs(await workspace.evaluate((element) => element.scrollTop) - priorTop) < 40);
+    assert.equal(await page.evaluate(() => calls.filter((call) => call.command === "read_aloud_start").length), 0);
+    assert.equal(await page.getByRole("button", { name: "自动滚动", exact: true }).count(), 1);
+    await page.getByRole("button", { name: "阅读位置历史" }).click();
+    await page.evaluate(() => { window.failWrites = true; });
+    await page.getByRole("button", { name: "《测试手记》 · 第一章 起点" }).click();
+    await page.getByText(/无法返回到该阅读位置/).waitFor();
+    await page.getByText(/保存当前位置失败/).waitFor();
+    assert.equal(await page.getByText(/可能已删除/).count(), 0, "a save failure must not be reported as a stale/deleted history entry");
+    await page.evaluate(() => { window.failWrites = false; });
+    await page.locator("footer.status").getByRole("button", { name: "重试", exact: true }).click();
+    await page.locator("footer.status .save-error").waitFor({ state: "hidden" });
+    await page.locator(".empty-scene").getByRole("button", { name: "重试", exact: true }).click();
+    await page.getByRole("heading", { name: "第一章 起点", exact: true }).waitFor();
+    assert.equal(await page.getByText(/无法返回到该阅读位置/).count(), 0);
+    await page.getByRole("button", { name: "阅读位置历史" }).click();
+    await page.evaluate(() => { window.fixture.books = []; localStorage.setItem("fixture", JSON.stringify(window.fixture)); });
+    await page.getByRole("button", { name: "《测试手记》 · 第一章 起点" }).click();
+    await page.getByText(/书籍或章节可能已删除/).waitFor();
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("download task center is reachable from shelf and reader and retries the active backend job", async () => {
+  const { page, context, errors } = await fixture();
+  try {
+    await page.getByRole("button", { name: "下载任务中心", exact: true }).click();
+    await page.getByRole("dialog", { name: "下载任务中心" }).getByText("当前没有下载或导出任务。").waitFor();
+    await page.keyboard.press("Escape");
+    await openBook(page);
+    await page.getByRole("button", { name: "下载", exact: true }).click();
+    await page.getByRole("button", { name: "导出整本听书 MP3", exact: true }).click();
+    await page.getByRole("dialog", { name: "整本下载" }).getByRole("button", { name: "开始导出", exact: true }).click();
+    await page.getByText(/0 \/ 2 章/).waitFor();
+    await page.getByRole("button", { name: "下载任务中心", exact: true }).click();
+    const center = page.getByRole("dialog", { name: "下载任务中心" });
+    await center.getByText("0 / 2 章", { exact: true }).waitFor();
+    for (const width of [480, 520]) {
+      await page.setViewportSize({ width, height: 720 });
+      assert.equal(await center.evaluate((element) => element.scrollWidth <= element.clientWidth), true, `task center must not overflow at ${width}px`);
+    }
+    await page.setViewportSize({ width: 1024, height: 720 });
+    await center.getByRole("button", { name: "取消任务" }).click();
+    await center.getByRole("button", { name: "重新开始任务" }).waitFor();
+    await page.evaluate(() => { window.exportedAudioChapters.add("local:test:/mock/Downloads:xiaoxiao:0"); });
+    await center.getByRole("button", { name: "重新开始任务" }).click();
+    await page.getByText("1 / 2 章", { exact: true }).waitFor();
+    await center.getByRole("button", { name: "关闭", exact: true }).click();
+    await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "收藏", exact: true }).click();
+    await page.getByRole("button", { name: "下载任务中心", exact: true }).click();
+    await page.getByRole("dialog", { name: "下载任务中心" }).waitFor();
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

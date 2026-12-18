@@ -313,6 +313,7 @@ impl PreviewLibrary {
             _ => return Err("不支持的书籍来源".into()),
         };
         self.settle_reading_stats_edges();
+        let speed = self.library()?.settings.read_aloud_speed;
         let now = Instant::now();
         let (session_id, snap) = {
             let mut guard = self
@@ -326,7 +327,9 @@ impl PreviewLibrary {
             guard.pending = None;
             guard.target = Some((req.book_id.clone(), req.chapter_id.clone()));
             guard.error_target = Some((req.book_id.clone(), req.chapter_id));
-            let session_id = guard.reader.start(&text, req.anchor, voice);
+            let session_id = guard
+                .reader
+                .start_with_speed(&text, req.anchor, voice, speed);
             (session_id, Self::snapshot_locked(&mut guard, now))
         };
         self.bind_reading_stats_playback(session_id.map(|id| {
@@ -361,6 +364,17 @@ impl PreviewLibrary {
             .lock()
             .map_err(|_| "无法访问听书状态")?;
         guard.reader.set_voice(voice);
+        Ok(Self::snapshot_locked(&mut guard, now))
+    }
+
+    pub fn read_aloud_set_speed(&self, speed: f32) -> Result<ReadAloudSnapshot, String> {
+        let now = Instant::now();
+        let mut guard = self
+            .read_aloud
+            .inner
+            .lock()
+            .map_err(|_| "无法访问听书状态")?;
+        guard.reader.set_speed(speed)?;
         Ok(Self::snapshot_locked(&mut guard, now))
     }
 
@@ -447,6 +461,17 @@ pub async fn read_aloud_set_voice(
 }
 
 #[tauri::command]
+pub async fn read_aloud_set_speed(
+    state: tauri::State<'_, Result<Arc<PreviewLibrary>, String>>,
+    speed: f32,
+) -> Result<ReadAloudSnapshot, String> {
+    let library = state.inner().clone()?;
+    tauri::async_runtime::spawn_blocking(move || library.read_aloud_set_speed(speed))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn read_aloud_set_sleep_timer(
     state: tauri::State<'_, Result<Arc<PreviewLibrary>, String>>,
     timer: SleepTimer,
@@ -497,6 +522,9 @@ mod tests {
         }
         fn empty(&self) -> bool {
             self.0.load(Ordering::Relaxed)
+        }
+        fn set_speed(&self, _speed: f32, _restart: bool) -> Result<(), String> {
+            Ok(())
         }
     }
 
@@ -824,6 +852,8 @@ mod tests {
                 auto_scroll_speed: None,
                 shelf_sort: Some(0),
                 read_aloud_voice: Some("xiaoxiao".into()),
+                read_aloud_speed: None,
+                prevent_sleep: None,
                 read_aloud_follow: Some(true),
                 reading_theme: None,
                 reading_font: None,

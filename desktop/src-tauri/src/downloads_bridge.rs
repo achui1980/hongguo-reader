@@ -1327,7 +1327,11 @@ impl PreviewLibrary {
     }
 }
 
-fn pick_mp3_save_path_macos(default_name: &str) -> Result<Option<String>, String> {
+fn pick_export_save_path_macos(
+    default_name: &str,
+    extension: &str,
+    prompt: &str,
+) -> Result<Option<String>, String> {
     if !cfg!(target_os = "macos") {
         return Err("当前平台暂不支持原生文件选择器，请直接输入保存路径".into());
     }
@@ -1335,13 +1339,22 @@ fn pick_mp3_save_path_macos(default_name: &str) -> Result<Option<String>, String
         .file_name()
         .and_then(|s| s.to_str())
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("栖读 - 章节.mp3");
+        .unwrap_or("栖读 - 章节");
+    let clean_name = if Path::new(clean_name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+    {
+        clean_name.to_owned()
+    } else {
+        format!("{clean_name}.{extension}")
+    };
     let output = std::process::Command::new("/usr/bin/osascript")
         .args([
             "-e",
-            "on run argv\nset defName to item 1 of argv\nPOSIX path of (choose file name with prompt \"选择听书 MP3 保存位置\" default name defName)\nend run",
+            "on run argv\nset defName to item 1 of argv\nset promptText to item 2 of argv\nPOSIX path of (choose file name with prompt promptText default name defName)\nend run",
             "--",
-            clean_name,
+            &clean_name,
+            prompt,
         ])
         .output()
         .map_err(|_| "无法调用系统保存对话框".to_owned())?;
@@ -1492,9 +1505,23 @@ pub async fn pick_audio_export_file(
         &default_download_folder(),
         default_name.as_deref().unwrap_or("章节"),
     );
-    tauri::async_runtime::spawn_blocking(move || pick_mp3_save_path_macos(&suggested))
+    tauri::async_runtime::spawn_blocking(move || {
+        pick_export_save_path_macos(&suggested, "mp3", "选择听书 MP3 保存位置")
+    })
         .await
         .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+pub async fn pick_txt_export_file(
+    default_name: Option<String>,
+) -> Result<Option<String>, String> {
+    let suggested = default_name.unwrap_or_else(|| "栖读 - 章节".into());
+    tauri::async_runtime::spawn_blocking(move || {
+        pick_export_save_path_macos(&suggested, "txt", "选择 TXT 保存位置")
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]

@@ -95,6 +95,7 @@ impl Stage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerError {
     Api(ApiError),
+    Novel(crate::novel_protocol::ProtocolError),
     Identity(IdentityError),
     Store(StoreError),
     Crypto(CryptoError),
@@ -110,6 +111,7 @@ impl fmt::Display for WorkerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Api(e) => write!(f, "{e}"),
+            Self::Novel(e) => write!(f, "{e}"),
             Self::Identity(e) => write!(f, "{e}"),
             Self::Store(e) => write!(f, "{e}"),
             Self::Crypto(e) => write!(f, "{e}"),
@@ -758,6 +760,42 @@ mod progressive_browse_tests {
     }
 }
 impl LiveBackend {
+    fn load_protocol_chapter(
+        &self,
+        book: &str,
+        item: &str,
+        progress: &dyn Fn(WorkerEvent),
+    ) -> Outcome<String> {
+        use crate::novel_protocol::{client::NovelClient, ProtocolError, reader::{decode_chapter, ReaderError}};
+        let config = self.config.as_ref().map_err(|e| (Stage::Startup, *e))?;
+        let wrapping = config.wrapping.as_ref()
+            .ok_or((Stage::Key, WorkerError::RegistrationRequired))?;
+        // A sibling avoids writing protocol state into the existing private identity directory.
+        let name = config.root.file_name().and_then(|v| v.to_str())
+            .ok_or((Stage::Startup, WorkerError::Config))?;
+        let root = config.root.with_file_name(format!("{name}-novel-protocol"));
+        let mut client = NovelClient::open_with_ca(&root, config.ca.as_deref())
+            .map_err(|e| (Stage::Startup, WorkerError::Novel(e)))?;
+        progress(WorkerEvent::Progress { stage: Stage::Chapter });
+        let chapter = match client.chapter(book, item) {
+            Ok(chapter) => chapter,
+            Err(ProtocolError::KeyRegistrationRequired) => {
+                progress(WorkerEvent::Progress { stage: Stage::Key });
+                client.register_content_key(wrapping.bytes())
+                    .map_err(|e| (Stage::Key, WorkerError::Novel(e)))?;
+                client.chapter(book, item)
+                    .map_err(|e| (Stage::Chapter, WorkerError::Novel(e)))?
+            },
+            Err(e) => return Err((Stage::Chapter, WorkerError::Novel(e))),
+        };
+        let binding = client.key_binding().map_err(|e| (Stage::Key, WorkerError::Novel(e)))?
+            .ok_or((Stage::Key, WorkerError::KeyVersion))?;
+        progress(WorkerEvent::Progress { stage: Stage::Decrypt });
+        decode_chapter(&chapter, &binding, wrapping).map_err(|error| (Stage::Decrypt, match error {
+            ReaderError::Protocol(e) => WorkerError::Novel(e),
+            ReaderError::Crypto(e) => WorkerError::Crypto(e),
+        }))
+    }
     fn register_once(
         &mut self,
         progress: &dyn Fn(WorkerEvent),
@@ -1208,6 +1246,11 @@ impl Backend for LiveBackend {
         item: &str,
         progress: &dyn Fn(WorkerEvent),
     ) -> Outcome<String> {
+        // Keep the injected legacy transport used by offline tests; production chapter reads
+        // use the pure Rust protocol and the existing decoder, without the old signer session.
+        if self.config.as_ref().is_ok_and(|config| config.origin.is_none()) {
+            return self.load_protocol_chapter(book, item, progress);
+        }
         use crate::api::ChapterResponse;
         let encrypted = match self.fetch_chapter(book, item, progress)? {
             ChapterResponse::Encrypted(chapter) => chapter,
