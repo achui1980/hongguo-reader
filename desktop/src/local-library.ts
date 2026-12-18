@@ -12,6 +12,7 @@ export type BookSource = "local" | "hongguo";
 export type ShelfBook = {
   unread_updates?: string[];
   cover_url?: string;
+  words?: string | null;
   id: string;
   title: string;
   author: string;

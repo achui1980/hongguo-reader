@@ -4,10 +4,11 @@ import { DiscoverBookCard } from "./DiscoverBookCard";
 import { browseOnlineBooks, discoveryOptions, type DiscoveryCategory, type DiscoveryQuery, type OnlineCard } from "./online-library";
 
 type Props = { active: boolean; writable: boolean; sourceName: string; onDetail: (id: string) => void };
-const initial: DiscoveryQuery = { category_id: 0, completed: false, hot: true, offset: 0 };
+const initial: DiscoveryQuery = { category_id: 0, sub_category_id: 0, completed: false, hot: true, offset: 0 };
 
 export function HongguoBrowse({ active, writable, sourceName, onDetail }: Props) {
   const [categories, setCategories] = useState<DiscoveryCategory[]>([]);
+  const [subCategories, setSubCategories] = useState<DiscoveryCategory[]>([]);
   const [query, setQuery] = useState(initial);
   const [books, setBooks] = useState<OnlineCard[]>([]);
   const [nextOffset, setNextOffset] = useState(0);
@@ -37,6 +38,7 @@ export function HongguoBrowse({ active, writable, sourceName, onDetail }: Props)
   async function load(request: DiscoveryQuery) {
     if (!writable) return;
     const version = ++generation.current;
+    if (query.category_id !== request.category_id) setSubCategories([]);
     setQuery({ ...request, offset: 0 });
     if (!request.offset) { committedBooks.current = []; setBooks([]); setHasMore(false); setNextOffset(0); }
     else setBooks([...committedBooks.current]);
@@ -78,6 +80,7 @@ export function HongguoBrowse({ active, writable, sourceName, onDetail }: Props)
           setBooks(committedBooks.current);
           setNextOffset(page.next_offset);
           setHasMore(page.has_more);
+          if (job.request.category_id && page.sub_categories?.length) setSubCategories(page.sub_categories);
           setState({});
         } catch (error) {
           if (job.version === generation.current) setState(current => ({ ...current, busy: false, error: String(error), failedQuery: job.request }));
@@ -112,9 +115,13 @@ export function HongguoBrowse({ active, writable, sourceName, onDetail }: Props)
   if (!active) return null;
   return <section ref={section} aria-label="红果书城">
     <div className="discovery-filters">
-      <label>分类<select aria-label="小说分类" value={query.category_id} onChange={(e) => void load({ ...query, category_id: Number(e.target.value), offset: 0 })}>
+      <label>分类<select aria-label="小说分类" value={query.category_id} onChange={(e) => void load({ ...query, category_id: Number(e.target.value), sub_category_id: 0, offset: 0 })}>
         {categories.map((category) => <option key={category.id} value={category.id}>{category.label}</option>)}
       </select></label>
+      {query.category_id !== 0 && subCategories.length > 0 && <label>子分类<select aria-label="子分类" value={query.sub_category_id} onChange={(e) => void load({ ...query, sub_category_id: Number(e.target.value), offset: 0 })}>
+        {!subCategories.some(category => category.id === 0) && <option value={0}>全部</option>}
+        {subCategories.map(category => <option key={category.id} value={category.id}>{category.label}</option>)}
+      </select></label>}
       <label>状态<select aria-label="连载状态" value={query.completed ? "completed" : "all"} onChange={(e) => void load({ ...query, completed: e.target.value === "completed", offset: 0 })}>
         <option value="all">全部状态</option><option value="completed">完结</option>
       </select></label>

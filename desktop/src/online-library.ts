@@ -23,6 +23,7 @@ export type OnlineSearchResponse = {
 };
 
 export type OnlineBookView = {
+  words?: string;
   id: string;
   title: string;
   author: string;
@@ -60,8 +61,8 @@ export function clearOnlineCache() {
   return invoke<void>("clear_online_cache");
 }
 
-export type DiscoveryQuery = { category_id: number; completed: boolean; hot: boolean; offset: number };
-export type DiscoveryPage = { query: DiscoveryQuery; books: OnlineCard[]; next_offset: number; has_more: boolean };
+export type DiscoveryQuery = { category_id: number; sub_category_id: number; completed: boolean; hot: boolean; offset: number };
+export type DiscoveryPage = { query: DiscoveryQuery; books: OnlineCard[]; next_offset: number; has_more: boolean; sub_categories: DiscoveryCategory[] };
 export type DiscoveryProgress = { query: DiscoveryQuery; books: OnlineCard[]; completed: number; total: number };
 export type DiscoveryCategory = { id: number; label: string };
 export type TrendGroup = { title: string; entries: { keyword: string; heat: string }[] };

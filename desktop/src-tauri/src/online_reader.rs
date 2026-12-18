@@ -1,7 +1,7 @@
 use crate::local_reader::{ChapterEntry, PreviewLibrary, ReaderChapter};
 use hongguo_reader_demo::{
     bookstore::ListingBook,
-    library::{BookOrigin, ReadingPosition},
+    library::{BookOrigin, ReadingPosition, valid_word_number},
     model::{Book, ChapterItem},
     worker::{WorkerCommand, WorkerEvent, WorkerHandle, WorkerRequest},
 };
@@ -40,6 +40,7 @@ struct OnlineWorker {
     worker: WorkerHandle,
     generation: u64,
     active_book_id: Option<String>,
+    word_number: Option<String>,
 }
 
 #[derive(Default)]
@@ -81,6 +82,7 @@ pub struct OnlineBookView {
     pub position: Option<ReadingPosition>,
     pub catalog: Vec<ChapterEntry>,
     pub card: Option<OnlineCard>,
+    pub words: Option<String>,
 }
 
 impl PreviewLibrary {
@@ -178,7 +180,7 @@ impl PreviewLibrary {
                 if self.online.state_epoch.load(Ordering::Acquire) != epoch_before {
                     return Err("书库状态已变更，请重试".into());
                 }
-                upsert_online_book(raw, &book, listing.as_ref(), Some(&ids))?;
+                upsert_online_book(raw, &book, listing.as_ref(), Some(&ids), None)?;
                 Ok(())
             })?;
         }
@@ -311,6 +313,7 @@ impl OnlineWorker {
             worker,
             generation: 0,
             active_book_id: None,
+            word_number: None,
         }
     }
 
@@ -398,12 +401,14 @@ impl OnlineWorker {
 
     fn load_book(&mut self, book_id: &str) -> Result<(Book, Vec<ChapterItem>), String> {
         self.active_book_id = None;
+        self.word_number = None;
         match self.request(WorkerCommand::LoadBook {
             book_id: book_id.into(),
         })? {
-            WorkerEvent::BookLoaded { book, chapters } => {
+            WorkerEvent::BookLoaded { book, chapters, word_number } => {
                 validate_catalog(book_id, &book, &chapters)?;
                 self.active_book_id = Some(book.book_id.clone());
+                self.word_number = word_number;
                 Ok((book, chapters))
             }
             _ => Err("在线书籍响应异常".into()),
@@ -510,6 +515,7 @@ fn upsert_online_book(
     book: &Book,
     listing: Option<&ListingBook>,
     catalog_ids: Option<&[String]>,
+    word_number: Option<&str>,
 ) -> Result<usize, String> {
     let book_value = serde_json::to_value(book).map_err(|error| error.to_string())?;
     let listing_value = listing
@@ -527,7 +533,11 @@ fn upsert_online_book(
                 return Err("书籍来源冲突".into());
             }
             merge_object(&mut books[index]["book"], book_value, "book")?;
-            if let Some(listing_value) = listing_value {
+            if let Some(mut listing_value) = listing_value {
+                let new_valid = listing_value["word_number"].as_str().and_then(valid_word_number).is_some();
+                if !new_valid && let Some(previous) = books[index]["listing"]["word_number"].as_str().and_then(valid_word_number) {
+                    listing_value["word_number"] = json!(previous);
+                }
                 merge_object(&mut books[index]["listing"], listing_value, "listing")?;
             }
             index
@@ -546,6 +556,9 @@ fn upsert_online_book(
             books.len() - 1
         }
     };
+    if let Some(value) = word_number.and_then(valid_word_number) {
+        books[index]["word_number"] = json!(value);
+    }
     if let Some(ids) = catalog_ids {
         update_catalog(&mut books[index], ids)?;
     }
@@ -716,7 +729,10 @@ impl PreviewLibrary {
         }
         let store = self.store.as_ref().ok_or("尚未连接预览书库")?;
         let epoch_before = self.online.state_epoch.load(Ordering::Acquire);
-        let (book, chapters) = self.with_online_worker_lock(|worker| worker.load_book(book_id))?;
+        let (book, chapters, word_number) = self.with_online_worker_lock(|worker| {
+            let (book, chapters) = worker.load_book(book_id)?;
+            Ok((book, chapters, worker.word_number.clone()))
+        })?;
         if self.online.state_epoch.load(Ordering::Acquire) != epoch_before {
             return Err("书库状态已变更，请重试".into());
         }
@@ -736,7 +752,7 @@ impl PreviewLibrary {
             if self.online.state_epoch.load(Ordering::Acquire) != epoch_before {
                 return Err("书库状态已变更，请重试".into());
             }
-            upsert_online_book(raw, &book, fresh_listing.as_ref(), Some(&ids))?;
+            upsert_online_book(raw, &book, fresh_listing.as_ref(), Some(&ids), word_number.as_deref())?;
             Ok(())
         })?;
         let saved = self
@@ -748,6 +764,10 @@ impl PreviewLibrary {
             })
             .ok_or("书库中没有找到这本在线书籍")?;
         let card = fresh_listing.as_ref().or(saved.listing.as_ref()).map(card);
+        let words = saved.word_number.as_deref().and_then(valid_word_number)
+            .or_else(|| fresh_listing.as_ref().and_then(|entry| valid_word_number(&entry.word_number)))
+            .or_else(|| saved.listing.as_ref().and_then(|entry| valid_word_number(&entry.word_number)))
+            .map(str::to_owned);
         Ok(OnlineBookView {
             id: book.book_id,
             title: book.title,
@@ -762,6 +782,7 @@ impl PreviewLibrary {
                 })
                 .collect(),
             card,
+            words,
         })
     }
 
@@ -855,7 +876,7 @@ impl PreviewLibrary {
             if self.online.state_epoch.load(Ordering::Acquire) != epoch_before {
                 return Err("书库状态已变更，请重试".into());
             }
-            upsert_online_book(raw, &book, fresh_listing.as_ref(), Some(&ids))?;
+            upsert_online_book(raw, &book, fresh_listing.as_ref(), Some(&ids), None)?;
             Ok(())
         })?;
         let saved = self.library()?.books.into_iter().find(|saved| {
@@ -916,7 +937,7 @@ impl PreviewLibrary {
                 .as_ref()
                 .or_else(|| listing.as_ref().map(|item| &item.book))
             {
-                upsert_online_book(raw, book, listing.as_ref(), None)?
+                upsert_online_book(raw, book, listing.as_ref(), None, None)?
             } else {
                 return Err("请先打开书籍详情后再收藏".into());
             };
@@ -985,7 +1006,7 @@ impl PreviewLibrary {
         let (book, listing, position) = self.online_position_snapshot(book_id, position)?;
         let patch = serde_json::to_value(&position).map_err(|error| error.to_string())?;
         store.update(|raw| {
-            let index = upsert_online_book(raw, &book, listing.as_ref(), None)?;
+            let index = upsert_online_book(raw, &book, listing.as_ref(), None, None)?;
             let books = ensure_array(raw, "books")?;
             let mut entry = books.remove(index);
             if entry["position"].is_null() {
@@ -1108,6 +1129,47 @@ mod tests {
     };
     use serde_json::{Value, json};
     use std::{sync::mpsc, thread};
+
+    #[test]
+    fn online_word_count_preserves_valid_values_and_prefers_detail() {
+        let book = Book { book_id: "100".into(), title: "书".into(), author: "作者".into() };
+        let mut raw = json!({"books":[{"book":book,"listing":{"word_number":"120000"},"pinned":true,"future":"keep"}]});
+        let mut listing: ListingBook = serde_json::from_value(json!({"book_id":"100","book_name":"书","author":"作者","word_number":"","genre_type":"0"})).unwrap();
+        upsert_online_book(&mut raw, &book, Some(&listing), None, Some("invalid")).unwrap();
+        assert_eq!(raw["books"][0]["listing"]["word_number"], "120000");
+        assert_eq!(raw["books"][0]["future"], "keep");
+        upsert_online_book(&mut raw, &book, Some(&listing), None, Some("320000")).unwrap();
+        assert_eq!(raw["books"][0]["word_number"], "320000");
+        listing.word_number = "".into();
+        upsert_online_book(&mut raw, &book, Some(&listing), None, None).unwrap();
+        assert_eq!(raw["books"][0]["word_number"], "320000");
+    }
+
+    #[test]
+    fn detail_word_count_is_saved_and_visible_on_shelf_without_listing() {
+        let directory = tempfile::tempdir().unwrap();
+        let preview = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
+        let (commands, requests) = mpsc::sync_channel::<WorkerRequest>(2);
+        let (results, events) = mpsc::sync_channel(2);
+        let server = thread::spawn(move || {
+            let request = requests.recv_timeout(Duration::from_secs(3)).unwrap();
+            results.send(WorkerResult { generation: request.generation, event: WorkerEvent::BookLoaded {
+                book: Book { book_id: "100".into(), title: "书".into(), author: "作者".into() },
+                chapters: vec![], word_number: Some("320000".into()),
+            }}).unwrap();
+        });
+        preview.inject_online_worker_for_test(WorkerHandle::from_channels(commands, events));
+        let detail = preview.online_book("100").unwrap();
+        assert_eq!(detail.words.as_deref(), Some("320000"));
+        assert!(detail.card.is_none());
+        let shelf = serde_json::to_value(preview.shelf().unwrap()).unwrap();
+        assert_eq!(shelf["books"][0]["words"], "320000");
+        drop(preview);
+        let reopened = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
+        let shelf = serde_json::to_value(reopened.shelf().unwrap()).unwrap();
+        assert_eq!(shelf["books"][0]["words"], "320000");
+        server.join().unwrap();
+    }
 
     #[test]
     fn online_find_routes_to_read_only_cache_without_starting_worker_or_saving_progress() {
@@ -1432,6 +1494,7 @@ mod tests {
                         tx.send(WorkerResult {
                             generation: g,
                             event: WorkerEvent::BookLoaded {
+                                word_number: None,
                                 book: Book {
                                     book_id,
                                     title: "渡江录".into(),
@@ -1658,6 +1721,7 @@ mod tests {
                         tx.send(WorkerResult {
                             generation: g,
                             event: WorkerEvent::BookLoaded {
+                                word_number: None,
                                 book: Book {
                                     book_id: book_id.clone(),
                                     title: title.into(),
@@ -1826,6 +1890,7 @@ mod tests {
                         tx.send(WorkerResult {
                             generation: g,
                             event: WorkerEvent::BookLoaded {
+                                word_number: None,
                                 book: Book {
                                     book_id,
                                     title: "渡江录".into(),

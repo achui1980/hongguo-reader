@@ -521,6 +521,7 @@ pub struct ShelfBook {
     pub(super) group: Option<String>,
     pub(super) position: Option<ReadingPosition>,
     pub(super) origin: &'static str,
+    pub(super) words: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -789,6 +790,11 @@ impl PreviewLibrary {
             .books
             .into_iter()
             .map(|saved| {
+                let words = if matches!(saved.origin, BookOrigin::Hongguo) {
+                    saved.word_number.as_deref().and_then(hongguo_reader_demo::library::valid_word_number)
+                        .or_else(|| saved.listing.as_ref().and_then(|item| hongguo_reader_demo::library::valid_word_number(&item.word_number)))
+                        .map(str::to_owned)
+                } else { None };
                 let id = saved.book.book_id;
                 let group = book_groups.get(&id).cloned();
                 ShelfBook {
@@ -808,6 +814,7 @@ impl PreviewLibrary {
                         BookOrigin::Hongguo => "hongguo",
                         BookOrigin::Local { .. } => "local",
                     },
+                    words,
                 }
             })
             .collect();

@@ -56,6 +56,7 @@ fn saved_reading_resumes_matching_chapter_after_catalog_reload() {
         .send(WorkerResult {
             generation: request.generation,
             event: WorkerEvent::BookLoaded {
+                word_number: None,
                 book: book("100"),
                 chapters: chapters(),
             },
@@ -126,6 +127,7 @@ fn loaded(
         .send(WorkerResult {
             generation: req.generation,
             event: WorkerEvent::BookLoaded {
+                word_number: None,
                 book: book("100"),
                 chapters: chapters(),
             },
@@ -147,6 +149,7 @@ fn old_book_and_same_book_generations_cannot_replace_new_selection() {
         .send(WorkerResult {
             generation: old.generation,
             event: WorkerEvent::BookLoaded {
+                word_number: None,
                 book: book("100"),
                 chapters: chapters(),
             },
@@ -159,6 +162,7 @@ fn old_book_and_same_book_generations_cannot_replace_new_selection() {
         .send(WorkerResult {
             generation: new.generation,
             event: WorkerEvent::BookLoaded {
+                word_number: None,
                 book: book("200"),
                 chapters: chapters(),
             },
@@ -275,6 +279,7 @@ fn invalid_id_and_wrong_payload_do_not_publish_content() {
         .send(WorkerResult {
             generation: req.generation,
             event: WorkerEvent::BookLoaded {
+                word_number: None,
                 book: book("200"),
                 chapters: chapters(),
             },
@@ -296,6 +301,7 @@ fn invalid_new_request_cancels_inflight_result_and_cannot_retry_prior_book() {
         .send(WorkerResult {
             generation: old.generation,
             event: WorkerEvent::BookLoaded {
+                word_number: None,
                 book: book("100"),
                 chapters: chapters(),
             },

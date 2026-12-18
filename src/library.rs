@@ -26,6 +26,8 @@ pub struct SavedBook {
     #[serde(default)]
     pub origin: BookOrigin,
     pub listing: Option<ListingBook>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word_number: Option<String>,
     pub pinned: bool,
     pub position: Option<ReadingPosition>,
     #[serde(default)]
@@ -34,6 +36,11 @@ pub struct SavedBook {
     pub unread_updates: Vec<String>,
     #[serde(default)]
     pub bookmarks: Vec<ReadingPosition>,
+}
+
+pub fn valid_word_number(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<u64>().is_ok()).then_some(value)
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -207,6 +214,7 @@ impl Library {
             book,
             origin: BookOrigin::Local { format },
             listing: None,
+            word_number: None,
             pinned: true,
             position: None,
             catalog_ids: None,
@@ -338,6 +346,7 @@ impl Library {
                 book,
                 origin: BookOrigin::Hongguo,
                 listing,
+                word_number: None,
                 pinned: false,
                 position: None,
                 catalog_ids: None,

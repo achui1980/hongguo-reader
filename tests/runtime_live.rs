@@ -162,7 +162,7 @@ fn bookstore_two_pages_to_decrypted_chapter() {
             book_id: book_id.clone(),
         },
     );
-    let WorkerEvent::BookLoaded { book, chapters } = receive(&worker) else {
+    let WorkerEvent::BookLoaded { book, chapters, .. } = receive(&worker) else {
         panic!("expected detail/catalog")
     };
     assert_eq!(book.book_id, book_id);
@@ -242,7 +242,7 @@ fn default_runtime_loads_book_detail_and_catalog() {
             assert!(Instant::now() < deadline, "book load timed out");
             match worker.try_recv() {
                 Ok(result) => match result.event {
-                    WorkerEvent::BookLoaded { book, chapters } => {
+                    WorkerEvent::BookLoaded { book, chapters, .. } => {
                         assert_eq!(book.book_id, book_id);
                         assert!(!chapters.is_empty());
                         println!("Loaded book {book_id}: {} chapters", chapters.len());

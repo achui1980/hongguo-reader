@@ -695,6 +695,7 @@ mod tests {
                 .send(WorkerResult {
                     generation: load_book.generation,
                     event: WorkerEvent::BookLoaded {
+                        word_number: None,
                         book: Book {
                             book_id: "100".into(),
                             title: "在线书".into(),

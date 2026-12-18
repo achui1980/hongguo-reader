@@ -110,6 +110,7 @@ mod tests {
         let (commands, requests) = mpsc::sync_channel::<WorkerRequest>(4);
         let (results, events) = mpsc::sync_channel(4);
         *library.online.worker.lock().unwrap() = Some(OnlineWorker {
+            word_number: None,
             worker: WorkerHandle::from_channels(commands, events),
             generation: 0,
             active_book_id: None,

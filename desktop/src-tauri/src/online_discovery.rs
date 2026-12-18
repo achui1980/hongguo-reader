@@ -6,6 +6,8 @@ use serde::Deserialize;
 #[serde(deny_unknown_fields)]
 pub struct DiscoveryQuery {
     category_id: u64,
+    #[serde(default)]
+    sub_category_id: u64,
     completed: bool,
     hot: bool,
     offset: u64,
@@ -17,6 +19,7 @@ pub struct DiscoveryPage {
     books: Vec<OnlineCard>,
     next_offset: u64,
     has_more: bool,
+    sub_categories: Vec<hongguo_reader_demo::bookstore::SubCategory>,
 }
 #[derive(Serialize)]
 pub struct DiscoveryProgress {
@@ -65,6 +68,7 @@ impl PreviewLibrary {
     ) -> Result<DiscoveryPage, String> {
         let query = BrowseQuery {
             category_id: input.category_id,
+            sub_category_id: input.sub_category_id,
             completed: input.completed,
             hot: input.hot,
             offset: input.offset,
@@ -151,6 +155,7 @@ impl PreviewLibrary {
             books,
             next_offset: page.offset,
             has_more: page.has_more && page.offset < 10_000,
+            sub_categories: page.sub_categories,
         })
     }
 
@@ -237,6 +242,7 @@ mod tests {
             .online_browse_progress(
                 DiscoveryQuery {
                     category_id: 0,
+                    sub_category_id: 0,
                     completed: false,
                     hot: true,
                     offset: 0,
@@ -417,6 +423,7 @@ mod tests {
                             books: vec![],
                             offset: 1,
                             has_more: false,
+                            sub_categories: vec![],
                         },
                     },
                 })
@@ -427,6 +434,7 @@ mod tests {
             .online_browse_progress(
                 DiscoveryQuery {
                     category_id: 0,
+                    sub_category_id: 0,
                     completed: false,
                     hot: true,
                     offset: 0,
@@ -463,6 +471,7 @@ mod tests {
     fn query(offset: u64) -> DiscoveryQuery {
         DiscoveryQuery {
             category_id: 10,
+            sub_category_id: 538,
             completed: true,
             hot: false,
             offset,
@@ -487,8 +496,8 @@ mod tests {
                     panic!("expected browse")
                 };
                 assert_eq!(
-                    (query.category_id, query.completed, query.hot),
-                    (10, true, false)
+                    (query.category_id, query.sub_category_id, query.completed, query.hot),
+                    (10, 538, true, false)
                 );
                 let event = match query.offset {
                     0 => WorkerEvent::BrowseLoaded {
@@ -497,6 +506,7 @@ mod tests {
                             books: vec![listing("100"), listing("100")],
                             offset: 8,
                             has_more: true,
+                            sub_categories: vec![hongguo_reader_demo::bookstore::SubCategory { id: 538, label: "同人".into() }],
                         },
                     },
                     8 => WorkerEvent::BrowseLoaded {
@@ -505,6 +515,7 @@ mod tests {
                             books: vec![listing("200")],
                             offset: 16,
                             has_more: false,
+                            sub_categories: vec![],
                         },
                     },
                     16 => WorkerEvent::Failed {
@@ -526,7 +537,9 @@ mod tests {
             WorkerHandle::from_channels(commands, events),
         )
         .unwrap();
-        let first = library.online_browse(query(0)).unwrap();
+        let selected = query(0);
+        let first = library.online_browse(selected.clone()).unwrap();
+        assert_eq!(first.sub_categories[0].label, "同人");
         assert_eq!(first.books.len(), 1);
         assert_eq!((first.next_offset, first.has_more), (8, true));
         assert_eq!(first.query, query(0));
@@ -593,6 +606,7 @@ mod tests {
                                 books: vec![listing("100")],
                                 offset: 0,
                                 has_more: true,
+                                sub_categories: vec![],
                             },
                         },
                     })
@@ -662,6 +676,7 @@ mod tests {
                 books: vec![listing("100")],
                 offset: 8,
                 has_more: true,
+                sub_categories: vec![],
             })
             .collect();
         all.apply(&initial, pages).unwrap();
@@ -686,6 +701,7 @@ mod tests {
                     books: vec![listing("200")],
                     offset: 16,
                     has_more: true,
+                    sub_categories: vec![],
                 })
                 .collect();
             let _discarded = all.apply(&first_query, pages).unwrap();
@@ -740,6 +756,7 @@ mod tests {
         let first = library
             .online_browse(DiscoveryQuery {
                 category_id: 10,
+                sub_category_id: 0,
                 completed: false,
                 hot: true,
                 offset: 0,
@@ -750,6 +767,7 @@ mod tests {
             let second = library
                 .online_browse(DiscoveryQuery {
                     category_id: 10,
+                    sub_category_id: 0,
                     completed: false,
                     hot: true,
                     offset: first.next_offset,

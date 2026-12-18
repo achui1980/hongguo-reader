@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { formatWordCount } from "./word-count";
 import { BookOpen } from "lucide-react";
 import { Button } from "./components/ui/button";
 import { HongguoBrowse } from "./HongguoBrowse";
@@ -193,7 +194,7 @@ export function HongguoDiscover({ active, writable, sourceName = "红果", libra
           ) : detail && <>
             <h2>{detail.title}</h2>
             <BookCover bookId={detail.id} title={detail.title} coverUrl={detail.card?.cover_url} />
-            <p className="discover-meta">{[detail.author, detail.card?.category, detail.card?.status, detail.card?.rating].filter(Boolean).join(" · ")}</p>
+            <p className="discover-meta">{[detail.author, detail.card?.category, detail.card?.status, detail.card?.rating, formatWordCount(detail.words ?? detail.card?.words)].filter(Boolean).join(" · ")}</p>
             {detail.card?.description && <p className="discover-abstract">{detail.card.description}</p>}
             {detailState.error && <p role="alert" className="save-error">{detailState.error}</p>}
             <div className="shelf-filters">

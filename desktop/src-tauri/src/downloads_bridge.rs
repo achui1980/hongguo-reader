@@ -2236,6 +2236,7 @@ mod tests {
                 let _ = evt_tx.send(hongguo_reader_demo::worker::WorkerResult {
                     generation: req.generation,
                     event: hongguo_reader_demo::worker::WorkerEvent::BookLoaded {
+                        word_number: None,
                         book: Book {
                             book_id: "200".into(),
                             title: "已删书籍".into(),
@@ -2313,6 +2314,7 @@ mod tests {
             .send(hongguo_reader_demo::worker::WorkerResult {
                 generation: req_100.generation,
                 event: hongguo_reader_demo::worker::WorkerEvent::BookLoaded {
+                    word_number: None,
                     book: Book {
                         book_id: "100".into(),
                         title: "云海志".into(),

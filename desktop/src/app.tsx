@@ -19,6 +19,7 @@ import { WeeklyReportDialog } from "./WeeklyReportDialog";
 import { cancelDownloadTask, defaultReadingSettings, dismissDownloadTask, downloadOfflineChapter, flushReadingStats, moveShelfBookGroup, observeReaderActivity, readAloudOptions, readAloudState, readChapter, readDownloadTaskState, readPowerState, readShelf, savePosition, saveSettings, setChapterRead, setPowerActive, setReadAloudSleepTimer, setReadAloudSpeed, setReadAloudVoice, setShelfPin, shutdownDownloadTask, shutdownHeatmap, startBookAudioExport, startBookTextDownload, startChapterAudioExport, startReadAloud, startTxtExport, stopReadAloud, toggleReadAloudPause, type BookSource, type DownloadRetryRequest, type DownloadSnapshot, type DownloadStatus, type LocalChapter, type Position, type ReadAloudSnapshot, type ReadingSettings, type ShelfBook, type SleepTimerMode, type VoiceOption } from "./local-library";
 import { checkOnlineUpdates, clearOnlineCache, readOnlineChapter, saveOnlinePosition } from "./online-library";
 import { SaveQueue, type SaveState } from "./persistence";
+import { formatWordCount } from "./word-count";
 
 const scenes = [
   ["discover", "发现"],
@@ -1371,7 +1372,7 @@ function Shelf({
       <BookCover bookId={book.id} title={book.title} coverUrl={book.cover_url} />
       <div>
         <h2>{book.title}</h2>
-        <p>{[book.origin === "hongguo" ? hongguoName : "本地", book.author, book.group, book.position?.chapter_title].filter(Boolean).join(" · ")}</p>
+        <p>{[book.origin === "hongguo" ? hongguoName : "本地", book.author, formatWordCount(book.words), book.group, book.position?.chapter_title].filter(Boolean).join(" · ")}</p>
         {!!book.unread_updates?.length && <strong>新增 {book.unread_updates.length} 章未读</strong>}
         {writable && (
           <div className="shelf-card-actions">

@@ -30,7 +30,7 @@ impl PreviewLibrary {
         let (book, chapters) = self.with_online_worker_lock(|worker| {
             worker.active_book_id = None;
             match worker.request(WorkerCommand::RefreshBook { book_id: id.into() })? {
-                WorkerEvent::BookLoaded { book, chapters } if book.book_id == id => {
+                WorkerEvent::BookLoaded { book, chapters, .. } if book.book_id == id => {
                     Ok((book, chapters))
                 }
                 _ => Err("目录检查响应异常".into()),
@@ -174,6 +174,7 @@ mod tests {
                 .send(WorkerResult {
                     generation: old.generation,
                     event: WorkerEvent::BookLoaded {
+                        word_number: None,
                         book: book.clone(),
                         chapters: vec![chapter("10")],
                     },
@@ -189,6 +190,7 @@ mod tests {
                 .send(WorkerResult {
                     generation: refresh.generation,
                     event: WorkerEvent::BookLoaded {
+                        word_number: None,
                         book,
                         chapters: vec![chapter("10"), chapter("11")],
                     },
@@ -248,6 +250,7 @@ mod tests {
                     }
                 } else {
                     WorkerEvent::BookLoaded {
+                        word_number: None,
                     book: serde_json::from_value(json!({"book_id": if index == 6 { "200" } else { "100" },"book_name":"新书名","author":"作者"})).unwrap(),
                     chapters: (match index { 0 => vec!["10","11"], 5 => vec!["10"], 7 => vec!["10","10"], 8 => vec!["invalid"], _ => vec!["10","11","12"] }).into_iter().map(|id| ChapterItem { item_id:id.into(),title:id.into(),chapter_index:0 }).collect(),
                 }

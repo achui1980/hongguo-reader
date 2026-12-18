@@ -668,18 +668,22 @@ impl EndpointBuilder {
             return Err(ApiError::InvalidRequest);
         }
         query.validate()?;
-        self.url(
-            "/reading/bookapi/new_category/landing/v/",
-            &[
-                ("category_id", &query.category_id.to_string()),
+        let category_id = query.category_id.to_string();
+        let offset = query.offset.to_string();
+        let sub_category_id = query.sub_category_id.to_string();
+        let mut params = vec![
+                ("category_id", category_id.as_str()),
                 ("genre_type", "0"),
                 ("query_gender", "1"),
                 ("limit", "8"),
-                ("offset", &query.offset.to_string()),
+                ("offset", offset.as_str()),
                 ("book_status", if query.completed { "0" } else { "2" }),
                 ("sort_by", if query.hot { "24" } else { "0" }),
-            ],
-        )
+            ];
+        if query.sub_category_id != 0 {
+            params.push(("sub_category_id", sub_category_id.as_str()));
+        }
+        self.url("/reading/bookapi/new_category/landing/v/", &params)
     }
 
     pub fn category_cell_url(

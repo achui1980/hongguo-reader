@@ -154,6 +154,7 @@ pub enum WorkerEvent {
     BookLoaded {
         book: Book,
         chapters: Vec<ChapterItem>,
+        word_number: Option<String>,
     },
     ChapterLoaded {
         chapter: ChapterItem,
@@ -457,7 +458,7 @@ impl WorkerHandle {
                             } else {
                                 disk.as_ref().and_then(|db| db.book(&book_id))
                             };
-                            stored
+                            stored.map(|(b, c)| (b, c, None))
                                 .map(Ok)
                                 .unwrap_or_else(|| {
                                     if refresh && cache_path.is_some() && disk.is_none() {
@@ -466,20 +467,21 @@ impl WorkerHandle {
                                             return Err((Stage::Cache, WorkerError::Cache));
                                         }
                                     }
-                                    let loaded = backend.load_book(&book_id, &emit);
-                                    if let (Ok((b, c)), Some(db)) = (&loaded, &mut disk) {
+                                    let loaded = backend.load_book_with_metadata(&book_id, &emit);
+                                    if let (Ok((b, c, _)), Some(db)) = (&loaded, &mut disk) {
                                         if !db.put_book(b, c) && refresh {
                                             return Err((Stage::Cache, WorkerError::Cache));
                                         }
                                     }
                                     loaded
                                 })
-                                .map(|(b, c)| {
+                                .map(|(b, c, word_number)| {
                                     book = Some(b.clone());
                                     chapters = c.clone();
                                     WorkerEvent::BookLoaded {
                                         book: b,
                                         chapters: c,
+                                        word_number,
                                     }
                                 })
                         }
@@ -620,6 +622,13 @@ trait Backend {
         id: &str,
         progress: &dyn Fn(WorkerEvent),
     ) -> Outcome<(Book, Vec<ChapterItem>)>;
+    fn load_book_with_metadata(
+        &mut self,
+        id: &str,
+        progress: &dyn Fn(WorkerEvent),
+    ) -> Outcome<(Book, Vec<ChapterItem>, Option<String>)> {
+        self.load_book(id, progress).map(|(book, chapters)| (book, chapters, None))
+    }
     fn load_chapter(
         &mut self,
         book: &str,
@@ -681,7 +690,7 @@ mod progressive_browse_tests {
         let last = RefCell::new(Vec::new());
         let pages = collect_browse_pages(&query,&requests,|request| {
             let books = [request.category_id.to_string(),"9999".into()].into_iter().map(|id| serde_json::from_value(serde_json::json!({"book_id":id,"book_name":"分类小说","author":"作者","genre_type":"0"})).unwrap()).collect();
-            Ok(BrowsePage {books,offset:8,has_more:true})
+            Ok(BrowsePage {books,offset:8,has_more:true,sub_categories:Vec::new()})
         }, &|event| {
             if let WorkerEvent::BrowsePartial {books,..}=event { *last.borrow_mut()=books.into_iter().map(|item|item.book.book_id).collect(); }
         }).unwrap();
@@ -737,7 +746,7 @@ mod progressive_browse_tests {
                     );
                     return Err((Stage::Browse, WorkerError::Unavailable));
                 }
-                Ok(BrowsePage { books:vec![serde_json::from_value(serde_json::json!({"book_id":"101","book_name":"首批","author":"作者","genre_type":"0"})).unwrap()], offset:8, has_more:true })
+                Ok(BrowsePage { books:vec![serde_json::from_value(serde_json::json!({"book_id":"101","book_name":"首批","author":"作者","genre_type":"0"})).unwrap()], offset:8, has_more:true, sub_categories:Vec::new() })
             },
             &|event| {
                 if let WorkerEvent::BrowsePartial {
@@ -1193,6 +1202,13 @@ impl Backend for LiveBackend {
         id: &str,
         progress: &dyn Fn(WorkerEvent),
     ) -> Outcome<(Book, Vec<ChapterItem>)> {
+        self.load_book_with_metadata(id, progress).map(|(book, chapters, _)| (book, chapters))
+    }
+    fn load_book_with_metadata(
+        &mut self,
+        id: &str,
+        progress: &dyn Fn(WorkerEvent),
+    ) -> Outcome<(Book, Vec<ChapterItem>, Option<String>)> {
         if !crate::identity::positive_id(id) {
             return Err((Stage::Detail, WorkerError::InvalidSelection));
         }
@@ -1238,7 +1254,7 @@ impl Backend for LiveBackend {
         if catalog.book.book_id != id {
             return Err((Stage::Catalog, WorkerError::Api(ApiError::InvalidShape)));
         }
-        Ok((detail.book, catalog.chapters))
+        Ok((detail.book, catalog.chapters, detail.word_number))
     }
     fn load_chapter(
         &mut self,
@@ -1338,6 +1354,25 @@ mod tests {
             worker.recv_timeout(Duration::from_secs(1)),
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
+    }
+
+    #[test]
+    fn book_loaded_carries_backend_word_count() {
+        struct Source;
+        impl Backend for Source {
+            fn load_book(&mut self, id: &str, _: &dyn Fn(WorkerEvent)) -> Outcome<(Book, Vec<ChapterItem>)> {
+                Ok((Book { book_id: id.into(), title: "书".into(), author: "作者".into() }, vec![]))
+            }
+            fn load_book_with_metadata(&mut self, id: &str, progress: &dyn Fn(WorkerEvent)) -> Outcome<(Book, Vec<ChapterItem>, Option<String>)> {
+                let (book, chapters) = self.load_book(id, progress)?;
+                Ok((book, chapters, Some("320000".into())))
+            }
+            fn load_chapter(&mut self, _: &str, _: &str, _: &dyn Fn(WorkerEvent)) -> Outcome<String> { Ok(String::new()) }
+        }
+        let worker = WorkerHandle::spawn_with_cache(|| Source, || {}, None);
+        worker.enqueue(WorkerRequest { generation: 1, command: WorkerCommand::LoadBook { book_id: "100".into() }, retry_target: None }).unwrap();
+        assert!(matches!(worker.recv_timeout(Duration::from_secs(3)).unwrap().event,
+            WorkerEvent::BookLoaded { word_number: Some(words), .. } if words == "320000"));
     }
 
     #[test]
@@ -1636,7 +1671,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             worker.recv_timeout(Duration::from_secs(3)).unwrap().event,
-            WorkerEvent::BookLoaded { book, chapters }
+            WorkerEvent::BookLoaded { book, chapters, .. }
                 if book.title == "Isolated cache" && chapters[0].item_id == "10"
         ));
         worker
@@ -1779,7 +1814,7 @@ mod tests {
             };
             assert!(
                 matches!(request(1, WorkerCommand::LoadBook { book_id: "100".into() }),
-                WorkerEvent::BookLoaded { book, chapters } if book.title == "Synthetic" && chapters[0].item_id == "10"),
+                WorkerEvent::BookLoaded { book, chapters, .. } if book.title == "Synthetic" && chapters[0].item_id == "10"),
                 "catalog unavailable (online={online})"
             );
             assert!(

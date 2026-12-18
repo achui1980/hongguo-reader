@@ -297,6 +297,28 @@ one archive (replace `{variant}` with `bundled` or `system`):
 | macOS Apple Silicon | `qidu-macos-arm64-{variant}.zip` | Extract and open `栖读.app`. The app is ad-hoc signed, not notarized. |
 | Linux x86_64 | `qidu-linux-x86_64-{variant}.tar.gz` | Extract and install the included `.deb` package. Ubuntu 24.04 is the build baseline. |
 
+### Opening the macOS app
+
+The macOS package is ad-hoc signed and has not been notarized by Apple. Depending
+on how it was downloaded, macOS may block it on first launch. If you have
+verified that the app came from a trusted source, try opening it once, then use
+**System Settings → Privacy & Security → Open Anyway**. See [Apple's guidance on
+opening apps safely](https://support.apple.com/en-us/102445).
+
+If needed, you can instead remove the quarantine attribute from this app only.
+For example, after moving it to Applications:
+
+```sh
+xattr -dr com.apple.quarantine "/Applications/栖读.app"
+```
+
+Removing quarantine bypasses an important security check; it does not notarize
+the app or guarantee that it will open. Do this only for an app whose origin and
+integrity you trust. Apps distributed with an Apple Developer ID signature and
+Apple notarization avoid relying on this workaround.
+
+### Publishing a release
+
 To publish a release, tag a commit containing the workflow and all of its build
 inputs, then push that tag (example: `git tag v0.3.0` and
 `git push origin v0.3.0`). GitHub Releases receives all six archives only after

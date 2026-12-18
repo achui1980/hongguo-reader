@@ -331,6 +331,7 @@ mod catalog_tests {
             .send(WorkerResult {
                 generation: request.generation,
                 event: WorkerEvent::BookLoaded {
+                    word_number: None,
                     book,
                     chapters: vec![
                         ChapterItem {
@@ -1230,7 +1231,7 @@ impl ReaderApp {
                     }
                 }
                 WorkerEvent::Progress { stage } => self.loading = Some(stage),
-                WorkerEvent::BookLoaded { book, chapters } => {
+                WorkerEvent::BookLoaded { book, chapters, .. } => {
                     if !matches!(&self.pending, Some(WorkerCommand::LoadBook { book_id } | WorkerCommand::RefreshBook { book_id }) if *book_id == book.book_id)
                     {
                         continue;

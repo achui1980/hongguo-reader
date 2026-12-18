@@ -1196,6 +1196,7 @@ mod tests {
             .send(WorkerResult {
                 generation: req.generation,
                 event: WorkerEvent::BookLoaded {
+                    word_number: None,
                     book: Book {
                         book_id: "300".into(),
                         title: "迟到书籍".into(),

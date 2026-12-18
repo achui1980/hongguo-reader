@@ -569,7 +569,7 @@ async function fixture(writable = true) {
           if (window.failBrowse) throw new Error("fixture browse failed");
           const query = args.query;
           const card = (id, title) => ({ id, title, author: "林舟", description: "来自分类书城", status: "连载中", rating: "9.1 分", category: "悬疑", words: "320000", reads: "12000" });
-          const result = { query, books: query.offset ? [card("100", "书城首卷"), card("200", "书城次卷")] : [card("100", `书城${query.category_id === 10 ? "悬疑" : query.category_id === 1 ? "都市" : "首卷"}`)], next_offset: query.offset + 8, has_more: query.offset === 0 };
+          const result = { query, books: query.offset ? [card("100", "书城首卷"), card("200", "书城次卷")] : [card("100", `书城${query.category_id === 10 ? "悬疑" : query.category_id === 1 ? "都市" : "首卷"}`)], next_offset: query.offset + 8, has_more: query.offset === 0, sub_categories: query.category_id ? [{id:0,label:"全部"},{id:538,label:"同人"}] : [] };
           if (window.longBrowse) result.books = query.offset
             ? [card("130", "书城续页")]
             : Array.from({ length: 30 }, (_, i) => card(String(100 + i), `书城第${i}卷`));
@@ -1049,6 +1049,21 @@ test("normal startup opens the existing shelf and discovery needs no preview-dir
   } finally { await context.close(); }
 });
 
+test("shelf shows online word counts and missing local counts", async () => {
+  const { context, page } = await fixture();
+  try {
+    await page.evaluate(() => {
+      fixture.books.push({ id: "100", title: "渡江录", author: "林舟", pinned: true, position: null, origin: "hongguo", words: "320000" });
+      localStorage.setItem("fixture", JSON.stringify(fixture));
+    });
+    await page.reload();
+    const online = page.locator(".shelf-books li").filter({ has: page.getByRole("heading", { name: "渡江录" }) });
+    const local = page.locator(".shelf-books li").filter({ has: page.getByRole("heading", { name: "测试手记" }) });
+    await online.getByText(/32 万字/).waitFor();
+    await local.getByText(/字数暂无/).waitFor();
+  } finally { await context.close(); }
+});
+
 test("discovery book cards retain legacy metadata and cover proportions", async () => {
   const { context, page, errors } = await fixture();
   try {
@@ -1171,6 +1186,34 @@ test("bookstore filters, exact-page retry, stale replies and detail return prese
   } finally { await context.close(); }
 });
 
+test("bookstore applies server subcategory and preserves it when paging", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await page.getByRole("button", { name: "发现", exact: true }).click();
+    await page.getByRole("button", { name: "书城", exact: true }).click();
+    await page.getByRole("heading", { name: "书城首卷", exact: true }).waitFor();
+    await page.getByRole("combobox", { name: "小说分类" }).selectOption("10");
+    await page.getByRole("combobox", { name: "子分类" }).selectOption("538", { timeout: 3000 });
+    await page.waitForFunction(() => window.calls.some(c => c.command === "online_browse" && c.args.query.sub_category_id === 538 && c.args.query.offset === 0));
+    await page.getByRole("button", { name: "加载更多书籍", exact: true }).click();
+    await page.waitForFunction(() => window.calls.some(c => c.command === "online_browse" && c.args.query.sub_category_id === 538 && c.args.query.offset === 8));
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("discovery shows word counts in list and detail", async () => {
+  const { context, page, errors } = await fixture();
+  try {
+    await page.getByRole("button", { name: "发现", exact: true }).click();
+    await page.getByRole("button", { name: "书城", exact: true }).click();
+    await page.getByRole("heading", { name: "书城首卷", exact: true }).waitFor();
+    await page.getByText("32 万字", { exact: true }).first().waitFor({ timeout: 3000 });
+    await page.getByRole("button", { name: "查看《书城首卷》详情" }).click();
+    await page.locator(".online-detail").getByText(/32 万字/).waitFor({ timeout: 3000 });
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("trends retry, refresh, empty response and keyword selection use actual search", async () => {
   const { context, page, errors } = await fixture();
   try {
@@ -1242,10 +1285,10 @@ test("rapid aggregate filter changes dispatch one request at a time and coalesce
     await page.getByRole("heading", { name: "书城首卷", exact: true }).waitFor();
     const calls = await page.evaluate(() => window.calls.filter((c) => c.command === "online_browse").map((c) => c.args.query));
     assert.equal(calls.length, 3, "intermediate filter combination is coalesced");
-    assert.deepEqual(calls[2], { category_id: 0, completed: false, hot: false, offset: 0 });
+    assert.deepEqual(calls[2], { category_id: 0, sub_category_id: 0, completed: false, hot: false, offset: 0 });
     await page.getByRole("button", { name: "加载更多书籍", exact: true }).click();
     await page.getByRole("heading", { name: "书城次卷", exact: true }).waitFor();
-    assert.deepEqual(await page.evaluate(() => window.calls.filter((c) => c.command === "online_browse").at(-1).args.query), { category_id: 0, completed: false, hot: false, offset: 8 });
+    assert.deepEqual(await page.evaluate(() => window.calls.filter((c) => c.command === "online_browse").at(-1).args.query), { category_id: 0, sub_category_id: 0, completed: false, hot: false, offset: 8 });
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
