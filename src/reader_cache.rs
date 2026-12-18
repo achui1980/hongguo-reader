@@ -45,6 +45,7 @@ impl ReaderCache {
     pub(crate) fn open(path: &Path) -> Option<Self> {
         std::fs::create_dir_all(path.parent()?).ok()?;
         let db = Connection::open(path).ok()?;
+        let _ = db.busy_timeout(std::time::Duration::from_secs(5));
         db.execute_batch(
             "PRAGMA auto_vacuum = FULL;
              CREATE TABLE IF NOT EXISTS reading_v1 (
@@ -67,10 +68,11 @@ impl ReaderCache {
         (book.book_id == id).then_some((book, chapters))
     }
 
-    pub(crate) fn put_book(&mut self, book: &Book, chapters: &[ChapterItem]) {
+    pub(crate) fn put_book(&mut self, book: &Book, chapters: &[ChapterItem]) -> bool {
         if let Ok(data) = serde_json::to_vec(&(book, chapters)) {
-            let _ = self.put(&book.book_id, "", &data);
+            return self.put(&book.book_id, "", &data).is_ok();
         }
+        false
     }
 
     pub(crate) fn chapter(&self, book: &str, item: &str) -> Option<String> {

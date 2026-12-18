@@ -28,6 +28,10 @@ pub enum Direction {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerCommand {
+    LoadRank {
+        category_id: u64,
+        kind: crate::rankings::RankKind,
+    },
     LoadTrends,
     Search {
         query: String,
@@ -91,6 +95,7 @@ impl Stage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerError {
     Api(ApiError),
+    Novel(crate::novel_protocol::ProtocolError),
     Identity(IdentityError),
     Store(StoreError),
     Crypto(CryptoError),
@@ -106,6 +111,7 @@ impl fmt::Display for WorkerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Api(e) => write!(f, "{e}"),
+            Self::Novel(e) => write!(f, "{e}"),
             Self::Identity(e) => write!(f, "{e}"),
             Self::Store(e) => write!(f, "{e}"),
             Self::Crypto(e) => write!(f, "{e}"),
@@ -119,11 +125,14 @@ impl fmt::Display for WorkerError {
             }
             Self::Unavailable => f.write_str("Background reader is unavailable"),
             Self::Busy => f.write_str("Background reader queue is full; try again"),
-            Self::Cache => f.write_str("无法清理阅读缓存"),
+            Self::Cache => f.write_str("无法保存或清理阅读缓存"),
         }
     }
 }
 pub enum WorkerEvent {
+    RankLoaded {
+        cell: crate::rankings::RankCell,
+    },
     CacheCleared,
     TrendsLoaded {
         cells: Vec<crate::search::TrendCell>,
@@ -136,9 +145,16 @@ pub enum WorkerEvent {
         query: BrowseQuery,
         page: BrowsePage,
     },
+    BrowsePartial {
+        query: BrowseQuery,
+        books: Vec<crate::bookstore::ListingBook>,
+        completed: usize,
+        total: usize,
+    },
     BookLoaded {
         book: Book,
         chapters: Vec<ChapterItem>,
+        word_number: Option<String>,
     },
     ChapterLoaded {
         chapter: ChapterItem,
@@ -163,7 +179,7 @@ pub struct WorkerResult {
     pub event: WorkerEvent,
 }
 
-pub(crate) struct DownloadChapter {
+pub struct DownloadChapter {
     pub book: String,
     pub item: String,
     pub cancelled: Arc<AtomicBool>,
@@ -184,14 +200,34 @@ impl WorkerHandle {
         commands: SyncSender<WorkerRequest>,
         events: Receiver<WorkerResult>,
     ) -> Self {
+        Self::from_channels_with_preloads(commands, None, events)
+    }
+    /// Bounded channel seam including idle preload notifications for state tests.
+    pub fn from_channels_with_preloads(
+        commands: SyncSender<WorkerRequest>,
+        preloads: Option<SyncSender<(u64, String, String)>>,
+        events: Receiver<WorkerResult>,
+    ) -> Self {
+        Self::from_channels_with_downloads(commands, preloads, None, events)
+    }
+    /// Bounded channel seam including idle download requests for state tests.
+    pub fn from_channels_with_downloads(
+        commands: SyncSender<WorkerRequest>,
+        preloads: Option<SyncSender<(u64, String, String)>>,
+        downloads: Option<SyncSender<DownloadChapter>>,
+        events: Receiver<WorkerResult>,
+    ) -> Self {
         Self {
             commands: Some(commands),
-            preloads: None,
-            downloads: None,
+            preloads,
+            downloads,
             events,
             latest: Arc::new(AtomicU64::new(0)),
             thread: None,
         }
+    }
+    pub fn downloads_sender(&self) -> Option<SyncSender<DownloadChapter>> {
+        self.downloads.clone()
     }
     /// Runtime config and all resource acquisition happen inside the thread.
     pub fn start(ctx: eframe::egui::Context) -> Self {
@@ -202,6 +238,30 @@ impl WorkerHandle {
             LiveBackend::from_environment,
             move || ctx.request_repaint(),
             Some(path),
+        )
+    }
+    /// Headless worker rooted explicitly here, never in the environment's data directory.
+    /// Runtime configuration and resource acquisition remain on the worker thread.
+    pub fn start_in_directory(root: PathBuf) -> Self {
+        Self::spawn_with_resources(
+            move || {
+                let valid_dir = root.is_absolute() && root.is_dir();
+                let config = if valid_dir {
+                    RuntimeConfig::from_sources(root.clone(), |key| std::env::var_os(key))
+                } else {
+                    Err(WorkerError::Config)
+                };
+                let cache = valid_dir.then(|| root.join("reader-cache.sqlite"));
+                (
+                    LiveBackend {
+                        config,
+                        session: None,
+                        registration_attempted: false,
+                    },
+                    cache,
+                )
+            },
+            || {},
         )
     }
     fn spawn<B: Backend + Send + 'static>(
@@ -215,6 +275,12 @@ impl WorkerHandle {
         repaint: impl Fn() + Send + 'static,
         cache_path: Option<PathBuf>,
     ) -> Self {
+        Self::spawn_with_resources(move || (factory(), cache_path), repaint)
+    }
+    fn spawn_with_resources<B: Backend + Send + 'static>(
+        factory: impl FnOnce() -> (B, Option<PathBuf>) + Send + 'static,
+        repaint: impl Fn() + Send + 'static,
+    ) -> Self {
         let (commands, rx) = mpsc::sync_channel::<WorkerRequest>(8);
         let (preloads, preload_rx) = mpsc::sync_channel::<(u64, String, String)>(1);
         let (downloads, download_rx) = mpsc::sync_channel::<DownloadChapter>(1);
@@ -224,7 +290,7 @@ impl WorkerHandle {
         let thread = thread::Builder::new()
             .name("reader-worker".into())
             .spawn(move || {
-                let mut backend = factory();
+                let (mut backend, cache_path) = factory();
                 let mut disk = cache_path.as_deref().and_then(ReaderCache::open);
                 let mut book: Option<Book> = None;
                 let mut chapters: Vec<ChapterItem> = Vec::new();
@@ -290,6 +356,7 @@ impl WorkerHandle {
                                     | WorkerCommand::Search { .. }
                                     | WorkerCommand::SearchMore { .. }
                                     | WorkerCommand::LoadTrends
+                                    | WorkerCommand::LoadRank { .. }
                             )
                         )
                     {
@@ -349,12 +416,21 @@ impl WorkerHandle {
                         WorkerCommand::ClearCache => {
                             cached = None;
                             while preload_rx.try_recv().is_ok() {}
+                            if cache_path.is_some() && disk.is_none() {
+                                disk = cache_path.as_deref().and_then(ReaderCache::open);
+                            }
                             match &disk {
                                 Some(db) if db.clear().is_ok() => Ok(WorkerEvent::CacheCleared),
                                 None if cache_path.is_none() => Ok(WorkerEvent::CacheCleared),
-                                _ => Err((Stage::Cache, WorkerError::Cache)),
+                                _ => {
+                                    disk = None;
+                                    Err((Stage::Cache, WorkerError::Cache))
+                                }
                             }
                         }
+                        WorkerCommand::LoadRank { category_id, kind } => backend
+                            .rank(category_id, kind, &emit)
+                            .map(|cell| WorkerEvent::RankLoaded { cell }),
                         WorkerCommand::LoadTrends => backend
                             .trends(&emit)
                             .map(|cells| WorkerEvent::TrendsLoaded { cells }),
@@ -382,21 +458,30 @@ impl WorkerHandle {
                             } else {
                                 disk.as_ref().and_then(|db| db.book(&book_id))
                             };
-                            stored
+                            stored.map(|(b, c)| (b, c, None))
                                 .map(Ok)
                                 .unwrap_or_else(|| {
-                                    let loaded = backend.load_book(&book_id, &emit);
-                                    if let (Ok((b, c)), Some(db)) = (&loaded, &mut disk) {
-                                        db.put_book(b, c);
+                                    if refresh && cache_path.is_some() && disk.is_none() {
+                                        disk = cache_path.as_deref().and_then(ReaderCache::open);
+                                        if disk.is_none() {
+                                            return Err((Stage::Cache, WorkerError::Cache));
+                                        }
+                                    }
+                                    let loaded = backend.load_book_with_metadata(&book_id, &emit);
+                                    if let (Ok((b, c, _)), Some(db)) = (&loaded, &mut disk) {
+                                        if !db.put_book(b, c) && refresh {
+                                            return Err((Stage::Cache, WorkerError::Cache));
+                                        }
                                     }
                                     loaded
                                 })
-                                .map(|(b, c)| {
+                                .map(|(b, c, word_number)| {
                                     book = Some(b.clone());
                                     chapters = c.clone();
                                     WorkerEvent::BookLoaded {
                                         book: b,
                                         chapters: c,
+                                        word_number,
                                     }
                                 })
                         }
@@ -471,6 +556,13 @@ impl WorkerHandle {
     pub fn try_recv(&self) -> Result<WorkerResult, mpsc::TryRecvError> {
         self.events.try_recv()
     }
+    /// Wait for and consume one result without polling or requiring a repaint callback.
+    pub fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<WorkerResult, mpsc::RecvTimeoutError> {
+        self.events.recv_timeout(timeout)
+    }
     pub fn invalidate(&self, generation: u64) {
         self.latest.store(generation, Ordering::Release);
     }
@@ -499,6 +591,14 @@ pub fn adjacent(selected: Option<usize>, count: usize, direction: Direction) -> 
 
 type Outcome<T> = Result<T, (Stage, WorkerError)>;
 trait Backend {
+    fn rank(
+        &mut self,
+        _: u64,
+        _: crate::rankings::RankKind,
+        _: &dyn Fn(WorkerEvent),
+    ) -> Outcome<crate::rankings::RankCell> {
+        Err((Stage::Browse, WorkerError::Unavailable))
+    }
     fn trends(&mut self, _: &dyn Fn(WorkerEvent)) -> Outcome<Vec<crate::search::TrendCell>> {
         Err((Stage::Trends, WorkerError::Unavailable))
     }
@@ -522,6 +622,13 @@ trait Backend {
         id: &str,
         progress: &dyn Fn(WorkerEvent),
     ) -> Outcome<(Book, Vec<ChapterItem>)>;
+    fn load_book_with_metadata(
+        &mut self,
+        id: &str,
+        progress: &dyn Fn(WorkerEvent),
+    ) -> Outcome<(Book, Vec<ChapterItem>, Option<String>)> {
+        self.load_book(id, progress).map(|(book, chapters)| (book, chapters, None))
+    }
     fn load_chapter(
         &mut self,
         book: &str,
@@ -548,7 +655,156 @@ struct Session {
     keys: KeyStore,
     all_browse: crate::bookstore::AllBrowse,
 }
+fn collect_browse_pages(
+    query: &BrowseQuery,
+    requests: &[BrowseQuery],
+    mut fetch: impl FnMut(&BrowseQuery) -> Outcome<BrowsePage>,
+    progress: &dyn Fn(WorkerEvent),
+) -> Outcome<Vec<BrowsePage>> {
+    let mut pages = Vec::new();
+    for request in requests {
+        let page = fetch(request)?;
+        page.validate(request)
+            .map_err(|error| (Stage::Browse, WorkerError::Api(error)))?;
+        pages.push(page);
+        progress(WorkerEvent::BrowsePartial {
+            query: query.clone(),
+            books: crate::bookstore::AllBrowse::preview(&pages),
+            completed: pages.len(),
+            total: requests.len(),
+        });
+    }
+    Ok(pages)
+}
+
+#[cfg(test)]
+mod progressive_browse_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn final_partial_uses_the_original_interleaving_and_does_not_advance_token_until_commit() {
+        let mut all = crate::bookstore::AllBrowse::default();
+        let query = BrowseQuery::default();
+        let requests = all.requests(&query).unwrap();
+        let last = RefCell::new(Vec::new());
+        let pages = collect_browse_pages(&query,&requests,|request| {
+            let books = [request.category_id.to_string(),"9999".into()].into_iter().map(|id| serde_json::from_value(serde_json::json!({"book_id":id,"book_name":"分类小说","author":"作者","genre_type":"0"})).unwrap()).collect();
+            Ok(BrowsePage {books,offset:8,has_more:true,sub_categories:Vec::new()})
+        }, &|event| {
+            if let WorkerEvent::BrowsePartial {books,..}=event { *last.borrow_mut()=books.into_iter().map(|item|item.book.book_id).collect(); }
+        }).unwrap();
+        assert!(
+            all.requests(&BrowseQuery {
+                offset: 1,
+                ..query.clone()
+            })
+            .is_err()
+        );
+        let page = all.apply(&query, pages).unwrap();
+        assert_eq!(
+            *last.borrow(),
+            page.books
+                .iter()
+                .map(|item| item.book.book_id.clone())
+                .collect::<Vec<_>>()
+        );
+        let mut expected = requests
+            .iter()
+            .map(|request| request.category_id.to_string())
+            .collect::<Vec<_>>();
+        expected.push("9999".into());
+        assert_eq!(*last.borrow(), expected);
+        assert_eq!(
+            all.requests(&BrowseQuery {
+                offset: page.offset,
+                ..query
+            })
+            .unwrap()
+            .len(),
+            requests.len()
+        );
+    }
+
+    #[test]
+    fn first_category_is_visible_before_second_returns_and_partial_work_does_not_commit_cursor() {
+        let all = crate::bookstore::AllBrowse::default();
+        let query = BrowseQuery::default();
+        let requests = all.requests(&query).unwrap();
+        let partials = RefCell::new(Vec::new());
+        let mut fetched = 0;
+        let result = collect_browse_pages(
+            &query,
+            &requests,
+            |_| {
+                fetched += 1;
+                if fetched == 2 {
+                    assert_eq!(
+                        partials.borrow().len(),
+                        1,
+                        "first books must be visible before the next category finishes"
+                    );
+                    return Err((Stage::Browse, WorkerError::Unavailable));
+                }
+                Ok(BrowsePage { books:vec![serde_json::from_value(serde_json::json!({"book_id":"101","book_name":"首批","author":"作者","genre_type":"0"})).unwrap()], offset:8, has_more:true, sub_categories:Vec::new() })
+            },
+            &|event| {
+                if let WorkerEvent::BrowsePartial {
+                    query: returned,
+                    books,
+                    completed,
+                    total,
+                } = event
+                {
+                    assert_eq!(returned, query);
+                    assert_eq!((completed, total), (1, requests.len()));
+                    assert_eq!(books[0].book.book_id, "101");
+                    partials.borrow_mut().push(books);
+                }
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(all.requests(&query).unwrap(), requests);
+        assert!(all.requests(&BrowseQuery { offset: 1, ..query }).is_err());
+    }
+}
 impl LiveBackend {
+    fn load_protocol_chapter(
+        &self,
+        book: &str,
+        item: &str,
+        progress: &dyn Fn(WorkerEvent),
+    ) -> Outcome<String> {
+        use crate::novel_protocol::{client::NovelClient, ProtocolError, reader::{decode_chapter, ReaderError}};
+        let config = self.config.as_ref().map_err(|e| (Stage::Startup, *e))?;
+        let wrapping = config.wrapping.as_ref()
+            .ok_or((Stage::Key, WorkerError::RegistrationRequired))?;
+        // A sibling avoids writing protocol state into the existing private identity directory.
+        let name = config.root.file_name().and_then(|v| v.to_str())
+            .ok_or((Stage::Startup, WorkerError::Config))?;
+        let root = config.root.with_file_name(format!("{name}-novel-protocol"));
+        let mut client = NovelClient::open_with_ca(&root, config.ca.as_deref())
+            .map_err(|e| (Stage::Startup, WorkerError::Novel(e)))?;
+        progress(WorkerEvent::Progress { stage: Stage::Chapter });
+        let chapter = match client.chapter(book, item) {
+            Ok(chapter) => chapter,
+            Err(ProtocolError::KeyRegistrationRequired) => {
+                progress(WorkerEvent::Progress { stage: Stage::Key });
+                client.register_content_key(wrapping.bytes())
+                    .map_err(|e| (Stage::Key, WorkerError::Novel(e)))?;
+                client.chapter(book, item)
+                    .map_err(|e| (Stage::Chapter, WorkerError::Novel(e)))?
+            },
+            Err(e) => return Err((Stage::Chapter, WorkerError::Novel(e))),
+        };
+        let binding = client.key_binding().map_err(|e| (Stage::Key, WorkerError::Novel(e)))?
+            .ok_or((Stage::Key, WorkerError::KeyVersion))?;
+        progress(WorkerEvent::Progress { stage: Stage::Decrypt });
+        decode_chapter(&chapter, &binding, wrapping).map_err(|error| (Stage::Decrypt, match error {
+            ReaderError::Protocol(e) => WorkerError::Novel(e),
+            ReaderError::Crypto(e) => WorkerError::Crypto(e),
+        }))
+    }
     fn register_once(
         &mut self,
         progress: &dyn Fn(WorkerEvent),
@@ -792,6 +1048,39 @@ fn endpoint(session: &Session) -> Result<EndpointBuilder, WorkerError> {
     .map_err(WorkerError::Api)
 }
 impl Backend for LiveBackend {
+    fn rank(
+        &mut self,
+        category_id: u64,
+        kind: crate::rankings::RankKind,
+        progress: &dyn Fn(WorkerEvent),
+    ) -> Outcome<crate::rankings::RankCell> {
+        if !crate::bookstore::CATEGORIES
+            .iter()
+            .any(|(id, _)| *id == category_id)
+        {
+            return Err((Stage::Browse, WorkerError::Api(ApiError::InvalidRequest)));
+        }
+        progress(WorkerEvent::Progress {
+            stage: Stage::Browse,
+        });
+        let session = self.session(progress)?;
+        let url = endpoint(session)
+            .and_then(|e| {
+                e.category_cell_url(category_id, kind)
+                    .map_err(WorkerError::Api)
+            })
+            .map_err(|e| (Stage::Browse, e))?;
+        let url = self.reading_url(url);
+        let value = self
+            .session
+            .as_mut()
+            .unwrap()
+            .client
+            .get_json(url, http::HeaderMap::new())
+            .map_err(|e| self.api_failure(Stage::Browse, e))?;
+        crate::rankings::RankCell::parse(category_id, kind, value)
+            .map_err(|e| (Stage::Browse, WorkerError::Api(e)))
+    }
     fn trends(&mut self, progress: &dyn Fn(WorkerEvent)) -> Outcome<Vec<crate::search::TrendCell>> {
         progress(WorkerEvent::Progress {
             stage: Stage::Trends,
@@ -850,15 +1139,20 @@ impl Backend for LiveBackend {
         progress: &dyn Fn(WorkerEvent),
     ) -> Outcome<BrowsePage> {
         if query.category_id == 0 {
+            if let Some(page) = self.session(progress)?.all_browse.replay(query) {
+                return Ok(page);
+            }
             let requests = self
                 .session(progress)?
                 .all_browse
                 .requests(query)
                 .map_err(|e| (Stage::Browse, WorkerError::Api(e)))?;
-            let mut pages = Vec::new();
-            for request in requests {
-                pages.push(self.browse(&request, progress)?);
-            }
+            let pages = collect_browse_pages(
+                query,
+                &requests,
+                |request| self.browse(request, progress),
+                progress,
+            )?;
             return self
                 .session
                 .as_mut()
@@ -908,6 +1202,13 @@ impl Backend for LiveBackend {
         id: &str,
         progress: &dyn Fn(WorkerEvent),
     ) -> Outcome<(Book, Vec<ChapterItem>)> {
+        self.load_book_with_metadata(id, progress).map(|(book, chapters, _)| (book, chapters))
+    }
+    fn load_book_with_metadata(
+        &mut self,
+        id: &str,
+        progress: &dyn Fn(WorkerEvent),
+    ) -> Outcome<(Book, Vec<ChapterItem>, Option<String>)> {
         if !crate::identity::positive_id(id) {
             return Err((Stage::Detail, WorkerError::InvalidSelection));
         }
@@ -953,7 +1254,7 @@ impl Backend for LiveBackend {
         if catalog.book.book_id != id {
             return Err((Stage::Catalog, WorkerError::Api(ApiError::InvalidShape)));
         }
-        Ok((detail.book, catalog.chapters))
+        Ok((detail.book, catalog.chapters, detail.word_number))
     }
     fn load_chapter(
         &mut self,
@@ -961,6 +1262,11 @@ impl Backend for LiveBackend {
         item: &str,
         progress: &dyn Fn(WorkerEvent),
     ) -> Outcome<String> {
+        // Keep the injected legacy transport used by offline tests; production chapter reads
+        // use the pure Rust protocol and the existing decoder, without the old signer session.
+        if self.config.as_ref().is_ok_and(|config| config.origin.is_none()) {
+            return self.load_protocol_chapter(book, item, progress);
+        }
         use crate::api::ChapterResponse;
         let encrypted = match self.fetch_chapter(book, item, progress)? {
             ChapterResponse::Encrypted(chapter) => chapter,
@@ -1023,6 +1329,431 @@ fn decode(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn blocking_receive_consumes_results_and_preserves_channel_errors() {
+        let (commands, _requests) = mpsc::sync_channel(1);
+        let (results, events) = mpsc::sync_channel(1);
+        let worker = WorkerHandle::from_channels(commands, events);
+        assert!(matches!(
+            worker.recv_timeout(Duration::from_millis(1)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(
+            results
+                .send(WorkerResult {
+                    generation: 7,
+                    event: WorkerEvent::CacheCleared,
+                })
+                .is_ok()
+        );
+        let result = worker.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(result.generation, 7);
+        assert!(matches!(result.event, WorkerEvent::CacheCleared));
+        assert!(matches!(worker.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(results);
+        assert!(matches!(
+            worker.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn book_loaded_carries_backend_word_count() {
+        struct Source;
+        impl Backend for Source {
+            fn load_book(&mut self, id: &str, _: &dyn Fn(WorkerEvent)) -> Outcome<(Book, Vec<ChapterItem>)> {
+                Ok((Book { book_id: id.into(), title: "书".into(), author: "作者".into() }, vec![]))
+            }
+            fn load_book_with_metadata(&mut self, id: &str, progress: &dyn Fn(WorkerEvent)) -> Outcome<(Book, Vec<ChapterItem>, Option<String>)> {
+                let (book, chapters) = self.load_book(id, progress)?;
+                Ok((book, chapters, Some("320000".into())))
+            }
+            fn load_chapter(&mut self, _: &str, _: &str, _: &dyn Fn(WorkerEvent)) -> Outcome<String> { Ok(String::new()) }
+        }
+        let worker = WorkerHandle::spawn_with_cache(|| Source, || {}, None);
+        worker.enqueue(WorkerRequest { generation: 1, command: WorkerCommand::LoadBook { book_id: "100".into() }, retry_target: None }).unwrap();
+        assert!(matches!(worker.recv_timeout(Duration::from_secs(3)).unwrap().event,
+            WorkerEvent::BookLoaded { word_number: Some(words), .. } if words == "320000"));
+    }
+
+    #[test]
+    fn explicit_runtime_root_ignores_environment_data_directory_and_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("runtime.json"), b"not json").unwrap();
+        let jar = dir.path().join("isolated-signer.jar");
+        std::fs::write(
+            dir.path().join("runtime.json"),
+            serde_json::to_vec(&serde_json::json!({"HG_SIGNER_JAR": jar})).unwrap(),
+        )
+        .unwrap();
+        let config = RuntimeConfig::from_sources(dir.path().to_owned(), |key| {
+            matches!(key, "HG_READER_DATA_DIR" | "HOME")
+                .then(|| other.path().as_os_str().to_owned())
+        })
+        .unwrap();
+        assert_eq!(config.root, dir.path());
+        assert_eq!(config.signer.args[1], jar.as_os_str());
+    }
+
+    #[test]
+    fn refresh_does_not_report_success_when_old_disk_catalog_cannot_be_replaced() {
+        struct Source;
+        impl Backend for Source {
+            fn load_book(
+                &mut self,
+                id: &str,
+                _: &dyn Fn(WorkerEvent),
+            ) -> Outcome<(Book, Vec<ChapterItem>)> {
+                Ok((
+                    Book {
+                        book_id: id.into(),
+                        title: "书".into(),
+                        author: "作者".into(),
+                    },
+                    ["10", "11"]
+                        .into_iter()
+                        .map(|id| ChapterItem {
+                            item_id: id.into(),
+                            title: id.into(),
+                            chapter_index: 0,
+                        })
+                        .collect(),
+                ))
+            }
+            fn load_chapter(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &dyn Fn(WorkerEvent),
+            ) -> Outcome<String> {
+                Ok("正文".into())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reader-cache.sqlite");
+        let book = Book {
+            book_id: "100".into(),
+            title: "旧书".into(),
+            author: "作者".into(),
+        };
+        {
+            let mut cache = ReaderCache::open(&path).unwrap();
+            cache.put_book(
+                &book,
+                &[ChapterItem {
+                    item_id: "10".into(),
+                    title: "旧章".into(),
+                    chapter_index: 0,
+                }],
+            );
+        }
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch("CREATE TRIGGER deny_catalog BEFORE INSERT ON reading_v1 WHEN NEW.item = '' BEGIN SELECT RAISE(FAIL,'fixture write failed'); END;").unwrap();
+        }
+        let worker = WorkerHandle::spawn_with_cache(|| Source, || {}, Some(path.clone()));
+        worker
+            .enqueue(WorkerRequest {
+                generation: 1,
+                command: WorkerCommand::RefreshBook {
+                    book_id: "100".into(),
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                worker.recv_timeout(Duration::from_secs(3)).unwrap().event,
+                WorkerEvent::Failed {
+                    stage: Stage::Cache,
+                    ..
+                }
+            ),
+            "failed cache publication must not report refreshed catalog success"
+        );
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch("DROP TRIGGER deny_catalog;").unwrap();
+        }
+        worker
+            .enqueue(WorkerRequest {
+                generation: 2,
+                command: WorkerCommand::RefreshBook {
+                    book_id: "100".into(),
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(
+            matches!(worker.recv_timeout(Duration::from_secs(3)).unwrap().event,WorkerEvent::BookLoaded{chapters,..} if chapters.len()==2)
+        );
+
+        // An unavailable handle can still hide an existing catalog. Make cache
+        // initialization fail without dropping its old book row, then recover it.
+        let blocked_path = dir.path().join("unopenable.sqlite");
+        let db = rusqlite::Connection::open(&blocked_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE reading_v1(book TEXT,item TEXT,payload BLOB,PRIMARY KEY(book,item));",
+        )
+        .unwrap();
+        let old = serde_json::to_vec(&(
+            book,
+            vec![ChapterItem {
+                item_id: "10".into(),
+                title: "旧章".into(),
+                chapter_index: 0,
+            }],
+        ))
+        .unwrap();
+        db.execute("INSERT INTO reading_v1 VALUES ('100','',?1)", [old])
+            .unwrap();
+        drop(db);
+        let worker = WorkerHandle::spawn_with_cache(|| Source, || {}, Some(blocked_path.clone()));
+        worker
+            .enqueue(WorkerRequest {
+                generation: 1,
+                command: WorkerCommand::RefreshBook {
+                    book_id: "100".into(),
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                worker.recv_timeout(Duration::from_secs(3)).unwrap().event,
+                WorkerEvent::Failed {
+                    stage: Stage::Cache,
+                    ..
+                }
+            ),
+            "unavailable cache handle must not permit false refresh success"
+        );
+        {
+            let db = rusqlite::Connection::open(&blocked_path).unwrap();
+            db.execute_batch("ALTER TABLE reading_v1 ADD COLUMN touched INTEGER DEFAULT 0;")
+                .unwrap();
+        }
+        worker
+            .enqueue(WorkerRequest {
+                generation: 2,
+                command: WorkerCommand::RefreshBook {
+                    book_id: "100".into(),
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(
+            matches!(worker.recv_timeout(Duration::from_secs(3)).unwrap().event,WorkerEvent::BookLoaded{chapters,..} if chapters.len()==2)
+        );
+        assert_eq!(
+            ReaderCache::open(&blocked_path)
+                .unwrap()
+                .book("100")
+                .unwrap()
+                .1
+                .len(),
+            2
+        );
+        worker
+            .enqueue(WorkerRequest {
+                generation: 3,
+                command: WorkerCommand::LoadBook {
+                    book_id: "100".into(),
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(
+            matches!(worker.recv_timeout(Duration::from_secs(3)).unwrap().event,WorkerEvent::BookLoaded{chapters,..} if chapters.len()==2)
+        );
+    }
+
+    #[test]
+    fn clear_cache_reopens_repaired_database_handle_on_retry() {
+        struct Inert;
+        impl Backend for Inert {
+            fn load_book(
+                &mut self,
+                _: &str,
+                _: &dyn Fn(WorkerEvent),
+            ) -> Outcome<(Book, Vec<ChapterItem>)> {
+                Err((Stage::Detail, WorkerError::Unavailable))
+            }
+            fn load_chapter(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &dyn Fn(WorkerEvent),
+            ) -> Outcome<String> {
+                Err((Stage::Chapter, WorkerError::Unavailable))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let blocked_path = dir.path().join("unopenable-clear.sqlite");
+        let db = rusqlite::Connection::open(&blocked_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE reading_v1(book TEXT,item TEXT,payload BLOB,PRIMARY KEY(book,item));
+             INSERT INTO reading_v1 VALUES ('100','10',CAST('临时正文' AS BLOB));",
+        )
+        .unwrap();
+        drop(db);
+
+        let worker = WorkerHandle::spawn_with_cache(|| Inert, || {}, Some(blocked_path.clone()));
+        worker
+            .enqueue(WorkerRequest {
+                generation: 1,
+                command: WorkerCommand::ClearCache,
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            worker.recv_timeout(Duration::from_secs(3)).unwrap().event,
+            WorkerEvent::Failed {
+                stage: Stage::Cache,
+                ..
+            }
+        ));
+        {
+            let db = rusqlite::Connection::open(&blocked_path).unwrap();
+            db.execute_batch("ALTER TABLE reading_v1 ADD COLUMN touched INTEGER DEFAULT 0;")
+                .unwrap();
+        }
+        worker
+            .enqueue(WorkerRequest {
+                generation: 2,
+                command: WorkerCommand::ClearCache,
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                worker.recv_timeout(Duration::from_secs(3)).unwrap().event,
+                WorkerEvent::CacheCleared
+            ),
+            "repaired cache must reopen and clear on retry"
+        );
+        assert!(
+            ReaderCache::open(&blocked_path)
+                .unwrap()
+                .chapter("100", "10")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn directory_worker_reuses_original_cache_filename_without_runtime_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("runtime.json"), b"not json").unwrap();
+        let book = Book {
+            book_id: "100".into(),
+            title: "Isolated cache".into(),
+            author: "Synthetic".into(),
+        };
+        let chapters = vec![ChapterItem {
+            item_id: "10".into(),
+            title: "First".into(),
+            chapter_index: 0,
+        }];
+        {
+            let mut cache = ReaderCache::open(&dir.path().join("reader-cache.sqlite")).unwrap();
+            cache.put_book(&book, &chapters);
+            cache.put_chapter("100", "10", "Isolated text");
+        }
+        let worker = WorkerHandle::start_in_directory(dir.path().to_owned());
+        worker
+            .enqueue(WorkerRequest {
+                generation: 1,
+                command: WorkerCommand::LoadBook {
+                    book_id: "100".into(),
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            worker.recv_timeout(Duration::from_secs(3)).unwrap().event,
+            WorkerEvent::BookLoaded { book, chapters, .. }
+                if book.title == "Isolated cache" && chapters[0].item_id == "10"
+        ));
+        worker
+            .enqueue(WorkerRequest {
+                generation: 2,
+                command: WorkerCommand::LoadChapter {
+                    book_id: "100".into(),
+                    item_id: "10".into(),
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            worker.recv_timeout(Duration::from_secs(3)).unwrap().event,
+            WorkerEvent::ChapterLoaded { plaintext, .. } if plaintext == "Isolated text"
+        ));
+    }
+
+    #[test]
+    fn directory_worker_invalid_root_reports_config_without_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("not-a-directory");
+        std::fs::write(&root, b"synthetic sentinel").unwrap();
+        let worker = WorkerHandle::start_in_directory(root.clone());
+        worker
+            .enqueue(WorkerRequest {
+                generation: 1,
+                command: WorkerCommand::Search {
+                    query: "synthetic".into(),
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            worker.recv_timeout(Duration::from_secs(3)).unwrap().event,
+            WorkerEvent::Progress {
+                stage: Stage::Search
+            }
+        ));
+        assert!(matches!(
+            worker.recv_timeout(Duration::from_secs(3)).unwrap().event,
+            WorkerEvent::Failed {
+                stage: Stage::Startup,
+                message: WorkerError::Config
+            }
+        ));
+        let missing = dir.path().join("missing-directory");
+        let missing_worker = WorkerHandle::start_in_directory(missing.clone());
+        missing_worker
+            .enqueue(WorkerRequest {
+                generation: 1,
+                command: WorkerCommand::Search {
+                    query: "synthetic".into(),
+                },
+                retry_target: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            missing_worker
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .event,
+            WorkerEvent::Progress {
+                stage: Stage::Search
+            }
+        ));
+        assert!(matches!(
+            missing_worker
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .event,
+            WorkerEvent::Failed {
+                stage: Stage::Startup,
+                message: WorkerError::Config
+            }
+        ));
+        drop(missing_worker);
+        assert!(!missing.exists());
+        assert_eq!(std::fs::read(root).unwrap(), b"synthetic sentinel");
+    }
+
+    #[test]
     fn online_reading_survives_worker_restart_offline() {
         struct Source(bool);
         impl Backend for Source {
@@ -1083,7 +1814,7 @@ mod tests {
             };
             assert!(
                 matches!(request(1, WorkerCommand::LoadBook { book_id: "100".into() }),
-                WorkerEvent::BookLoaded { book, chapters } if book.title == "Synthetic" && chapters[0].item_id == "10"),
+                WorkerEvent::BookLoaded { book, chapters, .. } if book.title == "Synthetic" && chapters[0].item_id == "10"),
                 "catalog unavailable (online={online})"
             );
             assert!(
@@ -1222,8 +1953,30 @@ mod tests {
 
     #[test]
     fn browse_dispatch_and_retry_preserve_the_requested_cursor() {
-        struct BrowseBackend;
+        struct BrowseBackend {
+            ranking_attempts: usize,
+        }
         impl Backend for BrowseBackend {
+            fn rank(
+                &mut self,
+                category_id: u64,
+                kind: crate::rankings::RankKind,
+                _: &dyn Fn(WorkerEvent),
+            ) -> Outcome<crate::rankings::RankCell> {
+                assert_eq!((category_id, kind), (7, crate::rankings::RankKind::NewBook));
+                self.ranking_attempts += 1;
+                if self.ranking_attempts == 1 {
+                    return Err((Stage::Browse, WorkerError::Unavailable));
+                }
+                Ok(crate::rankings::RankCell {
+                    category_id,
+                    kind,
+                    title: kind.label().into(),
+                    description: String::new(),
+                    total: 0,
+                    books: vec![],
+                })
+            }
             fn browse(
                 &mut self,
                 query: &BrowseQuery,
@@ -1250,7 +2003,45 @@ mod tests {
                 unreachable!()
             }
         }
-        let worker = WorkerHandle::spawn(|| BrowseBackend, || {});
+        let worker = WorkerHandle::spawn(
+            || BrowseBackend {
+                ranking_attempts: 0,
+            },
+            || {},
+        );
+        for generation in 10..=11 {
+            worker
+                .enqueue(WorkerRequest {
+                    generation,
+                    command: if generation == 10 {
+                        WorkerCommand::LoadRank {
+                            category_id: 7,
+                            kind: crate::rankings::RankKind::NewBook,
+                        }
+                    } else {
+                        WorkerCommand::Retry
+                    },
+                    retry_target: Some(WorkerCommand::LoadRank {
+                        category_id: 7,
+                        kind: crate::rankings::RankKind::NewBook,
+                    }),
+                })
+                .unwrap();
+            let result = worker.events.recv_timeout(Duration::from_secs(2)).unwrap();
+            if generation == 10 {
+                assert!(matches!(
+                    result.event,
+                    WorkerEvent::Failed {
+                        stage: Stage::Browse,
+                        ..
+                    }
+                ));
+            } else {
+                assert!(
+                    matches!(result.event, WorkerEvent::RankLoaded { cell } if cell.category_id == 7 && cell.kind == crate::rankings::RankKind::NewBook)
+                );
+            }
+        }
         let query = BrowseQuery {
             offset: 8,
             ..Default::default()
@@ -1486,6 +2277,71 @@ for line in sys.stdin:
                     matches!(result, Err((Stage::Browse, WorkerError::Api(ApiError::Business { code }))) if code == *codes.last().unwrap())
                 );
             }
+        }
+    }
+    #[test]
+    fn ranking_uses_verified_endpoint_and_rejects_mismatched_metadata() {
+        use crate::rankings::RankKind;
+        for (kind, algo, code, malformed) in [
+            (RankKind::HighScore, 115, 0, false),
+            (RankKind::NewBook, 108, 0, false),
+            (RankKind::HighScore, 108, 0, false),
+            (RankKind::HighScore, 115, 101116, false),
+            (RankKind::HighScore, 115, 0, true),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            IdentityStore::new(temp.path())
+                .unwrap()
+                .save(&identity())
+                .unwrap();
+            let mut body = serde_json::json!({"code":code,"message":"ok","data":{
+                "rank_category_id":7,"rank_algo_type":algo,
+                "cell_data":{"algo_type":algo,"cell_name":"高分榜","cell_abstract":"红果分类排名","rank_list_book_num":30,
+                "atom_data":[{"book_data":{"book_id":"202","book_name":"第二本","author":"作者","genre_type":"0"}}, {"book_data":{"book_id":"999","book_name":"音频","author":"作者","genre_type":"3"}}, {"book_data":{"book_id":"101","book_name":"第一本","author":"作者","genre_type":"0"}}]}
+            }});
+            if malformed {
+                body["data"]["cell_data"]["atom_data"] = serde_json::Value::Null;
+            }
+            let (origin, server) = server(vec![(
+                "/reading/bookapi/new_category/cell/v/",
+                body.to_string(),
+            )]);
+            let mut backend = LiveBackend {
+                config: Ok(runtime(temp.path(), origin)),
+                session: None,
+                registration_attempted: false,
+            };
+            assert!(matches!(
+                backend.rank(0, RankKind::HighScore, &|_| {}),
+                Err((Stage::Browse, WorkerError::Api(ApiError::InvalidRequest)))
+            ));
+            let result = backend.rank(7, kind, &|_| {});
+            if code != 0 {
+                assert!(matches!(
+                    result,
+                    Err((
+                        Stage::Browse,
+                        WorkerError::Api(ApiError::Business { code: 101116 })
+                    ))
+                ));
+            } else if kind.wire_value() == algo && !malformed {
+                let cell = result.expect("verified ranking must load");
+                assert_eq!(
+                    cell.books
+                        .iter()
+                        .map(|b| b.book.book_id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["202", "101"]
+                );
+                assert_eq!((cell.title.as_str(), cell.total), ("高分榜", 30));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err((Stage::Browse, WorkerError::Api(ApiError::InvalidShape)))
+                ));
+            }
+            drop(backend);
+            server.join().unwrap();
         }
     }
     #[test]

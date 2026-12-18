@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy)]
-pub(crate) struct Sample {
+#[derive(Clone, Copy, Debug)]
+pub struct Sample {
     pub mono: Instant,
     pub utc: DateTime<Utc>,
 }
@@ -18,20 +18,21 @@ impl Sample {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct BookKey {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BookKey {
     pub id: String,
     pub title: String,
 }
 
-pub(crate) enum ActivitySignal {
+#[derive(Clone, Debug)]
+pub enum ActivitySignal {
     ReaderContext(Option<BookKey>),
     ReaderActivity,
     Playback(Option<BookKey>),
 }
 
 #[derive(Default)]
-pub(crate) struct ReadingTracker {
+pub struct ReadingTracker {
     last: Option<Sample>,
     reader: Option<BookKey>,
     active_until: Option<Instant>,
@@ -145,6 +146,169 @@ impl ReadingTracker {
         }
         deltas
     }
+
+    pub fn is_active(&self) -> bool {
+        self.reader.is_some() || self.playback.is_some()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadingDelta {
+    pub date: NaiveDate,
+    pub book_id: String,
+    pub title: String,
+    pub reading_ms: u64,
+    pub listening_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeTotals {
+    pub reading_ms: u64,
+    pub listening_ms: u64,
+}
+
+impl TimeTotals {
+    pub fn total_ms(&self) -> u64 {
+        self.reading_ms.saturating_add(self.listening_ms)
+    }
+
+    fn add(&mut self, other: Self) {
+        self.reading_ms = self.reading_ms.saturating_add(other.reading_ms);
+        self.listening_ms = self.listening_ms.saturating_add(other.listening_ms);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DayTotals {
+    pub date: NaiveDate,
+    pub totals: TimeTotals,
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct BookDay {
+    title: String,
+    totals: TimeTotals,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BookTotals {
+    pub book_id: String,
+    pub title: String,
+    pub totals: TimeTotals,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeeklyReport {
+    pub start: NaiveDate,
+    pub days: [DayTotals; 7],
+    pub active_days: usize,
+    pub totals: TimeTotals,
+    pub books: Vec<BookTotals>,
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ReadingStats(BTreeMap<NaiveDate, BTreeMap<String, BookDay>>);
+
+impl ReadingStats {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn add(&mut self, delta: ReadingDelta) {
+        let totals = TimeTotals {
+            reading_ms: delta.reading_ms,
+            listening_ms: delta.listening_ms,
+        };
+        if totals.total_ms() == 0 {
+            return;
+        }
+        let entry = self
+            .0
+            .entry(delta.date)
+            .or_default()
+            .entry(delta.book_id)
+            .or_default();
+        entry.totals.add(totals);
+        if !delta.title.trim().is_empty() {
+            entry.title = delta.title;
+        }
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        for (&date, books) in &other.0 {
+            for (book_id, day) in books {
+                self.add(ReadingDelta {
+                    date,
+                    book_id: book_id.clone(),
+                    title: day.title.clone(),
+                    reading_ms: day.totals.reading_ms,
+                    listening_ms: day.totals.listening_ms,
+                });
+            }
+        }
+    }
+
+    pub fn week(&self, date: NaiveDate) -> WeeklyReport {
+        let start = date
+            .checked_sub_days(Days::new(date.weekday().num_days_from_monday().into()))
+            .unwrap_or(NaiveDate::MIN);
+        let mut totals = TimeTotals::default();
+        let mut active_days = 0;
+        let mut book_totals: BTreeMap<String, BookTotals> = BTreeMap::new();
+        let days = std::array::from_fn(|i| {
+            let date = start.checked_add_days(Days::new(i as u64));
+            let mut day = TimeTotals::default();
+            if let Some(entries) = date.and_then(|date| self.0.get(&date)) {
+                for (id, entry) in entries {
+                    if entry.totals.total_ms() == 0 {
+                        continue;
+                    }
+                    let book = book_totals.entry(id.clone()).or_insert_with(|| BookTotals {
+                        book_id: id.clone(),
+                        title: String::new(),
+                        totals: TimeTotals::default(),
+                    });
+                    if !entry.title.is_empty() {
+                        book.title.clone_from(&entry.title);
+                    }
+                    book.totals.add(entry.totals);
+                    day.add(entry.totals);
+                }
+            }
+            totals.add(day);
+            active_days += usize::from(day.total_ms() > 0);
+            DayTotals {
+                date: date.unwrap_or(NaiveDate::MAX),
+                totals: day,
+            }
+        });
+        let mut books: Vec<_> = book_totals.into_values().collect();
+        books.sort_by(|a, b| {
+            b.totals
+                .total_ms()
+                .cmp(&a.totals.total_ms())
+                .then_with(|| a.book_id.cmp(&b.book_id))
+        });
+        WeeklyReport {
+            start,
+            days,
+            active_days,
+            totals,
+            books,
+        }
+    }
+}
+
+pub fn format_duration(ms: u64) -> String {
+    let minutes = ms / 60_000;
+    match (ms, minutes / 60, minutes % 60) {
+        (0, _, _) => "0 分钟".into(),
+        (_, 0, 0) => "不到 1 分钟".into(),
+        (_, 0, minutes) => format!("{minutes} 分钟"),
+        (_, hours, 0) => format!("{hours} 小时"),
+        (_, hours, minutes) => format!("{hours} 小时 {minutes} 分钟"),
+    }
 }
 
 #[cfg(test)]
@@ -199,14 +363,26 @@ mod tracker_tests {
         t.advance(s(0), Some(ActivitySignal::ReaderContext(Some(key()))), day);
         t.advance(s(0), Some(ActivitySignal::ReaderActivity), day);
         let a = t.advance(s(1000), Some(ActivitySignal::Playback(Some(key()))), day);
-        let b = t.advance(s(2000), Some(ActivitySignal::ReaderContext(None)), day);
+        let b = t.advance(s(2000), None, day);
         let c = t.advance(s(3000), Some(ActivitySignal::Playback(None)), day);
+        let d = t.advance(s(4000), Some(ActivitySignal::ReaderContext(None)), day);
+        let e = t.advance(s(4000), Some(ActivitySignal::Playback(Some(key()))), day);
+        let f = t.advance(s(5000), Some(ActivitySignal::Playback(None)), day);
         assert_eq!(a[0].reading_ms, 1000);
+        assert_eq!((b[0].reading_ms, b[0].listening_ms), (0, 1000));
+        assert_eq!((c[0].reading_ms, c[0].listening_ms), (0, 1000));
         assert_eq!(
-            (b[0].reading_ms, b[0].listening_ms, c[0].listening_ms),
-            (0, 1000, 1000)
+            (d[0].reading_ms, d[0].listening_ms),
+            (1000, 0),
+            "remaining active reading window resumes once playback stops"
         );
-        assert!(t.advance(s(4000), None, day).is_empty());
+        assert!(e.is_empty());
+        assert_eq!(
+            (f[0].reading_ms, f[0].listening_ms),
+            (0, 1000),
+            "background listening counts without reader context"
+        );
+        assert!(t.advance(s(6000), None, day).is_empty());
     }
 
     #[test]
@@ -274,134 +450,14 @@ mod tracker_tests {
         );
         assert!(t.advance(jumped(65_000), None, day).is_empty());
     }
-}
 
-pub struct ReadingDelta {
-    pub date: NaiveDate,
-    pub book_id: String,
-    pub title: String,
-    pub reading_ms: u64,
-    pub listening_ms: u64,
-}
-
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
-pub struct TimeTotals {
-    pub reading_ms: u64,
-    pub listening_ms: u64,
-}
-
-impl TimeTotals {
-    pub fn total_ms(&self) -> u64 {
-        self.reading_ms.saturating_add(self.listening_ms)
-    }
-
-    fn add(&mut self, other: Self) {
-        self.reading_ms = self.reading_ms.saturating_add(other.reading_ms);
-        self.listening_ms = self.listening_ms.saturating_add(other.listening_ms);
-    }
-}
-
-pub struct DayTotals {
-    pub date: NaiveDate,
-    pub totals: TimeTotals,
-}
-
-#[derive(Default, Clone, Serialize, Deserialize)]
-struct BookDay {
-    title: String,
-    totals: TimeTotals,
-}
-
-pub struct BookTotals {
-    pub book_id: String,
-    pub title: String,
-    pub totals: TimeTotals,
-}
-
-pub struct WeeklyReport {
-    pub start: NaiveDate,
-    pub days: [DayTotals; 7],
-    pub active_days: usize,
-    pub totals: TimeTotals,
-    pub books: Vec<BookTotals>,
-}
-
-#[derive(Default, Clone, Serialize, Deserialize)]
-#[serde(transparent)]
-pub(crate) struct ReadingStats(BTreeMap<NaiveDate, BTreeMap<String, BookDay>>);
-
-impl ReadingStats {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub(crate) fn add(&mut self, delta: ReadingDelta) {
-        let totals = TimeTotals {
-            reading_ms: delta.reading_ms,
-            listening_ms: delta.listening_ms,
-        };
-        if totals.total_ms() == 0 {
-            return;
-        }
-        let entry = self
-            .0
-            .entry(delta.date)
-            .or_default()
-            .entry(delta.book_id)
-            .or_default();
-        entry.totals.add(totals);
-        if !delta.title.trim().is_empty() {
-            entry.title = delta.title;
-        }
-    }
-
-    pub(crate) fn week(&self, date: NaiveDate) -> WeeklyReport {
-        let start = date
-            .checked_sub_days(Days::new(date.weekday().num_days_from_monday().into()))
-            .unwrap_or(NaiveDate::MIN);
-        let mut totals = TimeTotals::default();
-        let mut active_days = 0;
-        let mut book_totals: BTreeMap<String, BookTotals> = BTreeMap::new();
-        let days = std::array::from_fn(|i| {
-            let date = start.checked_add_days(Days::new(i as u64));
-            let mut day = TimeTotals::default();
-            if let Some(entries) = date.and_then(|date| self.0.get(&date)) {
-                for (id, entry) in entries {
-                    if entry.totals.total_ms() == 0 {
-                        continue;
-                    }
-                    let book = book_totals.entry(id.clone()).or_insert_with(|| BookTotals {
-                        book_id: id.clone(),
-                        title: String::new(),
-                        totals: TimeTotals::default(),
-                    });
-                    if !entry.title.is_empty() {
-                        book.title.clone_from(&entry.title);
-                    }
-                    book.totals.add(entry.totals);
-                    day.add(entry.totals);
-                }
-            }
-            totals.add(day);
-            active_days += usize::from(day.total_ms() > 0);
-            DayTotals {
-                date: date.unwrap_or(NaiveDate::MAX),
-                totals: day,
-            }
-        });
-        let mut books: Vec<_> = book_totals.into_values().collect();
-        books.sort_by(|a, b| {
-            b.totals
-                .total_ms()
-                .cmp(&a.totals.total_ms())
-                .then_with(|| a.book_id.cmp(&b.book_id))
-        });
-        WeeklyReport {
-            start,
-            days,
-            active_days,
-            totals,
-            books,
-        }
+    #[test]
+    fn weekly_duration_labels_cover_zero_subminute_and_minute() {
+        assert_eq!(format_duration(0), "0 分钟");
+        assert_eq!(format_duration(1), "不到 1 分钟");
+        assert_eq!(format_duration(59_999), "不到 1 分钟");
+        assert_eq!(format_duration(60_000), "1 分钟");
+        assert_eq!(format_duration(3_600_000), "1 小时");
+        assert_eq!(format_duration(3_900_000), "1 小时 5 分钟");
     }
 }

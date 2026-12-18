@@ -11,24 +11,25 @@ permissions:
 
 jobs:
   package:
-    name: ${{ matrix.platform }}
-    runs-on: ${{ matrix.runner }}
+    name: ${{ matrix.target.platform }} (${{ matrix.java_runtime }})
+    runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 45
     env:
       RUSTUP_TOOLCHAIN: stable
     strategy:
       fail-fast: false
       matrix:
-        include:
+        java_runtime: [bundled, system]
+        target:
           - platform: windows-x64
             runner: windows-2025
-            archive: qidu-windows-x64.zip
+            extension: zip
           - platform: macos-arm64
             runner: macos-15
-            archive: qidu-macos-arm64.zip
+            extension: zip
           - platform: linux-x86_64
             runner: ubuntu-24.04
-            archive: qidu-linux-x86_64.tar.gz
+            extension: tar.gz
 
     steps:
       - uses: actions/checkout@v5
@@ -38,9 +39,22 @@ jobs:
       - name: Set up Rust
         run: rustup toolchain install stable --profile minimal --no-self-update
 
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: sidecar/pom.xml
 
       - uses: astral-sh/setup-uv@v7
         if: runner.os != 'Linux'
@@ -49,56 +63,90 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+          sudo apt-get install -y build-essential curl file libssl-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libwebkit2gtk-4.1-dev pkg-config
 
       - name: Test reader
-        run: cargo test --locked
+        run: |
+          cargo test --locked
+          cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked
+          python -m unittest discover -s tools -p 'test_package*.py'
+          npm --prefix desktop ci
+          npm --prefix desktop test
 
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          python tools/package_windows.py --release
+          python tools/package_windows.py --release --java-runtime "${{ matrix.java_runtime }}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive -LiteralPath target/bundle/qidu-windows -DestinationPath dist/qidu-windows-x64.zip
-          Expand-Archive -LiteralPath dist/qidu-windows-x64.zip -DestinationPath target/package-check
-          $bundle = 'target/package-check/qidu-windows'
-          if (!(Test-Path "$bundle/qidu.exe" -PathType Leaf)) { throw 'Reader missing from archive' }
-          & "$bundle/read-aloud/qidu-edge-tts.exe" --help
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archive = "dist/qidu-windows-x64-${{ matrix.java_runtime }}.zip"
+          Compress-Archive -LiteralPath "target/bundle/qidu-windows-${{ matrix.java_runtime }}" -DestinationPath $archive
+          Expand-Archive -LiteralPath $archive -DestinationPath target/package-check
+          $bundle = 'target/package-check/qidu-windows-${{ matrix.java_runtime }}'
+          $installer = Get-ChildItem "$bundle/*-setup.exe"
+          if ($installer.Count -ne 1) { throw 'Tauri installer missing from archive' }
+          $install = Join-Path $env:RUNNER_TEMP 'qidu-java-check'
+          $process = Start-Process -FilePath $installer.FullName -ArgumentList @('/S', "/D=$install") -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Installer failed: $($process.ExitCode)" }
+          if (!(Test-Path "$install\signer\signer-sidecar.jar")) { throw 'Bundled signer JAR missing' }
+          if ('${{ matrix.java_runtime }}' -eq 'bundled') {
+            $env:JAVA_HOME = $null
+            $env:SDKMAN_DIR = $null
+            $env:PATH = "$env:SystemRoot\System32"
+            & "$install\signer\java\bin\java.exe" -version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } elseif (Test-Path "$install\signer\java") { throw 'System variant unexpectedly contains Java' }
 
       - name: Package macOS
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          python tools/package_macos.py --release
+          python tools/package_macos.py --release --bundles app --java-runtime '${{ matrix.java_runtime }}'
           mkdir -p dist target/package-check
-          ditto -c -k --sequesterRsrc --keepParent 'target/bundle/栖读.app' dist/qidu-macos-arm64.zip
-          ditto -x -k dist/qidu-macos-arm64.zip target/package-check
+          app='desktop/src-tauri/target/release/bundle/macos/栖读.app'
+          archive='dist/qidu-macos-arm64-${{ matrix.java_runtime }}.zip'
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$archive"
+          ditto -x -k "$archive" target/package-check
           app='target/package-check/栖读.app'
           codesign --verify --deep --strict "$app"
-          lipo -verify_arch arm64 "$app/Contents/MacOS/qidu"
+          lipo "$app/Contents/MacOS/qidu" -verify_arch arm64
+          lipo "$app/Contents/Resources/bin/qidu-legacy" -verify_arch arm64
           "$app/Contents/Resources/read-aloud/qidu-edge-tts" --help
+          test -f "$app/Contents/Resources/signer/signer-sidecar.jar"
+          if [ '${{ matrix.java_runtime }}' = bundled ]; then
+            env -i HOME="$RUNNER_TEMP" PATH=/usr/bin:/bin "$app/Contents/Resources/signer/java/bin/java" -version
+          else
+            test ! -e "$app/Contents/Resources/signer/java"
+          fi
 
       - name: Package Linux
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          python tools/package_linux.py
+          python tools/package_linux.py --java-runtime '${{ matrix.java_runtime }}'
           mkdir -p dist target/package-check
-          cp target/bundle/qidu-linux-x86_64.tar.gz dist/
-          tar -xzf dist/qidu-linux-x86_64.tar.gz -C target/package-check
-          binary=target/package-check/qidu-linux/qidu
-          test -x "$binary"
-          cmp "$binary" target/release/hongguo-reader-demo
-          ldd "$binary" | tee target/package-check/linux-dependencies.txt
-          if grep -Fq 'not found' target/package-check/linux-dependencies.txt; then exit 1; fi
+          archive='qidu-linux-x86_64-${{ matrix.java_runtime }}.tar.gz'
+          cp "target/bundle/$archive" dist/
+          tar -xzf "dist/$archive" -C target/package-check
+          package=target/package-check/qidu-linux/qidu.deb
+          dpkg-deb --info "$package"
+          dpkg-deb --contents "$package" | tee target/package-check/linux-package-files.txt
+          grep -Fq 'qidu-legacy' target/package-check/linux-package-files.txt
+          grep -Fq '/qidu' target/package-check/linux-package-files.txt
+          dpkg-deb --extract "$package" target/package-check/deb
+          jar=$(find target/package-check/deb -path '*/signer/signer-sidecar.jar' -type f -print -quit)
+          test -n "$jar"
+          if [ '${{ matrix.java_runtime }}' = bundled ]; then
+            env -i HOME="$RUNNER_TEMP" PATH=/usr/bin:/bin "$(dirname "$jar")/java/bin/java" -version
+          else
+            test ! -e "$(dirname "$jar")/java"
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
-          name: qidu-${{ matrix.platform }}
-          path: dist/${{ matrix.archive }}
+          name: qidu-${{ matrix.target.platform }}-${{ matrix.java_runtime }}
+          path: dist/qidu-${{ matrix.target.platform }}-${{ matrix.java_runtime }}.${{ matrix.target.extension }}
           if-no-files-found: error
           compression-level: 0
 
@@ -116,10 +164,12 @@ jobs:
           merge-multiple: true
           path: dist
 
-      - name: Publish all three archives
+      - name: Publish all six archives
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
-            dist/qidu-windows-x64.zip dist/qidu-macos-arm64.zip dist/qidu-linux-x86_64.tar.gz
+            dist/qidu-windows-x64-bundled.zip dist/qidu-windows-x64-system.zip \
+            dist/qidu-macos-arm64-bundled.zip dist/qidu-macos-arm64-system.zip \
+            dist/qidu-linux-x86_64-bundled.tar.gz dist/qidu-linux-x86_64-system.tar.gz

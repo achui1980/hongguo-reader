@@ -1,0 +1,178 @@
+[
+  {
+    "body_md5_hex": "90cffbf0caa7f21847ce3ed9a2378678",
+    "digest_hex": "b4e9dc012b4d38be68453c1155d6f45999c8efb0",
+    "query_sm3_hex": "d5cd3c9d66f91961ca11bd7d9af2fdde4c1a689abbab02a0b450b477e6eb9dd1",
+    "supported": true,
+    "timestamp": 1000,
+    "variant": 12
+  },
+  {
+    "body_md5_hex": "90cffbf0caa7f21847ce3ed9a2378678",
+    "digest_hex": "0000000000000000000000000000000000000000",
+    "query_sm3_hex": "d5cd3c9d66f91961ca11bd7d9af2fdde4c1a689abbab02a0b450b477e6eb9dd1",
+    "supported": false,
+    "timestamp": 1001,
+    "variant": 15
+  },
+  {
+    "body_md5_hex": "90cffbf0caa7f21847ce3ed9a2378678",
+    "digest_hex": "0000000000000000000000000000000000000000",
+    "query_sm3_hex": "d5cd3c9d66f91961ca11bd7d9af2fdde4c1a689abbab02a0b450b477e6eb9dd1",
+    "supported": false,
+    "timestamp": 1002,
+    "variant": 11
+  },
+  {
+    "body_md5_hex": "90cffbf0caa7f21847ce3ed9a2378678",
+    "digest_hex": "0000000000000000000000000000000000000000",
+    "query_sm3_hex": "d5cd3c9d66f91961ca11bd7d9af2fdde4c1a689abbab02a0b450b477e6eb9dd1",
+    "supported": false,
+    "timestamp": 1003,
+    "variant": 8
+  },
+  {
+    "body_md5_hex": "90cffbf0caa7f21847ce3ed9a2378678",
+    "digest_hex": "0000000000000000000000000000000000000000",
+    "query_sm3_hex": "d5cd3c9d66f91961ca11bd7d9af2fdde4c1a689abbab02a0b450b477e6eb9dd1",
+    "supported": false,
+    "timestamp": 1004,
+    "variant": 2
+  },
+  {
+    "body_md5_hex": "90cffbf0caa7f21847ce3ed9a2378678",
+    "digest_hex": "0000000000000000000000000000000000000000",
+    "query_sm3_hex": "d5cd3c9d66f91961ca11bd7d9af2fdde4c1a689abbab02a0b450b477e6eb9dd1",
+    "supported": false,
+    "timestamp": 1005,
+    "variant": 1
+  },
+  {
+    "body_md5_hex": "90cffbf0caa7f21847ce3ed9a2378678",
+    "digest_hex": "db742312eed8b6c7a791f21dc8309f1143e5be42",
+    "query_sm3_hex": "d5cd3c9d66f91961ca11bd7d9af2fdde4c1a689abbab02a0b450b477e6eb9dd1",
+    "supported": true,
+    "timestamp": 1006,
+    "variant": 5
+  },
+  {
+    "body_md5_hex": "90cffbf0caa7f21847ce3ed9a2378678",
+    "digest_hex": "0000000000000000000000000000000000000000",
+    "query_sm3_hex": "d5cd3c9d66f91961ca11bd7d9af2fdde4c1a689abbab02a0b450b477e6eb9dd1",
+    "supported": false,
+    "timestamp": 1007,
+    "variant": 6
+  },
+  {
+    "body_md5_hex": "90cffbf0caa7f21847ce3ed9a2378678",
+    "digest_hex": "0000000000000000000000000000000000000000",
+    "query_sm3_hex": "d5cd3c9d66f91961ca11bd7d9af2fdde4c1a689abbab02a0b450b477e6eb9dd1",
+    "supported": false,
+    "timestamp": 1008,
+    "variant": 9
+  },
+  {
+    "body_md5_hex": "90cffbf0caa7f21847ce3ed9a2378678",
+    "digest_hex": "0000000000000000000000000000000000000000",
+    "query_sm3_hex": "d5cd3c9d66f91961ca11bd7d9af2fdde4c1a689abbab02a0b450b477e6eb9dd1",
+    "supported": false,
+    "timestamp": 1009,
+    "variant": 10
+  },
+  {
+    "body_md5_hex": "90cffbf0caa7f21847ce3ed9a2378678",
+    "digest_hex": "0000000000000000000000000000000000000000",
+    "query_sm3_hex": "d5cd3c9d66f91961ca11bd7d9af2fdde4c1a689abbab02a0b450b477e6eb9dd1",
+    "supported": false,
+    "timestamp": 1010,
+    "variant": 14
+  },
+  {
+    "body_md5_hex": "90cffbf0caa7f21847ce3ed9a2378678",
+    "digest_hex": "0000000000000000000000000000000000000000",
+    "query_sm3_hex": "d5cd3c9d66f91961ca11bd7d9af2fdde4c1a689abbab02a0b450b477e6eb9dd1",
+    "supported": false,
+    "timestamp": 1011,
+    "variant": 13
+  },
+  {
+    "body_md5_hex": "90cffbf0caa7f21847ce3ed9a2378678",
+    "digest_hex": "0000000000000000000000000000000000000000",
+    "query_sm3_hex": "d5cd3c9d66f91961ca11bd7d9af2fdde4c1a689abbab02a0b450b477e6eb9dd1",
+    "supported": false,
+    "timestamp": 1012,
+    "variant": 7
+  },
+  {
+    "body_md5_hex": "90cffbf0caa7f21847ce3ed9a2378678",
+    "digest_hex": "0000000000000000000000000000000000000000",
+    "query_sm3_hex": "d5cd3c9d66f91961ca11bd7d9af2fdde4c1a689abbab02a0b450b477e6eb9dd1",
+    "supported": false,
+    "timestamp": 1013,
+    "variant": 4
+  },
+  {
+    "body_md5_hex": "90cffbf0caa7f21847ce3ed9a2378678",
+    "digest_hex": "0000000000000000000000000000000000000000",
+    "query_sm3_hex": "d5cd3c9d66f91961ca11bd7d9af2fdde4c1a689abbab02a0b450b477e6eb9dd1",
+    "supported": false,
+    "timestamp": 1014,
+    "variant": 0
+  },
+  {
+    "body_md5_hex": "90cffbf0caa7f21847ce3ed9a2378678",
+    "digest_hex": "0000000000000000000000000000000000000000",
+    "query_sm3_hex": "d5cd3c9d66f91961ca11bd7d9af2fdde4c1a689abbab02a0b450b477e6eb9dd1",
+    "supported": false,
+    "timestamp": 1015,
+    "variant": 3
+  },
+  {
+    "body_md5_hex": "90cffbf0caa7f21847ce3ed9a2378678",
+    "digest_hex": "249a095d90f5b2efd03cadef13c37cb41167c99c",
+    "query_sm3_hex": "d5cd3c9d66f91961ca11bd7d9af2fdde4c1a689abbab02a0b450b477e6eb9dd1",
+    "supported": true,
+    "timestamp": 0,
+    "variant": 12
+  },
+  {
+    "body_md5_hex": "90cffbf0caa7f21847ce3ed9a2378678",
+    "digest_hex": "0000000000000000000000000000000000000000",
+    "query_sm3_hex": "d5cd3c9d66f91961ca11bd7d9af2fdde4c1a689abbab02a0b450b477e6eb9dd1",
+    "supported": false,
+    "timestamp": 1,
+    "variant": 15
+  },
+  {
+    "body_md5_hex": "90cffbf0caa7f21847ce3ed9a2378678",
+    "digest_hex": "0000000000000000000000000000000000000000",
+    "query_sm3_hex": "d5cd3c9d66f91961ca11bd7d9af2fdde4c1a689abbab02a0b450b477e6eb9dd1",
+    "supported": false,
+    "timestamp": 4294967294,
+    "variant": 1
+  },
+  {
+    "body_md5_hex": "90cffbf0caa7f21847ce3ed9a2378678",
+    "digest_hex": "0000000000000000000000000000000000000000",
+    "query_sm3_hex": "d5cd3c9d66f91961ca11bd7d9af2fdde4c1a689abbab02a0b450b477e6eb9dd1",
+    "supported": false,
+    "timestamp": 4294967295,
+    "variant": 2
+  },
+  {
+    "body_md5_hex": "90cffbf0caa7f21847ce3ed9a2378678",
+    "digest_hex": "92dde7805035fb89d9846dfcde2cf6708aa0dec1",
+    "query_sm3_hex": "d5cd3c9d66f91961ca11bd7d9af2fdde4c1a689abbab02a0b450b477e6eb9dd1",
+    "supported": true,
+    "timestamp": 4294967293,
+    "variant": 5
+  },
+  {
+    "body_md5_hex": "90cffbf0caa7f21847ce3ed9a2378678",
+    "digest_hex": "2e96ad9fda56c6f3e091e4b24582474311d54d59",
+    "query_sm3_hex": "d5cd3c9d66f91961ca11bd7d9af2fdde4c1a689abbab02a0b450b477e6eb9dd1",
+    "supported": true,
+    "timestamp": 4294967291,
+    "variant": 12
+  }
+]

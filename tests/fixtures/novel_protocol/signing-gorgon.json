@@ -1,0 +1,56 @@
+[
+  {
+    "body_hex": "",
+    "flags_hex": "0800",
+    "has_body": false,
+    "query": "device_id=1234567890123456\u0026text=%E6%AD%A3%E6%96%87\u0026_rticket=1700000000123",
+    "random": 305419896,
+    "signature": "8404785608005d2ac29006214705df04eb9d45670f5b28a09374",
+    "timestamp": 1700000000
+  },
+  {
+    "body_hex": "",
+    "flags_hex": "0800",
+    "has_body": true,
+    "query": "device_id=1234567890123456\u0026text=%E6%AD%A3%E6%96%87\u0026_rticket=1700000000123",
+    "random": 305419896,
+    "signature": "8404785608005d2ac2bb0c9bcfbcdf04eb9d45670f5b28a09374",
+    "timestamp": 1700000000
+  },
+  {
+    "body_hex": "7b2273796e746865746963223a747275657d",
+    "flags_hex": "0800",
+    "has_body": true,
+    "query": "device_id=1234567890123456\u0026text=%E6%AD%A3%E6%96%87\u0026_rticket=1700000000123",
+    "random": 305419896,
+    "signature": "8404785608005d2ac2d503b9a786df04eb9d45670f5b28a09374",
+    "timestamp": 1700000000
+  },
+  {
+    "body_hex": "",
+    "flags_hex": "0405",
+    "has_body": false,
+    "query": "device_id=1234567890123456\u0026text=%E6%AD%A3%E6%96%87\u0026_rticket=1700000000123",
+    "random": 305419896,
+    "signature": "8404785604051b50dfdf0d6b4fc9ad4b4d09019de9333e9fd66e",
+    "timestamp": 1700000000
+  },
+  {
+    "body_hex": "",
+    "flags_hex": "0405",
+    "has_body": true,
+    "query": "device_id=1234567890123456\u0026text=%E6%AD%A3%E6%96%87\u0026_rticket=1700000000123",
+    "random": 305419896,
+    "signature": "8404785604051b50dff407d1c770ad4b4d09019de9333e9fd66e",
+    "timestamp": 1700000000
+  },
+  {
+    "body_hex": "7b2273796e746865746963223a747275657d",
+    "flags_hex": "0405",
+    "has_body": true,
+    "query": "device_id=1234567890123456\u0026text=%E6%AD%A3%E6%96%87\u0026_rticket=1700000000123",
+    "random": 305419896,
+    "signature": "8404785604051b50df9a08f3af4aad4b4d09019de9333e9fd66e",
+    "timestamp": 1700000000
+  }
+]

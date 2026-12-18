@@ -30,9 +30,11 @@ impl ModelProfile {
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
+
     pub fn model(&self) -> &str {
         &self.model
     }
+
     pub fn endpoint(&self) -> String {
         format!("{}/chat/completions", self.base_url)
     }
@@ -58,6 +60,7 @@ impl fmt::Display for AiError {
         }
     }
 }
+
 impl std::error::Error for AiError {}
 
 impl AiConfig {
@@ -244,7 +247,9 @@ mod tests {
             .unwrap();
             let payload = client.request_payload("样本文字");
             assert_eq!(
-                payload.get("reasoning_split").and_then(|v| v.as_bool()),
+                payload
+                    .get("reasoning_split")
+                    .and_then(|value| value.as_bool()),
                 separate.then_some(true)
             );
             assert_eq!(payload["messages"][1]["content"], "样本文字");

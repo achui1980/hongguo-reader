@@ -1,31 +1,29 @@
-"""Build a portable Windows reader folder with its read-aloud helper."""
+"""Build a Windows Tauri installer with the egui rollback helper."""
 
 import argparse
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 
-from package_read_aloud import package_read_aloud
+from package_tauri import build_tauri
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--release", action="store_true", help="build the optimized binary")
+    parser.add_argument("--release", action="store_true", help="build the optimized installer")
+    parser.add_argument("--java-runtime", choices=("bundled", "system"), default="bundled", help="bundle Java or use installed system Java")
     args = parser.parse_args()
     if sys.platform != "win32":
         parser.error("Windows is required")
     root = Path(__file__).resolve().parent.parent
-    profile = "release" if args.release else "debug"
-    command = ["cargo", "build", "--locked", "--bin", "hongguo-reader-demo"]
-    if args.release:
-        command.append("--release")
-    subprocess.run(command, cwd=root, check=True)
-    bundle = root / "target/bundle/qidu-windows"
-    bundle.mkdir(parents=True, exist_ok=True)
-    package_read_aloud(bundle)
-    shutil.copy2(root / f"target/{profile}/hongguo-reader-demo.exe", bundle / "qidu.exe")
-    print(f"Windows reader folder: {bundle}")
+    bundle = build_tauri(root, "nsis", args.release, include_java_runtime=args.java_runtime == "bundled")
+    installers = sorted((bundle / "nsis").glob("*-setup.exe"))
+    if len(installers) != 1:
+        raise SystemExit(f"expected one Tauri NSIS installer, found {len(installers)}")
+    destination = root / f"target/bundle/qidu-windows-{args.java_runtime}"
+    destination.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(installers[0], destination / installers[0].name)
+    print(f"Windows Tauri installer: {destination / installers[0].name}")
 
 
 if __name__ == "__main__":

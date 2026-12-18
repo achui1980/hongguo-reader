@@ -22,6 +22,7 @@ pub const CATEGORIES: &[(u64, &str)] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowseQuery {
     pub category_id: u64,
+    pub sub_category_id: u64,
     pub completed: bool,
     pub hot: bool,
     pub offset: u64,
@@ -30,6 +31,7 @@ impl Default for BrowseQuery {
     fn default() -> Self {
         Self {
             category_id: 0,
+            sub_category_id: 0,
             completed: false,
             hot: true,
             offset: 0,
@@ -38,7 +40,8 @@ impl Default for BrowseQuery {
 }
 impl BrowseQuery {
     pub fn validate(&self) -> Result<(), ApiError> {
-        if self.category_id == 0 || CATEGORIES.iter().any(|(id, _)| *id == self.category_id) {
+        if (self.category_id == 0 && self.sub_category_id == 0)
+            || CATEGORIES.iter().any(|(id, _)| *id == self.category_id) {
             Ok(())
         } else {
             Err(ApiError::InvalidRequest)
@@ -110,12 +113,29 @@ fn novel_only<'de, D: Deserializer<'de>>(d: D) -> Result<(), D::Error> {
         Err(serde::de::Error::custom("unsupported media"))
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SubCategory {
+    pub id: u64,
+    pub label: String,
+}
+
+fn sub_categories<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SubCategory>, D::Error> {
+    let rule = serde_json::Value::deserialize(d)?;
+    Ok(rule.get("sub_category").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|item| {
+        let label = item.get("name")?.as_str()?.trim();
+        let id = item.get("value")?.as_str()?.parse().ok()?;
+        (!label.is_empty()).then(|| SubCategory { id, label: label.to_owned() })
+    }).collect())
+}
+
 #[derive(Clone, Deserialize)]
 pub struct BrowsePage {
     #[serde(rename = "book_info")]
     pub books: Vec<ListingBook>,
     pub offset: u64,
     pub has_more: bool,
+    #[serde(default, rename = "rule", deserialize_with = "sub_categories")]
+    pub sub_categories: Vec<SubCategory>,
 }
 impl BrowsePage {
     pub fn validate(&self, query: &BrowseQuery) -> Result<(), ApiError> {
@@ -143,10 +163,33 @@ impl BrowsePage {
 #[derive(Default)]
 pub struct AllBrowse {
     state: Option<(bool, bool, u64, Vec<BrowseQuery>)>,
+    last_continuation: Option<(BrowseQuery, BrowsePage)>,
 }
 impl AllBrowse {
+    /// Same interleaving for provisional snapshots and the committed final page.
+    pub fn preview(pages: &[BrowsePage]) -> Vec<ListingBook> {
+        let mut books: Vec<ListingBook> = Vec::new();
+        for index in 0..8 {
+            for page in pages {
+                if let Some(book) = page.books.get(index) {
+                    if !books.iter().any(|b| b.book.book_id == book.book.book_id) {
+                        books.push(book.clone());
+                    }
+                }
+            }
+        }
+        books
+    }
+    /// Recover the last committed continuation when delivery was interrupted.
+    pub fn replay(&self, query: &BrowseQuery) -> Option<BrowsePage> {
+        self.last_continuation
+            .as_ref()
+            .and_then(|(previous, page)| {
+                (query.offset > 0 && query == previous).then(|| page.clone())
+            })
+    }
     pub fn requests(&self, query: &BrowseQuery) -> Result<Vec<BrowseQuery>, ApiError> {
-        if query.category_id != 0 {
+        if query.category_id != 0 || query.sub_category_id != 0 {
             return Err(ApiError::InvalidRequest);
         }
         if query.offset == 0 {
@@ -181,17 +224,7 @@ impl AllBrowse {
         for (request, page) in requests.iter().zip(&pages) {
             page.validate(request)?;
         }
-        let mut books: Vec<ListingBook> = Vec::new();
-        // Interleave categories so the first screen is genuinely cross-category.
-        for index in 0..8 {
-            for page in &pages {
-                if let Some(book) = page.books.get(index) {
-                    if !books.iter().any(|b| b.book.book_id == book.book.book_id) {
-                        books.push(book.clone());
-                    }
-                }
-            }
-        }
+        let books = Self::preview(&pages);
         let next: Vec<_> = requests
             .into_iter()
             .zip(pages)
@@ -209,11 +242,14 @@ impl AllBrowse {
             .ok_or(ApiError::InvalidRequest)?;
         let has_more = !next.is_empty();
         self.state = Some((query.completed, query.hot, offset, next));
-        Ok(BrowsePage {
+        let page = BrowsePage {
             books,
             offset,
             has_more,
-        })
+            sub_categories: Vec::new(),
+        };
+        self.last_continuation = (query.offset > 0).then(|| (query.clone(), page.clone()));
+        Ok(page)
     }
 }
 #[derive(Default)]
@@ -230,6 +266,7 @@ impl BrowseState {
         *self = Self {
             query: BrowseQuery {
                 category_id,
+                sub_category_id: 0,
                 completed,
                 hot,
                 offset: 0,

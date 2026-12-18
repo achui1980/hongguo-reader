@@ -1,6 +1,10 @@
 //! Local metadata and reading position only. Chapter bodies never enter this schema.
-use crate::{bookstore::ListingBook, model::Book, read_aloud::Voice};
-use crate::reading_stats::{ReadingDelta, ReadingStats, WeeklyReport};
+use crate::{
+    bookstore::ListingBook,
+    model::Book,
+    read_aloud::Voice,
+    reading_stats::{ReadingDelta, ReadingStats, WeeklyReport},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,9 +26,9 @@ pub struct SavedBook {
     #[serde(default)]
     pub origin: BookOrigin,
     pub listing: Option<ListingBook>,
-    pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<String>,
+    pub word_number: Option<String>,
+    pub pinned: bool,
     pub position: Option<ReadingPosition>,
     #[serde(default)]
     pub catalog_ids: Option<Vec<String>>,
@@ -33,12 +37,19 @@ pub struct SavedBook {
     #[serde(default)]
     pub bookmarks: Vec<ReadingPosition>,
 }
+
+pub fn valid_word_number(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<u64>().is_ok()).then_some(value)
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BookOrigin {
     #[default]
     Hongguo,
-    Local { format: LocalFormat },
+    Local {
+        format: LocalFormat,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,10 +69,19 @@ pub struct Settings {
     pub line_height: f32,
     pub text_width: f32,
     pub paragraph_gap: f32,
+    pub reading_theme: String,
+    pub reading_font: String,
+    pub reading_align: String,
+    pub reading_indent: bool,
+    pub reading_brightness: u8,
+    pub export_directory: String,
     pub auto_load_lists: bool,
     pub auto_next_chapter: bool,
+    pub auto_scroll_speed: u8,
     pub shelf_sort: u8,
     pub read_aloud_voice: Voice,
+    pub read_aloud_speed: f32,
+    pub prevent_sleep: bool,
     pub read_aloud_follow: bool,
 }
 impl Default for Settings {
@@ -74,10 +94,19 @@ impl Default for Settings {
             line_height: 1.8,
             text_width: 720.0,
             paragraph_gap: 12.0,
+            reading_theme: "paper".into(),
+            reading_font: "serif".into(),
+            reading_align: "left".into(),
+            reading_indent: false,
+            reading_brightness: 100,
+            export_directory: String::new(),
             auto_load_lists: true,
             auto_next_chapter: true,
+            auto_scroll_speed: 30,
             shelf_sort: 0,
             read_aloud_voice: Voice::default(),
+            read_aloud_speed: 1.0,
+            prevent_sleep: false,
             read_aloud_follow: true,
         }
     }
@@ -85,15 +114,13 @@ impl Default for Settings {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Library {
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    read_chapters: BTreeMap<String, BTreeSet<String>>,
-    #[serde(skip_serializing_if = "ReadingStats::is_empty")]
-    reading_stats: ReadingStats,
     pub books: Vec<SavedBook>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    groups: Vec<String>,
     pub settings: Settings,
     pub search_history: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    read_chapters: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "ReadingStats::is_empty")]
+    reading_stats: ReadingStats,
     #[serde(skip_serializing_if = "Option::is_none")]
     hongguo_name: Option<String>,
     #[serde(skip)]
@@ -109,100 +136,39 @@ pub fn data_root() -> Option<PathBuf> {
 }
 impl Library {
     pub fn chapter_is_read(&self, book_id: &str, item_id: &str) -> bool {
-        self.read_chapters.get(book_id).is_some_and(|ids| ids.contains(item_id))
+        self.read_chapters
+            .get(book_id)
+            .is_some_and(|chapters| chapters.contains(item_id))
     }
 
     pub fn set_chapter_read(&mut self, book_id: &str, item_id: &str, read: bool) -> bool {
         if read {
-            return self.read_chapters.entry(book_id.into()).or_default().insert(item_id.into());
+            return self
+                .read_chapters
+                .entry(book_id.into())
+                .or_default()
+                .insert(item_id.into());
         }
-        let Some(ids) = self.read_chapters.get_mut(book_id) else { return false };
-        let changed = ids.remove(item_id);
-        if ids.is_empty() {
+        let Some(chapters) = self.read_chapters.get_mut(book_id) else {
+            return false;
+        };
+        let changed = chapters.remove(item_id);
+        if chapters.is_empty() {
             self.read_chapters.remove(book_id);
         }
         changed
     }
 
-    pub fn add_reading_delta(&mut self, delta: ReadingDelta) {
-        self.reading_stats.add(delta);
-    }
-
-    pub fn weekly_report(&self, date: chrono::NaiveDate) -> WeeklyReport {
-        self.reading_stats.week(date)
-    }
-
-    pub fn groups(&self) -> &[String] {
-        &self.groups
-    }
-
-    fn validate_group(&self, name: &str, except: Option<&str>) -> Result<(), &'static str> {
-        if name.is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
-            return Err("分组名称须为 1–40 个字符，且不能包含控制字符。");
-        }
-        if matches!(name, "所有分组" | "未分组") {
-            return Err("这是书架保留的名称，请换一个。");
-        }
-        if self
-            .groups
-            .iter()
-            .any(|g| g == name && Some(g.as_str()) != except)
-        {
-            return Err("已有同名分组。");
-        }
-        Ok(())
-    }
-
-    pub fn create_group(&mut self, name: &str) -> Result<(), &'static str> {
-        let name = name.trim();
-        self.validate_group(name, None)?;
-        self.groups.push(name.into());
-        Ok(())
-    }
-
-    pub fn rename_group(&mut self, old: &str, name: &str) -> Result<(), &'static str> {
-        let name = name.trim();
-        self.validate_group(name, Some(old))?;
-        let group = self
-            .groups
-            .iter_mut()
-            .find(|g| g.as_str() == old)
-            .ok_or("分组不存在。")?;
-        *group = name.into();
-        for book in &mut self.books {
-            if book.group.as_deref() == Some(old) {
-                book.group = Some(name.into());
-            }
-        }
-        Ok(())
-    }
-
-    pub fn delete_group(&mut self, name: &str) -> bool {
-        let Some(index) = self.groups.iter().position(|g| g == name) else {
-            return false;
-        };
-        self.groups.remove(index);
-        for book in &mut self.books {
-            if book.group.as_deref() == Some(name) {
-                book.group = None;
-            }
-        }
-        true
-    }
-
-    pub fn move_to_group(&mut self, id: &str, group: Option<&str>) -> bool {
-        if group.is_some_and(|name| !self.groups.iter().any(|g| g == name)) {
-            return false;
-        }
-        let Some(book) = self.books.iter_mut().find(|b| b.book.book_id == id) else {
-            return false;
-        };
-        book.group = group.map(str::to_owned);
-        true
+    pub fn read_chapters_map(&self) -> &BTreeMap<String, BTreeSet<String>> {
+        &self.read_chapters
     }
 
     pub(crate) fn storage_root(&self) -> Option<PathBuf> {
-        self.path.as_deref().and_then(std::path::Path::parent).map(std::path::Path::to_path_buf).or_else(data_root)
+        self.path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .map(std::path::Path::to_path_buf)
+            .or_else(data_root)
     }
     pub fn hongguo_name(&self) -> &str {
         self.custom_hongguo_name().unwrap_or("红果")
@@ -221,6 +187,18 @@ impl Library {
         }
     }
 
+    pub fn add_reading_delta(&mut self, delta: ReadingDelta) {
+        self.reading_stats.add(delta);
+    }
+
+    pub fn weekly_report(&self, date: chrono::NaiveDate) -> WeeklyReport {
+        self.reading_stats.week(date)
+    }
+
+    pub fn reading_stats(&self) -> &ReadingStats {
+        &self.reading_stats
+    }
+
     pub fn register_local(&mut self, book: Book, format: LocalFormat) -> bool {
         if let Some(saved) = self
             .books
@@ -236,8 +214,8 @@ impl Library {
             book,
             origin: BookOrigin::Local { format },
             listing: None,
+            word_number: None,
             pinned: true,
-            group: None,
             position: None,
             catalog_ids: None,
             unread_updates: Vec::new(),
@@ -263,14 +241,35 @@ impl Library {
         } else {
             21.0
         };
-        for book in &mut library.books {
-            if book
-                .group
-                .as_ref()
-                .is_some_and(|name| !library.groups.contains(name))
-            {
-                book.group = None;
+        for (value, allowed, default) in [
+            (
+                &mut library.settings.reading_theme,
+                &["paper", "green", "sepia"][..],
+                "paper",
+            ),
+            (
+                &mut library.settings.reading_font,
+                &["serif", "sans", "kai"][..],
+                "serif",
+            ),
+            (
+                &mut library.settings.reading_align,
+                &["left", "justify"][..],
+                "left",
+            ),
+        ] {
+            if !allowed.contains(&value.as_str()) {
+                *value = default.into();
             }
+        }
+        library.settings.reading_brightness = library.settings.reading_brightness.clamp(50, 100);
+        library.settings.auto_scroll_speed = library.settings.auto_scroll_speed.clamp(10, 100);
+        library.settings.read_aloud_speed = if library.settings.read_aloud_speed.is_finite() {
+            library.settings.read_aloud_speed.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+        for book in &mut library.books {
             for p in book.position.iter_mut().chain(book.bookmarks.iter_mut()) {
                 if !p.scroll.is_finite() || p.scroll < 0.0 {
                     p.scroll = 0.0;
@@ -347,8 +346,8 @@ impl Library {
                 book,
                 origin: BookOrigin::Hongguo,
                 listing,
+                word_number: None,
                 pinned: false,
-                group: None,
                 position: None,
                 catalog_ids: None,
                 unread_updates: Vec::new(),
