@@ -19,9 +19,6 @@ use serde::{
     de::{self, MapAccess, Visitor},
 };
 
-#[path = "signer_resources.rs"]
-mod resources;
-
 pub type Result<T> = std::result::Result<T, SignerError>;
 
 /// No Debug implementation: arguments/environment may contain runtime secrets.
@@ -30,7 +27,7 @@ pub struct SignerConfig {
     pub args: Vec<OsString>,
     /// Explicit overrides on the inherited environment (including external asset paths).
     pub env: BTreeMap<OsString, OsString>,
-    /// Covers pipe write, lazy Java/native initialization, and complete response read.
+    /// Covers pipe write, lazy child initialization, and complete response read.
     pub request_timeout: Duration,
     pub max_request_bytes: usize,
     pub max_response_bytes: usize,
@@ -41,11 +38,8 @@ pub struct SignerConfig {
 impl Default for SignerConfig {
     fn default() -> Self {
         Self {
-            program: "java".into(),
-            args: vec![
-                "-jar".into(),
-                "sidecar/target/signer-sidecar-0.1.0.jar".into(),
-            ],
+            program: OsString::new(),
+            args: Vec::new(),
             env: BTreeMap::new(),
             request_timeout: Duration::from_secs(30),
             max_request_bytes: 256 * 1024,
@@ -53,57 +47,6 @@ impl Default for SignerConfig {
             max_stderr_bytes: 16 * 1024,
         }
     }
-}
-
-#[cfg(target_os = "macos")]
-fn macos_signer_program(config: &SignerConfig) -> OsString {
-    use std::{ffi::OsStr, os::unix::fs::PermissionsExt, path::Path};
-
-    if config.program != "java" {
-        return config.program.clone();
-    }
-    let environment = |key: &str| {
-        config
-            .env
-            .get(OsStr::new(key))
-            .cloned()
-            .or_else(|| std::env::var_os(key))
-            .filter(|value| !value.is_empty())
-    };
-    let executable = |path: &Path| {
-        path.metadata()
-            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-    };
-    if let Some(path) = environment("PATH") {
-        for directory in std::env::split_paths(&path) {
-            let java = directory.join("java");
-            // Finder sees Apple's launcher stub, not shell-managed JDKs.
-            if executable(&java)
-                && !java
-                    .canonicalize()
-                    .is_ok_and(|path| path == Path::new("/usr/bin/java"))
-            {
-                return java.into_os_string();
-            }
-        }
-    }
-    if let Some(home) = environment("JAVA_HOME") {
-        let java = Path::new(&home).join("bin/java");
-        if executable(&java) {
-            return java.into_os_string();
-        }
-    }
-    let sdkman = environment("SDKMAN_DIR")
-        .map(std::path::PathBuf::from)
-        .or_else(|| environment("HOME").map(|home| Path::new(&home).join(".sdkman")));
-    if let Some(sdkman) = sdkman {
-        let java = sdkman.join("candidates/java/current/bin/java");
-        if executable(&java) {
-            return java.into_os_string();
-        }
-    }
-    // Keep the system launcher for JDKs registered with macOS.
-    config.program.clone()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,13 +184,57 @@ fn read_line(reader: &mut impl BufRead, limit: usize) -> Result<Vec<u8>> {
     }
 }
 
+fn build_command(
+    program: &std::ffi::OsStr,
+    config: &SignerConfig,
+    device: &std::ffi::OsStr,
+    install: &std::ffi::OsStr,
+    state: Option<&std::ffi::OsStr>,
+) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(&config.args)
+        .envs(&config.env)
+        .env("HG_DEVICE_ID", device)
+        .env("HG_INSTALL_ID", install)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(state) = state {
+        command.env("HG_SIGNER_STATE_DIR", state);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command
+}
+
+fn spawn_with_python_fallback<T>(
+    program: &std::ffi::OsStr,
+    is_windows: bool,
+    mut spawn: impl FnMut(&std::ffi::OsStr) -> std::io::Result<T>,
+) -> Result<T> {
+    match spawn(program) {
+        Ok(child) => Ok(child),
+        Err(error)
+            if is_windows
+                && error.kind() == std::io::ErrorKind::NotFound
+                && program == std::ffi::OsStr::new("python3") =>
+        {
+            spawn(std::ffi::OsStr::new("python")).map_err(|_| SignerError::Spawn)
+        }
+        Err(_) => Err(SignerError::Spawn),
+    }
+}
+
 impl Signer {
     /// Starts the process. The wire protocol has no ready frame: initialization
     /// is confirmed only by the first correlated sign response, under its deadline.
-    pub fn start(mut config: SignerConfig) -> Result<Signer> {
-        let executable = std::env::current_exe().map_err(|_| SignerError::Config)?;
-        resources::apply(&mut config, &executable)?;
-        if config.request_timeout.is_zero()
+    pub fn start(config: SignerConfig) -> Result<Signer> {
+        if config.program.is_empty()
+            || config.request_timeout.is_zero()
             || config.max_request_bytes == 0
             || config.max_response_bytes == 0
             || config.max_request_bytes > 16 * 1024 * 1024
@@ -256,11 +243,6 @@ impl Signer {
         {
             return Err(SignerError::Config);
         }
-        #[cfg(target_os = "macos")]
-        let program = macos_signer_program(&config);
-        #[cfg(not(target_os = "macos"))]
-        let program = config.program.clone();
-        let mut command = Command::new(program);
         // Freeze exactly the identity environment delivered to this child,
         // including inherited values. Later config/env changes cannot rebind it.
         let device = config
@@ -296,23 +278,19 @@ impl Signer {
                 })
             })
             .transpose()?;
-        command
-            .args(&config.args)
-            .envs(&config.env)
-            .env("HG_DEVICE_ID", device)
-            .env("HG_INSTALL_ID", install)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(state) = state {
-            command.env("HG_SIGNER_STATE_DIR", state);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        let mut child = command.spawn().map_err(|_| SignerError::Spawn)?;
+        let is_windows = {
+            #[cfg(windows)]
+            {
+                true
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        };
+        let mut child = spawn_with_python_fallback(&config.program, is_windows, |program| {
+            build_command(program, &config, &device, &install, state.as_deref()).spawn()
+        })?;
         let mut stdin = child.stdin.take().ok_or(SignerError::Spawn)?;
         let stdout = child.stdout.take().ok_or(SignerError::Spawn)?;
         let mut stderr = child.stderr.take().ok_or(SignerError::Spawn)?;
@@ -455,5 +433,51 @@ impl Signer {
 impl Drop for Signer {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::io::{Error as IoError, ErrorKind};
+
+    #[test]
+    fn windows_python3_not_found_retries_with_python_only_when_applicable() {
+        let mut calls = Vec::new();
+        let outcome = spawn_with_python_fallback(OsStr::new("python3"), true, |program| {
+            calls.push(program.to_string_lossy().into_owned());
+            if program == OsStr::new("python3") {
+                Err(IoError::new(ErrorKind::NotFound, "missing python3"))
+            } else {
+                Ok(42usize)
+            }
+        });
+        assert_eq!(outcome, Ok(42));
+        assert_eq!(calls, vec!["python3", "python"]);
+
+        let mut non_windows_calls = Vec::new();
+        let outcome = spawn_with_python_fallback(OsStr::new("python3"), false, |program| {
+            non_windows_calls.push(program.to_string_lossy().into_owned());
+            Err::<usize, _>(IoError::new(ErrorKind::NotFound, "missing python3"))
+        });
+        assert_eq!(outcome, Err(SignerError::Spawn));
+        assert_eq!(non_windows_calls, vec!["python3"]);
+
+        let mut other_program_calls = Vec::new();
+        let outcome = spawn_with_python_fallback(OsStr::new("other"), true, |program| {
+            other_program_calls.push(program.to_string_lossy().into_owned());
+            Err::<usize, _>(IoError::new(ErrorKind::NotFound, "missing other"))
+        });
+        assert_eq!(outcome, Err(SignerError::Spawn));
+        assert_eq!(other_program_calls, vec!["other"]);
+
+        let mut permission_calls = Vec::new();
+        let outcome = spawn_with_python_fallback(OsStr::new("python3"), true, |program| {
+            permission_calls.push(program.to_string_lossy().into_owned());
+            Err::<usize, _>(IoError::new(ErrorKind::PermissionDenied, "denied"))
+        });
+        assert_eq!(outcome, Err(SignerError::Spawn));
+        assert_eq!(permission_calls, vec!["python3"]);
     }
 }

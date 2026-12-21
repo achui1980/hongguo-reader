@@ -55,7 +55,10 @@ impl NovelClient {
     pub fn open_with_ca(root: &Path, ca: Option<&[u8]>) -> Result<Self, ProtocolError> {
         Self::with_transport(root, Box::new(HttpTransport::with_ca(ca)?))
     }
-    fn with_transport(root: &Path, transport: Box<dyn Transport>) -> Result<Self, ProtocolError> {
+    pub(crate) fn with_transport(
+        root: &Path,
+        transport: Box<dyn Transport>,
+    ) -> Result<Self, ProtocolError> {
         let store = ProfileStore::open(root)?;
         if store.load()?.is_none() {
             let registration = RegistrationIdentity {
@@ -95,6 +98,39 @@ impl NovelClient {
     }
     pub fn key_binding(&self) -> Result<Option<KeyBinding>, ProtocolError> {
         Ok(self.profile()?.key)
+    }
+    pub fn registered_identity(&mut self) -> Result<(String, String), ProtocolError> {
+        self.prepare_guest()?;
+        let registered = self
+            .profile()?
+            .registered
+            .ok_or(ProtocolError::IdentityMismatch)?;
+        Ok((registered.device_id, registered.install_id))
+    }
+    pub fn get_data<T: serde::de::DeserializeOwned>(
+        &mut self,
+        path: &str,
+        business: Vec<(String, String)>,
+    ) -> Result<T, ProtocolError> {
+        self.prepare_guest()?;
+        let profile = self.profile()?;
+        let request = self.api_request(&profile, path, business, None)?;
+        let response = self.send(request)?;
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&response.body).map_err(|_| ProtocolError::InvalidResponse)?;
+        let code = value
+            .get("code")
+            .and_then(|v| v.as_i64())
+            .ok_or(ProtocolError::InvalidResponse)?;
+        if code != 0 {
+            return Err(ProtocolError::Business(code));
+        }
+        let data = value
+            .get_mut("data")
+            .map(serde_json::Value::take)
+            .filter(|v| !v.is_null())
+            .ok_or(ProtocolError::InvalidResponse)?;
+        serde_json::from_value(data).map_err(|_| ProtocolError::InvalidResponse)
     }
     fn profile(&self) -> Result<Profile, ProtocolError> {
         let profile = self.store.load()?.ok_or(ProtocolError::Storage)?;
@@ -667,5 +703,150 @@ mod tests {
         );
         assert!(records[2].starts_with("GET /reading/reader/full/v?"));
         assert!(!records[2].contains("req_type"));
+    }
+
+    #[test]
+    fn get_data_supports_all_reading_endpoints_object_and_array_payloads_and_errors() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+
+        struct FakeTransport {
+            seen: Arc<Mutex<Vec<PreparedRequest>>>,
+            replies: Mutex<VecDeque<WireResponse>>,
+        }
+        impl Transport for FakeTransport {
+            fn execute(&self, request: PreparedRequest) -> Result<WireResponse, ProtocolError> {
+                request.validate()?;
+                self.seen.lock().unwrap().push(request);
+                self.replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .ok_or(ProtocolError::Transport)
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut replies = VecDeque::new();
+        replies.push_back(WireResponse {
+            status: 200,
+            body: br#"{"device_id_str":"1234567890123456","install_id_str":"2234567890123456"}"#
+                .to_vec(),
+            set_cookie: vec![
+                "ttreq=GUEST_TICKET; Path=/".into(),
+                "store-region=cn; Path=/".into(),
+                "store-region-src=did; Path=/".into(),
+            ],
+        });
+        // 1) Object data on /reading/bookapi/detail/v/
+        replies.push_back(WireResponse {
+            status: 200,
+            body: r#"{"code":0,"message":"ok","data":{"book_id":"100","book_name":"测试书","author":"作者","word_number":"120000"}}"#.as_bytes().to_vec(),
+            set_cookie: Vec::new(),
+        });
+        // 2) Array data on /reading/bookapi/search/rank_list/v/
+        replies.push_back(WireResponse {
+            status: 200,
+            body: r#"{"code":0,"message":"ok","data":[{"cell_name":"热搜榜","search_tag_data":[{"tag_title":"测试书","tag_attached":"9.9万"}]}]}"#.as_bytes().to_vec(),
+            set_cookie: Vec::new(),
+        });
+        // 3) Object data on /reading/bookapi/search/search/v/
+        replies.push_back(WireResponse {
+            status: 200,
+            body: br#"{"code":0,"data":{"ok":1}}"#.to_vec(),
+            set_cookie: Vec::new(),
+        });
+        // 4) Object data on /reading/bookapi/new_category/landing/v/
+        replies.push_back(WireResponse {
+            status: 200,
+            body: br#"{"code":0,"data":{"ok":2}}"#.to_vec(),
+            set_cookie: Vec::new(),
+        });
+        // 5) Object data on /reading/bookapi/new_category/cell/v/
+        replies.push_back(WireResponse {
+            status: 200,
+            body: br#"{"code":0,"data":{"ok":3}}"#.to_vec(),
+            set_cookie: Vec::new(),
+        });
+        // 6) Business error code != 0
+        replies.push_back(WireResponse {
+            status: 200,
+            body: br#"{"code":101116,"message":"retry","data":null}"#.to_vec(),
+            set_cookie: Vec::new(),
+        });
+        // 7) Null data when code == 0
+        replies.push_back(WireResponse {
+            status: 200,
+            body: br#"{"code":0,"data":null}"#.to_vec(),
+            set_cookie: Vec::new(),
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("profile");
+        let mut client = NovelClient::with_transport(
+            &root,
+            Box::new(FakeTransport {
+                seen: seen.clone(),
+                replies: Mutex::new(replies),
+            }),
+        )
+        .unwrap();
+
+        let (did, iid) = client.registered_identity().unwrap();
+        assert_eq!(did, "1234567890123456");
+        assert_eq!(iid, "2234567890123456");
+        assert_eq!(client.stats().device_posts, 1);
+
+        let detail: crate::model::BookDetail = client
+            .get_data(
+                "/reading/bookapi/detail/v/",
+                vec![
+                    ("book_id".into(), "100".into()),
+                    ("book_type".into(), "0".into()),
+                    ("need_version".into(), "false".into()),
+                ],
+            )
+            .unwrap();
+        assert_eq!(detail.book.book_id, "100");
+        assert_eq!(detail.word_number.as_deref(), Some("120000"));
+
+        let trends: Vec<crate::search::TrendCell> = client
+            .get_data("/reading/bookapi/search/rank_list/v/", Vec::new())
+            .unwrap();
+        assert_eq!(trends.len(), 1);
+        assert_eq!(trends[0].title, "热搜榜");
+        assert_eq!(trends[0].entries[0].keyword, "测试书");
+
+        for (idx, path) in [
+            "/reading/bookapi/search/search/v/",
+            "/reading/bookapi/new_category/landing/v/",
+            "/reading/bookapi/new_category/cell/v/",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let value: serde_json::Value = client.get_data(path, Vec::new()).unwrap();
+            assert_eq!(value["ok"], idx + 1);
+        }
+
+        assert_eq!(
+            client
+                .get_data::<serde_json::Value>("/reading/bookapi/new_category/landing/v/", Vec::new())
+                .unwrap_err(),
+            ProtocolError::Business(101116)
+        );
+        assert_eq!(
+            client
+                .get_data::<serde_json::Value>("/reading/bookapi/detail/v/", Vec::new())
+                .unwrap_err(),
+            ProtocolError::InvalidResponse
+        );
+        assert_eq!(
+            client
+                .get_data::<serde_json::Value>("/reading/unapproved/path/", Vec::new())
+                .unwrap_err(),
+            ProtocolError::InvalidInput
+        );
+        assert_eq!(client.stats().device_posts, 1);
     }
 }
