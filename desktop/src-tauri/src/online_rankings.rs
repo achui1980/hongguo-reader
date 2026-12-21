@@ -7,12 +7,26 @@ use serde::Deserialize;
 pub enum RankingKind {
     HighScore,
     NewBook,
+    Completed,
+    Chase,
+    Read,
+    Popular,
+    Recommend,
+    DarkHorse,
+    HotComment,
 }
 impl RankingKind {
     fn backend(self) -> RankKind {
         match self {
             Self::HighScore => RankKind::HighScore,
             Self::NewBook => RankKind::NewBook,
+            Self::Completed => RankKind::Completed,
+            Self::Chase => RankKind::Chase,
+            Self::Read => RankKind::Read,
+            Self::Popular => RankKind::Popular,
+            Self::Recommend => RankKind::Recommend,
+            Self::DarkHorse => RankKind::DarkHorse,
+            Self::HotComment => RankKind::HotComment,
         }
     }
 }
@@ -209,5 +223,39 @@ mod tests {
         server.join().unwrap();
         assert_eq!(std::fs::read(path).unwrap(), raw);
         assert!(!dir.path().join("preview-backups").exists());
+    }
+
+    #[test]
+    fn all_nine_frontend_ranking_keys_roundtrip_to_verified_backend_rank_kinds() {
+        let keys = [
+            ("high_score", RankKind::HighScore),
+            ("new_book", RankKind::NewBook),
+            ("completed", RankKind::Completed),
+            ("chase", RankKind::Chase),
+            ("read", RankKind::Read),
+            ("popular", RankKind::Popular),
+            ("recommend", RankKind::Recommend),
+            ("dark_horse", RankKind::DarkHorse),
+            ("hot_comment", RankKind::HotComment),
+        ];
+        assert_eq!(keys.len(), RankKind::ALL.len());
+        for ((wire_key, expected_backend), canonical) in keys.into_iter().zip(RankKind::ALL) {
+            assert_eq!(expected_backend, canonical);
+            let parsed: RankingQuery =
+                serde_json::from_value(json!({ "category_id": 7, "kind": wire_key })).unwrap();
+            assert_eq!(parsed.kind.backend(), expected_backend);
+            assert_eq!(
+                serde_json::to_value(&parsed).unwrap(),
+                json!({ "category_id": 7, "kind": wire_key })
+            );
+        }
+        for rejected in ["global", "hot", "188", "200", "209"] {
+            assert!(
+                serde_json::from_value::<RankingQuery>(
+                    json!({ "category_id": 7, "kind": rejected })
+                )
+                .is_err()
+            );
+        }
     }
 }

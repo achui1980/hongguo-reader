@@ -117,6 +117,18 @@ test("rankings retain category/order and source position, retry errors and ignor
     await page.evaluate(() => { window.failRankings = false; });
     await page.getByRole("button", { name: "重试排行榜", exact: true }).click();
     await page.getByRole("heading", { name: "红果高分榜", exact: true }).waitFor();
+    const kindOptions = await page.getByRole("combobox", { name: "榜单类型" }).locator("option").evaluateAll((els) => els.map((el) => [el.getAttribute("value"), el.textContent]));
+    assert.deepEqual(kindOptions, [
+      ["high_score", "高分榜"],
+      ["new_book", "新书榜"],
+      ["completed", "完本榜"],
+      ["chase", "追更榜"],
+      ["read", "阅读榜"],
+      ["popular", "人气榜"],
+      ["recommend", "推荐榜"],
+      ["dark_horse", "黑马榜"],
+      ["hot_comment", "热评榜"],
+    ]);
     const titles = await page.locator('[aria-label="红果排行榜"] .shelf-books h3').allTextContents();
     assert.deepEqual(titles.slice(0, 3), ["榜单1-high_score-0", "榜单1-high_score-1", "榜单1-high_score-2"]);
     assert.deepEqual(await page.locator('[aria-label="红果排行榜"] .trend-rank').allTextContents(), Array.from({ length: 20 }, (_, i) => String(i + 1)));
@@ -147,8 +159,12 @@ test("rankings retain category/order and source position, retry errors and ignor
     await page.locator('[aria-label="红果排行榜"] .shelf-books h3').first().evaluate((el) => { el.textContent = "UnbrokenLatinTitle".repeat(15); });
     assert.ok(await page.locator(".workspace").evaluate((el) => el.scrollWidth <= el.clientWidth), "rank titles must not create inner horizontal overflow");
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    await page.evaluate(() => { window.pauseRankings = false; window.emptyRankings = true; });
-    await page.getByRole("button", { name: "刷新排行榜", exact: true }).click();
+    await page.evaluate(() => { window.pauseRankings = false; });
+    await page.getByRole("combobox", { name: "榜单类型" }).selectOption("popular");
+    await page.getByRole("heading", { name: "红果人气榜", exact: true }).waitFor();
+    await page.evaluate(() => { window.emptyRankings = true; });
+    await page.getByRole("combobox", { name: "榜单类型" }).selectOption("hot_comment");
+    await page.getByRole("heading", { name: "红果热评榜", exact: true }).waitFor();
     await page.getByText("该分类暂无可展示的榜单小说。", { exact: true }).waitFor();
     assert.equal(await page.getByRole("button", { name: "加载更多", exact: true }).count(), 0);
     assert.deepEqual(errors, []);
@@ -559,7 +575,18 @@ async function fixture(writable = true) {
         if (command === "online_rankings") {
           if (window.failRankings) throw new Error("fixture ranking failed");
           const query = args.query;
-          const result = { query, title: query.kind === "new_book" ? "红果新书榜" : "红果高分榜", description: "来自红果分类榜单", total: 30,
+          const rankTitles = {
+            high_score: "红果高分榜",
+            new_book: "红果新书榜",
+            completed: "红果完本榜",
+            chase: "红果追更榜",
+            read: "红果阅读榜",
+            popular: "红果人气榜",
+            recommend: "红果推荐榜",
+            dark_horse: "红果黑马榜",
+            hot_comment: "红果热评榜",
+          };
+          const result = { query, title: rankTitles[query.kind] ?? "红果高分榜", description: "来自红果分类榜单", total: 30,
             books: window.emptyRankings ? [] : Array.from({ length: 20 }, (_, i) => ({ id: String(100 + i), title: `榜单${query.category_id}-${query.kind}-${i}`, author: "林舟", description: "榜单小说", status: "连载中", rating: "9.1 分", category: "悬疑" })) };
           if (window.coversEverywhere) for (const book of result.books) book.cover_url = "https://example.com/cover.png";
           if (window.pauseRankings) return new Promise((resolve) => window.rankingJobs.push(() => resolve(result)));
@@ -1163,14 +1190,29 @@ test("bookstore filters, exact-page retry, stale replies and detail return prese
     await page.evaluate(() => browseJobs.shift()());
     await page.getByRole("heading", { name: "书城悬疑", exact: true }).waitFor();
     assert.equal(await page.getByRole("heading", { name: "书城都市", exact: true }).count(), 0);
-    await page.getByRole("combobox", { name: "连载状态" }).selectOption("completed");
-    await page.getByRole("combobox", { name: "书城排序" }).selectOption("new");
-    await page.waitForFunction(() => window.calls.some((c) => c.command === "online_browse" && c.args.query.completed && !c.args.query.hot && c.args.query.offset === 0));
+    assert.deepEqual(
+      await page.getByRole("combobox", { name: "连载状态" }).locator("option").evaluateAll((els) => els.map((el) => [el.getAttribute("value"), el.textContent])),
+      [["2", "全部"], ["1", "连载中"], ["0", "已完结"], ["3", "今日更新"]]
+    );
+    assert.deepEqual(
+      await page.getByRole("combobox", { name: "排序方式" }).locator("option").evaluateAll((els) => els.map((el) => [el.getAttribute("value"), el.textContent])),
+      [["24", "热门"], ["0", "综合"], ["76", "最新"], ["12", "评分"]]
+    );
+    assert.deepEqual(
+      await page.getByRole("combobox", { name: "字数范围" }).locator("option").evaluateAll((els) => els.map((el) => [el.getAttribute("value"), el.textContent])),
+      [["0", "全部字数"], ["1", "100万字以下"], ["2", "100–300万字"], ["3", "300万字以上"]]
+    );
+    await page.getByRole("combobox", { name: "连载状态" }).selectOption("0");
+    await page.getByRole("combobox", { name: "排序方式" }).selectOption("76");
+    await page.getByRole("combobox", { name: "字数范围" }).selectOption("2");
+    await page.waitForFunction(() => window.calls.some((c) => c.command === "online_browse" && c.args.query.completed && !c.args.query.hot && c.args.query.book_status === 0 && c.args.query.sort_by === 76 && c.args.query.word_type === 2 && c.args.query.offset === 0));
     await page.getByRole("button", { name: "查看《书城悬疑》详情", exact: true }).click();
     await page.getByRole("button", { name: "开始阅读", exact: true }).waitFor();
     await page.getByRole("button", { name: "返回书城", exact: true }).click();
     assert.equal(await page.getByRole("combobox", { name: "小说分类" }).inputValue(), "10");
-    assert.equal(await page.getByRole("combobox", { name: "连载状态" }).inputValue(), "completed");
+    assert.equal(await page.getByRole("combobox", { name: "连载状态" }).inputValue(), "0");
+    assert.equal(await page.getByRole("combobox", { name: "排序方式" }).inputValue(), "76");
+    assert.equal(await page.getByRole("combobox", { name: "字数范围" }).inputValue(), "2");
     await page.getByRole("button", { name: "小说搜索", exact: true }).click();
     await page.getByRole("textbox", { name: "搜索红果小说" }).fill("渡江");
     await page.getByRole("textbox", { name: "搜索红果小说" }).press("Enter");
@@ -1276,19 +1318,20 @@ test("rapid aggregate filter changes dispatch one request at a time and coalesce
     await page.getByRole("button", { name: "书城", exact: true }).click();
     await page.getByRole("heading", { name: "书城首卷", exact: true }).waitFor();
     await page.evaluate(() => { window.pauseBrowse = true; });
-    await page.getByRole("combobox", { name: "连载状态" }).selectOption("completed");
+    await page.getByRole("combobox", { name: "连载状态" }).selectOption("1");
     await page.waitForFunction(() => window.browseJobs.length === 1);
-    await page.getByRole("combobox", { name: "书城排序" }).selectOption("new");
-    await page.getByRole("combobox", { name: "连载状态" }).selectOption("all");
+    await page.getByRole("combobox", { name: "排序方式" }).selectOption("12");
+    await page.getByRole("combobox", { name: "字数范围" }).selectOption("3");
+    await page.getByRole("combobox", { name: "连载状态" }).selectOption("3");
     assert.equal(await page.evaluate(() => window.browseJobs.length), 1, "never queue competing stateful browse jobs behind the non-FIFO worker lock");
     await page.evaluate(() => { window.pauseBrowse = false; window.browseJobs.shift()(); });
     await page.getByRole("heading", { name: "书城首卷", exact: true }).waitFor();
     const calls = await page.evaluate(() => window.calls.filter((c) => c.command === "online_browse").map((c) => c.args.query));
     assert.equal(calls.length, 3, "intermediate filter combination is coalesced");
-    assert.deepEqual(calls[2], { category_id: 0, sub_category_id: 0, completed: false, hot: false, offset: 0 });
+    assert.deepEqual(calls[2], { category_id: 0, sub_category_id: 0, completed: false, hot: false, offset: 0, book_status: 3, sort_by: 12, word_type: 3 });
     await page.getByRole("button", { name: "加载更多书籍", exact: true }).click();
     await page.getByRole("heading", { name: "书城次卷", exact: true }).waitFor();
-    assert.deepEqual(await page.evaluate(() => window.calls.filter((c) => c.command === "online_browse").at(-1).args.query), { category_id: 0, sub_category_id: 0, completed: false, hot: false, offset: 8 });
+    assert.deepEqual(await page.evaluate(() => window.calls.filter((c) => c.command === "online_browse").at(-1).args.query), { category_id: 0, sub_category_id: 0, completed: false, hot: false, offset: 8, book_status: 3, sort_by: 12, word_type: 3 });
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

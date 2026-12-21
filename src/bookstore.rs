@@ -25,6 +25,9 @@ pub struct BrowseQuery {
     pub sub_category_id: u64,
     pub completed: bool,
     pub hot: bool,
+    pub book_status: Option<u8>,
+    pub sort_by: Option<u8>,
+    pub word_type: u8,
     pub offset: u64,
 }
 impl Default for BrowseQuery {
@@ -34,14 +37,29 @@ impl Default for BrowseQuery {
             sub_category_id: 0,
             completed: false,
             hot: true,
+            book_status: None,
+            sort_by: None,
+            word_type: 0,
             offset: 0,
         }
     }
 }
 impl BrowseQuery {
+    pub fn effective_book_status(&self) -> u8 {
+        self.book_status.unwrap_or(if self.completed { 0 } else { 2 })
+    }
+
+    pub fn effective_sort_by(&self) -> u8 {
+        self.sort_by.unwrap_or(if self.hot { 24 } else { 0 })
+    }
+
     pub fn validate(&self) -> Result<(), ApiError> {
-        if (self.category_id == 0 && self.sub_category_id == 0)
-            || CATEGORIES.iter().any(|(id, _)| *id == self.category_id) {
+        let valid_category = (self.category_id == 0 && self.sub_category_id == 0)
+            || CATEGORIES.iter().any(|(id, _)| *id == self.category_id);
+        let valid_status = matches!(self.book_status, None | Some(0 | 1 | 2 | 3));
+        let valid_sort = matches!(self.sort_by, None | Some(0 | 12 | 24 | 76));
+        let valid_words = matches!(self.word_type, 0..=3);
+        if valid_category && valid_status && valid_sort && valid_words {
             Ok(())
         } else {
             Err(ApiError::InvalidRequest)
@@ -162,7 +180,7 @@ impl BrowsePage {
 /// Local federation, not a server-wide ranking. Offset is a committed batch token.
 #[derive(Default)]
 pub struct AllBrowse {
-    state: Option<(bool, bool, u64, Vec<BrowseQuery>)>,
+    state: Option<(u8, u8, u8, u64, Vec<BrowseQuery>)>,
     last_continuation: Option<(BrowseQuery, BrowsePage)>,
 }
 impl AllBrowse {
@@ -192,11 +210,14 @@ impl AllBrowse {
         if query.category_id != 0 || query.sub_category_id != 0 {
             return Err(ApiError::InvalidRequest);
         }
+        query.validate()?;
         if query.offset == 0 {
             return Ok(CATEGORIES
                 .iter()
                 .map(|(id, _)| *id)
-                .filter(|category_id| !query.hot || ![512, 1141].contains(category_id))
+                .filter(|category_id| {
+                    query.effective_sort_by() != 24 || ![512, 1141].contains(category_id)
+                })
                 .map(|category_id| BrowseQuery {
                     category_id,
                     ..query.clone()
@@ -204,8 +225,14 @@ impl AllBrowse {
                 .collect());
         }
         match &self.state {
-            Some((completed, hot, token, requests))
-                if (*completed, *hot, *token) == (query.completed, query.hot, query.offset) =>
+            Some((status, sort, words, token, requests))
+                if (*status, *sort, *words, *token)
+                    == (
+                        query.effective_book_status(),
+                        query.effective_sort_by(),
+                        query.word_type,
+                        query.offset,
+                    ) =>
             {
                 Ok(requests.clone())
             }
@@ -241,7 +268,13 @@ impl AllBrowse {
             .checked_add(1)
             .ok_or(ApiError::InvalidRequest)?;
         let has_more = !next.is_empty();
-        self.state = Some((query.completed, query.hot, offset, next));
+        self.state = Some((
+            query.effective_book_status(),
+            query.effective_sort_by(),
+            query.word_type,
+            offset,
+            next,
+        ));
         let page = BrowsePage {
             books,
             offset,
@@ -270,6 +303,7 @@ impl BrowseState {
                 completed,
                 hot,
                 offset: 0,
+                ..BrowseQuery::default()
             },
             ..Self::default()
         };

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "./components/ui/button";
 import { DiscoverBookCard } from "./DiscoverBookCard";
-import { discoveryOptions, readOnlineRankings, type DiscoveryCategory, type RankingQuery, type RankingView } from "./online-library";
+import { discoveryOptions, RANKING_OPTIONS, readOnlineRankings, type DiscoveryCategory, type RankingQuery, type RankingView } from "./online-library";
 
 export function HongguoRankings({ active, writable, sourceName, onDetail }: { active: boolean; writable: boolean; sourceName: string; onDetail: (id: string) => void }) {
   const [categories, setCategories] = useState<DiscoveryCategory[]>([]);
@@ -40,7 +40,7 @@ export function HongguoRankings({ active, writable, sourceName, onDetail }: { ac
   return <section aria-label="红果排行榜">
     <div className="discovery-filters">
       <label>小说分类<select aria-label="榜单分类" value={query.category_id} onChange={(event) => void load({ ...query, category_id: Number(event.target.value) })}>{categories.map((category) => <option key={category.id} value={category.id}>{category.label}</option>)}</select></label>
-      <label>榜单类型<select aria-label="榜单类型" value={query.kind} onChange={(event) => void load({ ...query, kind: event.target.value as RankingQuery["kind"] })}><option value="high_score">高分榜</option><option value="new_book">新书榜</option></select></label>
+      <label>榜单类型<select aria-label="榜单类型" value={query.kind} onChange={(event) => void load({ ...query, kind: event.target.value as RankingQuery["kind"] })}>{RANKING_OPTIONS.map((option) => <option key={option.kind} value={option.kind}>{option.label}</option>)}</select></label>
       <Button variant="ghost" disabled={Boolean(state.busy)} onClick={() => void load(query)}>刷新排行榜</Button>
     </div>
     <p className="discover-meta">按红果返回的分类小说顺序展示，不是全站排行榜；当前接口不提供翻页。</p>
