@@ -231,3 +231,59 @@ fn profile_rejects_unrelated_directories_and_symlinked_private_state() {
         );
     }
 }
+
+#[test]
+fn content_key_registration_can_rotate_expired_key_without_changing_device_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ProfileStore::open(&dir.path().canonicalize().unwrap())
+        .ok()
+        .unwrap();
+    store.save(&initial()).unwrap();
+    store.begin_registration(RegistrationKind::Device).unwrap();
+    store
+        .finish_registration(
+            RegistrationKind::Device,
+            br#"{"device_id_str":"1234567890123456","install_id_str":"2234567890123456"}"#,
+        )
+        .ok()
+        .unwrap();
+
+    store
+        .begin_registration(RegistrationKind::ContentKey)
+        .unwrap();
+    let first_key = br#"{"code":0,"data":{"key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","keyver":7}}"#;
+    let first = store
+        .finish_registration(RegistrationKind::ContentKey, first_key)
+        .ok()
+        .unwrap();
+    assert_eq!(first.key.as_ref().unwrap().key_version, 7);
+
+    // Device registration must still be rejected once registered.
+    assert_eq!(
+        store.begin_registration(RegistrationKind::Device).err(),
+        Some(ProtocolError::IdentityMismatch)
+    );
+
+    // Rotating an expired content key must preserve device_id/install_id and update keyver.
+    store
+        .begin_registration(RegistrationKind::ContentKey)
+        .expect("must allow content key rotation for already-registered device");
+    let second_key = br#"{"code":0,"data":{"key":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB","keyver":8}}"#;
+    let rotated = store
+        .finish_registration(RegistrationKind::ContentKey, second_key)
+        .ok()
+        .expect("must persist rotated content key");
+    assert_eq!(
+        rotated.registered.as_ref().unwrap().device_id,
+        "1234567890123456"
+    );
+    assert_eq!(
+        rotated.registered.as_ref().unwrap().install_id,
+        "2234567890123456"
+    );
+    assert_eq!(rotated.key.as_ref().unwrap().key_version, 8);
+    assert_eq!(
+        rotated.key.as_ref().unwrap().device_id,
+        "1234567890123456"
+    );
+}

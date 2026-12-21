@@ -239,9 +239,7 @@ impl ProfileStore {
             RegistrationKind::Device if profile.registered.is_some() => {
                 return Err(ProtocolError::IdentityMismatch);
             }
-            RegistrationKind::ContentKey
-                if profile.registered.is_none() || profile.key.is_some() =>
-            {
+            RegistrationKind::ContentKey if profile.registered.is_none() => {
                 return Err(ProtocolError::IdentityMismatch);
             }
             _ => (),

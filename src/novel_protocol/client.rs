@@ -344,9 +344,6 @@ impl NovelClient {
     ) -> Result<KeyBinding, ProtocolError> {
         self.prepare_guest()?;
         let profile = self.profile()?;
-        if let Some(key) = &profile.key {
-            return Ok(key.clone());
-        }
         let mut random = [0u8; 8];
         getrandom::fill(&mut random).map_err(|_| ProtocolError::Storage)?;
         let did = &profile
@@ -848,5 +845,128 @@ mod tests {
             ProtocolError::InvalidInput
         );
         assert_eq!(client.stats().device_posts, 1);
+    }
+
+    #[test]
+    fn register_content_key_refreshes_expired_persisted_key_on_server_challenge() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+
+        struct FakeTransport {
+            seen: Arc<Mutex<Vec<PreparedRequest>>>,
+            replies: Mutex<VecDeque<WireResponse>>,
+        }
+        impl Transport for FakeTransport {
+            fn execute(&self, request: PreparedRequest) -> Result<WireResponse, ProtocolError> {
+                request.validate()?;
+                self.seen.lock().unwrap().push(request);
+                self.replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .ok_or(ProtocolError::Transport)
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let replies = VecDeque::from([
+            // 1. Initial guest device registration
+            WireResponse {
+                status: 200,
+                body: br#"{"device_id_str":"1234567890123456","install_id_str":"2234567890123456"}"#
+                    .to_vec(),
+                set_cookie: vec![
+                    "ttreq=SYNTHETIC_TICKET; Path=/".into(),
+                    "store-region=cn; Path=/".into(),
+                    "store-region-src=did; Path=/".into(),
+                ],
+            },
+            // 2. Initial content key registration -> keyver 7
+            WireResponse {
+                status: 200,
+                body: serde_json::to_vec(&serde_json::json!({
+                    "code": 0,
+                    "data": {"key": STANDARD.encode([6u8; 48]), "keyver": 7}
+                }))
+                .unwrap(),
+                set_cookie: Vec::new(),
+            },
+            // 3. Later session: server reports expired key via crypt_status == 2
+            WireResponse {
+                status: 200,
+                body: br#"{"code":0,"data":{"crypt_status":2,"compress_status":0,"text_type":1,"content":"expired"}}"#
+                    .to_vec(),
+                set_cookie: Vec::new(),
+            },
+            // 4. Refresh content key registration -> keyver 8
+            WireResponse {
+                status: 200,
+                body: serde_json::to_vec(&serde_json::json!({
+                    "code": 0,
+                    "data": {"key": STANDARD.encode([9u8; 48]), "keyver": 8}
+                }))
+                .unwrap(),
+                set_cookie: Vec::new(),
+            },
+            // 5. Retried chapter succeeds under keyver 8
+            WireResponse {
+                status: 200,
+                body: serde_json::to_vec(&serde_json::json!({
+                    "code": 0,
+                    "data": {
+                        "content": STANDARD.encode([7u8; 64]),
+                        "key_version": 8,
+                        "compress_status": 1,
+                        "crypt_status": 0,
+                        "text_type": 2
+                    }
+                }))
+                .unwrap(),
+                set_cookie: Vec::new(),
+            },
+        ]);
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("profile");
+        let mut client = NovelClient::with_transport(
+            &root,
+            Box::new(FakeTransport {
+                seen: Arc::clone(&seen),
+                replies: Mutex::new(replies),
+            }),
+        )
+        .ok()
+        .expect("client");
+
+        let first = client
+            .register_content_key(&[7u8; 16])
+            .expect("initial key");
+        assert_eq!(first.key_version, 7);
+
+        // Simulate expired server key on chapter fetch -> refresh -> chapter succeeds with keyver 8
+        assert_eq!(
+            client.chapter("6796531601942514691", "10").err(),
+            Some(ProtocolError::KeyRegistrationRequired)
+        );
+        let refreshed = client
+            .register_content_key(&[7u8; 16])
+            .expect("refreshed key");
+        assert_eq!(refreshed.key_version, 8);
+        assert_eq!(
+            client
+                .chapter("6796531601942514691", "10")
+                .expect("chapter after refresh")
+                .key_version,
+            8
+        );
+        assert_eq!(client.stats().device_posts, 1);
+        assert_eq!(client.stats().key_posts, 2);
+        let key_post_count = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|req| req.url.contains("/reading/crypt/registerkey"))
+            .count();
+        assert_eq!(key_post_count, 2);
     }
 }

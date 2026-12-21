@@ -906,7 +906,7 @@ impl LiveBackend {
         let session = self.protocol_session(progress)?;
         let chapter = match session.client.chapter(book, item) {
             Ok(chapter) => chapter,
-            Err(ProtocolError::KeyRegistrationRequired) => {
+            Err(ProtocolError::KeyRegistrationRequired | ProtocolError::KeyVersionMismatch) => {
                 progress(WorkerEvent::Progress { stage: Stage::Key });
                 if let Err(e) = session.client.register_content_key(wrapping.bytes()) {
                     return Err(self.protocol_failure(Stage::Key, e));
@@ -3390,5 +3390,204 @@ for line in sys.stdin:
         assert_eq!(recovered[0].entries[0].keyword, "重连成功");
         assert_eq!(*stages.lock().unwrap(), vec![Stage::Trends, Stage::Identity]);
         assert!(transport.replies.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn protocol_chapter_refreshes_expired_or_rotated_content_key_once() {
+        use crate::novel_protocol::{
+            ProtocolError,
+            transport::{PreparedRequest, Transport, WireResponse},
+        };
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        fn encrypted_chapter(text: &str, content_key: [u8; 16], keyver: i64) -> Vec<u8> {
+            serde_json::to_vec(&serde_json::json!({
+                "code": 0,
+                "data": {
+                    "content": ciphertext(format!("<p>{text}</p>").as_bytes(), content_key),
+                    "key_version": keyver,
+                    "crypt_status": 0,
+                    "compress_status": 0,
+                    "text_type": 1
+                }
+            }))
+            .unwrap()
+        }
+
+        #[derive(Clone, Default)]
+        struct ScriptedTransport {
+            calls: Arc<Mutex<Vec<PreparedRequest>>>,
+            replies: Arc<Mutex<VecDeque<WireResponse>>>,
+        }
+        impl Transport for ScriptedTransport {
+            fn execute(&self, request: PreparedRequest) -> Result<WireResponse, ProtocolError> {
+                request.validate()?;
+                self.calls.lock().unwrap().push(request);
+                Ok(self
+                    .replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("scripted protocol reply"))
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().canonicalize().unwrap().join("reader-data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let key_path = data_dir.join("wrapping.key");
+        std::fs::write(&key_path, [7u8; 16]).unwrap();
+        std::fs::write(
+            data_dir.join("runtime.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "HG_WRAPPING_KEY_FILE": key_path,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let config = RuntimeConfig::from_sources(data_dir, |_| None).unwrap();
+
+        let key_v1 = [1u8; 16];
+        let key_v2 = [2u8; 16];
+        let key_v3 = [3u8; 16];
+        let key_v4 = [4u8; 16];
+
+        let replies = VecDeque::from([
+            // Initial connect + chapter 10 registers keyver 10
+            WireResponse {
+                status: 200,
+                body: br#"{"device_id_str":"1234567890123456","install_id_str":"2234567890123456"}"#
+                    .to_vec(),
+                set_cookie: vec![
+                    "ttreq=SYNTHETIC_TICKET; Path=/".into(),
+                    "store-region=cn; Path=/".into(),
+                    "store-region-src=did; Path=/".into(),
+                ],
+            },
+            WireResponse {
+                status: 200,
+                body: br#"{"code":0,"data":{"crypt_status":2,"compress_status":0,"text_type":1,"content":"blocked"}}"#
+                    .to_vec(),
+                set_cookie: Vec::new(),
+            },
+            WireResponse {
+                status: 200,
+                body: serde_json::to_vec(&serde_json::json!({
+                    "code": 0,
+                    "data": {"key": ciphertext(&key_v1, [7u8; 16]), "keyver": 10}
+                }))
+                .unwrap(),
+                set_cookie: Vec::new(),
+            },
+            WireResponse {
+                status: 200,
+                body: encrypted_chapter("初始章节", key_v1, 10),
+                set_cookie: Vec::new(),
+            },
+            // Case A (user bug!): persisted keyver 10 expired on server -> crypt_status == 2 -> refresh keyver 11 -> decrypts!
+            WireResponse {
+                status: 200,
+                body: br#"{"code":0,"data":{"crypt_status":2,"compress_status":0,"text_type":1,"content":"expired"}}"#
+                    .to_vec(),
+                set_cookie: Vec::new(),
+            },
+            WireResponse {
+                status: 200,
+                body: serde_json::to_vec(&serde_json::json!({
+                    "code": 0,
+                    "data": {"key": ciphertext(&key_v2, [7u8; 16]), "keyver": 11}
+                }))
+                .unwrap(),
+                set_cookie: Vec::new(),
+            },
+            WireResponse {
+                status: 200,
+                body: encrypted_chapter("收藏重新打开后的章节", key_v2, 11),
+                set_cookie: Vec::new(),
+            },
+            // Case B: server rotated keyver without crypt_status=2 -> KeyVersionMismatch -> refresh keyver 12 -> decrypts!
+            WireResponse {
+                status: 200,
+                body: encrypted_chapter("旧响应新版本", key_v3, 12),
+                set_cookie: Vec::new(),
+            },
+            WireResponse {
+                status: 200,
+                body: serde_json::to_vec(&serde_json::json!({
+                    "code": 0,
+                    "data": {"key": ciphertext(&key_v3, [7u8; 16]), "keyver": 12}
+                }))
+                .unwrap(),
+                set_cookie: Vec::new(),
+            },
+            WireResponse {
+                status: 200,
+                body: encrypted_chapter("密钥轮换后的章节", key_v3, 12),
+                set_cookie: Vec::new(),
+            },
+            // Case C: if server still returns crypt_status=2 after 1 refresh, stop immediately without looping
+            WireResponse {
+                status: 200,
+                body: br#"{"code":0,"data":{"crypt_status":2,"compress_status":0,"text_type":1,"content":"still-blocked"}}"#
+                    .to_vec(),
+                set_cookie: Vec::new(),
+            },
+            WireResponse {
+                status: 200,
+                body: serde_json::to_vec(&serde_json::json!({
+                    "code": 0,
+                    "data": {"key": ciphertext(&key_v4, [7u8; 16]), "keyver": 13}
+                }))
+                .unwrap(),
+                set_cookie: Vec::new(),
+            },
+            WireResponse {
+                status: 200,
+                body: br#"{"code":0,"data":{"crypt_status":2,"compress_status":0,"text_type":1,"content":"still-blocked"}}"#
+                    .to_vec(),
+                set_cookie: Vec::new(),
+            },
+        ]);
+
+        let transport = ScriptedTransport {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            replies: Arc::new(Mutex::new(replies)),
+        };
+        let mut backend =
+            LiveBackend::with_protocol_transport(config, Arc::new(transport.clone()));
+
+        assert_eq!(
+            backend.load_chapter("100", "10", &|_| {}).expect("initial chapter"),
+            "初始章节"
+        );
+        assert_eq!(
+            backend
+                .load_chapter("100", "11", &|_| {})
+                .expect("chapter after expired key refresh"),
+            "收藏重新打开后的章节"
+        );
+        assert_eq!(
+            backend
+                .load_chapter("100", "12", &|_| {})
+                .expect("chapter after key version mismatch refresh"),
+            "密钥轮换后的章节"
+        );
+        assert_eq!(
+            backend.load_chapter("100", "13", &|_| {}).unwrap_err(),
+            (
+                Stage::Chapter,
+                WorkerError::Novel(ProtocolError::KeyRegistrationRequired)
+            )
+        );
+        assert!(transport.replies.lock().unwrap().is_empty());
+        let key_posts = transport
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|req| req.url.contains("/reading/crypt/registerkey"))
+            .count();
+        assert_eq!(key_posts, 4, "must refresh once per challenge without infinite loops");
     }
 }
