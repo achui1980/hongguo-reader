@@ -123,8 +123,17 @@ impl PreparedRequest {
         let permitted = match (host, url.path(), &self.method) {
             (REGISTER_HOST, "/service/2/device_register/", &Method::POST) => true,
             (API_HOST, "/reading/crypt/registerkey", &Method::POST) => true,
-            (API_HOST, "/reading/bookapi/directory/all_items/v/", &Method::GET) => true,
-            (API_HOST, "/reading/reader/full/v", &Method::GET) => true,
+            (
+                API_HOST,
+                "/reading/bookapi/detail/v/"
+                | "/reading/bookapi/search/rank_list/v/"
+                | "/reading/bookapi/search/search/v/"
+                | "/reading/bookapi/new_category/landing/v/"
+                | "/reading/bookapi/new_category/cell/v/"
+                | "/reading/bookapi/directory/all_items/v/"
+                | "/reading/reader/full/v",
+                &Method::GET,
+            ) => true,
             _ => false,
         };
         if !permitted

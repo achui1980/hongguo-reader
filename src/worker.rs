@@ -253,11 +253,7 @@ impl WorkerHandle {
                 };
                 let cache = valid_dir.then(|| root.join("reader-cache.sqlite"));
                 (
-                    LiveBackend {
-                        config,
-                        session: None,
-                        registration_attempted: false,
-                    },
+                    LiveBackend::new(config),
                     cache,
                 )
             },
@@ -640,7 +636,26 @@ trait Backend {
 struct LiveBackend {
     config: Result<RuntimeConfig, WorkerError>,
     session: Option<Session>,
+    protocol: Option<ProtocolSession>,
     registration_attempted: bool,
+    #[cfg(test)]
+    protocol_transport: Option<Arc<dyn crate::novel_protocol::transport::Transport>>,
+}
+struct ProtocolSession {
+    client: crate::novel_protocol::client::NovelClient,
+    all_browse: crate::bookstore::AllBrowse,
+}
+#[cfg(test)]
+struct SharedProtocolTransport(Arc<dyn crate::novel_protocol::transport::Transport>);
+#[cfg(test)]
+impl crate::novel_protocol::transport::Transport for SharedProtocolTransport {
+    fn execute(
+        &self,
+        request: crate::novel_protocol::transport::PreparedRequest,
+    ) -> Result<crate::novel_protocol::transport::WireResponse, crate::novel_protocol::ProtocolError>
+    {
+        self.0.execute(request)
+    }
 }
 struct RuntimeConfig {
     root: PathBuf,
@@ -769,41 +784,157 @@ mod progressive_browse_tests {
     }
 }
 impl LiveBackend {
-    fn load_protocol_chapter(
+    fn uses_protocol(&self) -> bool {
+        !matches!(&self.config, Ok(config) if config.origin.is_some())
+    }
+    fn open_protocol_client(
         &self,
+        root: &std::path::Path,
+        ca: Option<&[u8]>,
+    ) -> Outcome<crate::novel_protocol::client::NovelClient> {
+        #[cfg(test)]
+        if let Some(transport) = &self.protocol_transport {
+            let _ = ca;
+            return crate::novel_protocol::client::NovelClient::with_transport(
+                root,
+                Box::new(SharedProtocolTransport(transport.clone())),
+            )
+            .map_err(|e| (Stage::Startup, WorkerError::Novel(e)));
+        }
+        crate::novel_protocol::client::NovelClient::open_with_ca(root, ca)
+            .map_err(|e| (Stage::Startup, WorkerError::Novel(e)))
+    }
+    fn protocol_session(&mut self, progress: &dyn Fn(WorkerEvent)) -> Outcome<&mut ProtocolSession> {
+        let config = self.config.as_ref().map_err(|e| (Stage::Startup, *e))?;
+        if self.protocol.is_none() {
+            // A sibling avoids writing protocol state into the existing private identity directory.
+            let name = config
+                .root
+                .file_name()
+                .and_then(|v| v.to_str())
+                .ok_or((Stage::Startup, WorkerError::Config))?;
+            let root = config.root.with_file_name(format!("{name}-novel-protocol"));
+            let ca = config.ca.clone();
+            let mut client = self.open_protocol_client(&root, ca.as_deref())?;
+            progress(WorkerEvent::Progress {
+                stage: Stage::Identity,
+            });
+            client
+                .registered_identity()
+                .map_err(|e| (Stage::Identity, WorkerError::Novel(e)))?;
+            self.protocol = Some(ProtocolSession {
+                client,
+                all_browse: Default::default(),
+            });
+        }
+        Ok(self.protocol.as_mut().unwrap())
+    }
+    fn protocol_failure(
+        &mut self,
+        stage: Stage,
+        error: crate::novel_protocol::ProtocolError,
+    ) -> (Stage, WorkerError) {
+        if matches!(
+            error,
+            crate::novel_protocol::ProtocolError::IdentityMismatch
+                | crate::novel_protocol::ProtocolError::PendingRegistration
+        ) {
+            self.protocol = None;
+        }
+        (stage, WorkerError::Novel(error))
+    }
+    fn protocol_target(
+        &mut self,
+        stage: Stage,
+        progress: &dyn Fn(WorkerEvent),
+        build: impl FnOnce(EndpointBuilder) -> Result<Url, ApiError>,
+    ) -> Outcome<(String, Vec<(String, String)>)> {
+        let session = self.protocol_session(progress)?;
+        let (device_id, install_id) = match session.client.registered_identity() {
+            Ok(ids) => ids,
+            Err(e) => return Err(self.protocol_failure(stage, e)),
+        };
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| (stage, WorkerError::Identity(IdentityError::Clock)))?
+            .as_millis();
+        let ticket_ms = u64::try_from(ms).map_err(|_| (stage, WorkerError::Config))?;
+        let builder = EndpointBuilder::new(&device_id, &install_id, ticket_ms)
+            .map_err(|e| (stage, WorkerError::Api(e)))?;
+        let url = build(builder).map_err(|e| (stage, WorkerError::Api(e)))?;
+        Ok(protocol_query_parts(&url))
+    }
+    fn protocol_get<T: serde::de::DeserializeOwned>(
+        &mut self,
+        stage: Stage,
+        progress: &dyn Fn(WorkerEvent),
+        build: impl FnOnce(EndpointBuilder) -> Result<Url, ApiError>,
+    ) -> Outcome<T> {
+        let (path, business) = self.protocol_target(stage, progress, build)?;
+        match self
+            .protocol
+            .as_mut()
+            .unwrap()
+            .client
+            .get_data(&path, business)
+        {
+            Ok(data) => Ok(data),
+            Err(e) => Err(self.protocol_failure(stage, e)),
+        }
+    }
+    fn load_protocol_chapter(
+        &mut self,
         book: &str,
         item: &str,
         progress: &dyn Fn(WorkerEvent),
     ) -> Outcome<String> {
-        use crate::novel_protocol::{client::NovelClient, ProtocolError, reader::{decode_chapter, ReaderError}};
-        let config = self.config.as_ref().map_err(|e| (Stage::Startup, *e))?;
-        let wrapping = config.wrapping.as_ref()
+        use crate::novel_protocol::{
+            ProtocolError,
+            reader::{ReaderError, decode_chapter},
+        };
+        let wrapping = self
+            .config
+            .as_ref()
+            .map_err(|e| (Stage::Startup, *e))?
+            .wrapping
+            .as_ref()
+            .map(|w| WrappingKey::new(*w.bytes()))
             .ok_or((Stage::Key, WorkerError::RegistrationRequired))?;
-        // A sibling avoids writing protocol state into the existing private identity directory.
-        let name = config.root.file_name().and_then(|v| v.to_str())
-            .ok_or((Stage::Startup, WorkerError::Config))?;
-        let root = config.root.with_file_name(format!("{name}-novel-protocol"));
-        let mut client = NovelClient::open_with_ca(&root, config.ca.as_deref())
-            .map_err(|e| (Stage::Startup, WorkerError::Novel(e)))?;
-        progress(WorkerEvent::Progress { stage: Stage::Chapter });
-        let chapter = match client.chapter(book, item) {
+        progress(WorkerEvent::Progress {
+            stage: Stage::Chapter,
+        });
+        let session = self.protocol_session(progress)?;
+        let chapter = match session.client.chapter(book, item) {
             Ok(chapter) => chapter,
             Err(ProtocolError::KeyRegistrationRequired) => {
                 progress(WorkerEvent::Progress { stage: Stage::Key });
-                client.register_content_key(wrapping.bytes())
-                    .map_err(|e| (Stage::Key, WorkerError::Novel(e)))?;
-                client.chapter(book, item)
-                    .map_err(|e| (Stage::Chapter, WorkerError::Novel(e)))?
-            },
-            Err(e) => return Err((Stage::Chapter, WorkerError::Novel(e))),
+                if let Err(e) = session.client.register_content_key(wrapping.bytes()) {
+                    return Err(self.protocol_failure(Stage::Key, e));
+                }
+                match session.client.chapter(book, item) {
+                    Ok(chapter) => chapter,
+                    Err(e) => return Err(self.protocol_failure(Stage::Chapter, e)),
+                }
+            }
+            Err(e) => return Err(self.protocol_failure(Stage::Chapter, e)),
         };
-        let binding = client.key_binding().map_err(|e| (Stage::Key, WorkerError::Novel(e)))?
-            .ok_or((Stage::Key, WorkerError::KeyVersion))?;
-        progress(WorkerEvent::Progress { stage: Stage::Decrypt });
-        decode_chapter(&chapter, &binding, wrapping).map_err(|error| (Stage::Decrypt, match error {
-            ReaderError::Protocol(e) => WorkerError::Novel(e),
-            ReaderError::Crypto(e) => WorkerError::Crypto(e),
-        }))
+        let binding = match session.client.key_binding() {
+            Ok(Some(binding)) => binding,
+            Ok(None) => return Err((Stage::Key, WorkerError::KeyVersion)),
+            Err(e) => return Err(self.protocol_failure(Stage::Key, e)),
+        };
+        progress(WorkerEvent::Progress {
+            stage: Stage::Decrypt,
+        });
+        decode_chapter(&chapter, &binding, &wrapping).map_err(|error| {
+            (
+                Stage::Decrypt,
+                match error {
+                    ReaderError::Protocol(e) => WorkerError::Novel(e),
+                    ReaderError::Crypto(e) => WorkerError::Crypto(e),
+                },
+            )
+        })
     }
     fn register_once(
         &mut self,
@@ -852,12 +983,28 @@ impl LiveBackend {
             Err(error) => Err(self.api_failure(Stage::Chapter, error)),
         }
     }
-    fn from_environment() -> Self {
+    fn new(config: Result<RuntimeConfig, WorkerError>) -> Self {
         Self {
-            config: RuntimeConfig::from_environment(),
+            config,
             session: None,
+            protocol: None,
             registration_attempted: false,
+            #[cfg(test)]
+            protocol_transport: None,
         }
+    }
+    #[cfg(test)]
+    fn with_protocol_transport(
+        config: RuntimeConfig,
+        transport: Arc<dyn crate::novel_protocol::transport::Transport>,
+    ) -> Self {
+        Self {
+            protocol_transport: Some(transport),
+            ..Self::new(Ok(config))
+        }
+    }
+    fn from_environment() -> Self {
+        Self::new(RuntimeConfig::from_environment())
     }
     fn session(&mut self, progress: &dyn Fn(WorkerEvent)) -> Outcome<&mut Session> {
         let config = self.config.as_ref().map_err(|e| (Stage::Startup, *e))?;
@@ -892,8 +1039,7 @@ impl RuntimeConfig {
     fn from_environment() -> Result<Self, WorkerError> {
         let root = match std::env::var_os("HG_READER_DATA_DIR") {
             Some(path) => PathBuf::from(path),
-            None => PathBuf::from(std::env::var_os("HOME").ok_or(WorkerError::Config)?)
-                .join("Library/Application Support/hongguo-reader-demo"),
+            None => crate::library::data_root().ok_or(WorkerError::Config)?,
         };
         Self::from_sources(root, |key| std::env::var_os(key))
     }
@@ -1035,6 +1181,50 @@ fn read_external(path: PathBuf, limit: usize) -> Result<Vec<u8>, WorkerError> {
     }
     Ok(bytes)
 }
+fn is_protocol_common_query_key(key: &str) -> bool {
+    matches!(
+        key,
+        "aid"
+            | "app_name"
+            | "version_code"
+            | "update_version_code"
+            | "channel"
+            | "device_platform"
+            | "device_type"
+            | "device_brand"
+            | "os_api"
+            | "os_version"
+            | "host_abi"
+            | "device_id"
+            | "iid"
+            | "ac"
+            | "cdid"
+            | "version_name"
+            | "os"
+            | "ssmix"
+            | "language"
+            | "manifest_version_code"
+            | "resolution"
+            | "dpi"
+            | "dragon_device_type"
+            | "pv_player"
+            | "compliance_status"
+            | "need_personal_recommend"
+            | "player_so_load"
+            | "is_android_pad_screen"
+            | "openudid"
+            | "ts"
+            | "_rticket"
+    )
+}
+fn protocol_query_parts(url: &Url) -> (String, Vec<(String, String)>) {
+    let business = url
+        .query_pairs()
+        .filter(|(key, _)| !is_protocol_common_query_key(key))
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    (url.path().to_owned(), business)
+}
 fn endpoint(session: &Session) -> Result<EndpointBuilder, WorkerError> {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1063,21 +1253,26 @@ impl Backend for LiveBackend {
         progress(WorkerEvent::Progress {
             stage: Stage::Browse,
         });
-        let session = self.session(progress)?;
-        let url = endpoint(session)
-            .and_then(|e| {
+        let value: serde_json::Value = if self.uses_protocol() {
+            self.protocol_get(Stage::Browse, progress, |e| {
                 e.category_cell_url(category_id, kind)
-                    .map_err(WorkerError::Api)
-            })
-            .map_err(|e| (Stage::Browse, e))?;
-        let url = self.reading_url(url);
-        let value = self
-            .session
-            .as_mut()
-            .unwrap()
-            .client
-            .get_json(url, http::HeaderMap::new())
-            .map_err(|e| self.api_failure(Stage::Browse, e))?;
+            })?
+        } else {
+            let session = self.session(progress)?;
+            let url = endpoint(session)
+                .and_then(|e| {
+                    e.category_cell_url(category_id, kind)
+                        .map_err(WorkerError::Api)
+                })
+                .map_err(|e| (Stage::Browse, e))?;
+            let url = self.reading_url(url);
+            self.session
+                .as_mut()
+                .unwrap()
+                .client
+                .get_json(url, http::HeaderMap::new())
+                .map_err(|e| self.api_failure(Stage::Browse, e))?
+        };
         crate::rankings::RankCell::parse(category_id, kind, value)
             .map_err(|e| (Stage::Browse, WorkerError::Api(e)))
     }
@@ -1085,6 +1280,9 @@ impl Backend for LiveBackend {
         progress(WorkerEvent::Progress {
             stage: Stage::Trends,
         });
+        if self.uses_protocol() {
+            return self.protocol_get(Stage::Trends, progress, |e| e.trends_url());
+        }
         let session = self.session(progress)?;
         let url = endpoint(session)
             .and_then(|e| e.trends_url().map_err(WorkerError::Api))
@@ -1114,6 +1312,11 @@ impl Backend for LiveBackend {
         progress(WorkerEvent::Progress {
             stage: Stage::Search,
         });
+        if self.uses_protocol() {
+            return self.protocol_get(Stage::Search, progress, |e| {
+                e.search_page_url(query, offset, search_id)
+            });
+        }
         let session = self.session(progress)?;
         let url = endpoint(session)
             .and_then(|e| {
@@ -1138,6 +1341,62 @@ impl Backend for LiveBackend {
         query: &BrowseQuery,
         progress: &dyn Fn(WorkerEvent),
     ) -> Outcome<BrowsePage> {
+        if self.uses_protocol() {
+            if query.category_id == 0 {
+                if let Some(page) = self.protocol_session(progress)?.all_browse.replay(query) {
+                    return Ok(page);
+                }
+                let requests = self
+                    .protocol_session(progress)?
+                    .all_browse
+                    .requests(query)
+                    .map_err(|e| (Stage::Browse, WorkerError::Api(e)))?;
+                let pages = collect_browse_pages(
+                    query,
+                    &requests,
+                    |request| self.browse(request, progress),
+                    progress,
+                )?;
+                return self
+                    .protocol_session(progress)?
+                    .all_browse
+                    .apply(query, pages)
+                    .map_err(|e| (Stage::Browse, WorkerError::Api(e)));
+            }
+            query
+                .validate()
+                .map_err(|e| (Stage::Browse, WorkerError::Api(e)))?;
+            progress(WorkerEvent::Progress {
+                stage: Stage::Browse,
+            });
+            let (path, business) =
+                self.protocol_target(Stage::Browse, progress, |e| e.browse_url(query))?;
+            let mut response = self
+                .protocol
+                .as_mut()
+                .unwrap()
+                .client
+                .get_data(&path, business.clone());
+            if matches!(
+                response,
+                Err(crate::novel_protocol::ProtocolError::Business(101116))
+            ) {
+                thread::sleep(std::time::Duration::from_millis(500));
+                response = self
+                    .protocol
+                    .as_mut()
+                    .unwrap()
+                    .client
+                    .get_data(&path, business);
+            }
+            let page: BrowsePage = match response {
+                Ok(page) => page,
+                Err(e) => return Err(self.protocol_failure(Stage::Browse, e)),
+            };
+            page.validate(query)
+                .map_err(|e| (Stage::Browse, WorkerError::Api(e)))?;
+            return Ok(page);
+        }
         if query.category_id == 0 {
             if let Some(page) = self.session(progress)?.all_browse.replay(query) {
                 return Ok(page);
@@ -1212,6 +1471,25 @@ impl Backend for LiveBackend {
         if !crate::identity::positive_id(id) {
             return Err((Stage::Detail, WorkerError::InvalidSelection));
         }
+        if self.uses_protocol() {
+            progress(WorkerEvent::Progress {
+                stage: Stage::Detail,
+            });
+            let detail: BookDetail =
+                self.protocol_get(Stage::Detail, progress, |e| e.book_detail_url(id))?;
+            if detail.book.book_id != id {
+                return Err((Stage::Detail, WorkerError::Api(ApiError::InvalidShape)));
+            }
+            progress(WorkerEvent::Progress {
+                stage: Stage::Catalog,
+            });
+            let catalog: CatalogPage =
+                self.protocol_get(Stage::Catalog, progress, |e| e.catalog_url(id, None))?;
+            if catalog.book.book_id != id {
+                return Err((Stage::Catalog, WorkerError::Api(ApiError::InvalidShape)));
+            }
+            return Ok((detail.book, catalog.chapters, detail.word_number));
+        }
         progress(WorkerEvent::Progress {
             stage: Stage::Detail,
         });
@@ -1264,7 +1542,7 @@ impl Backend for LiveBackend {
     ) -> Outcome<String> {
         // Keep the injected legacy transport used by offline tests; production chapter reads
         // use the pure Rust protocol and the existing decoder, without the old signer session.
-        if self.config.as_ref().is_ok_and(|config| config.origin.is_none()) {
+        if self.uses_protocol() {
             return self.load_protocol_chapter(book, item, progress);
         }
         use crate::api::ChapterResponse;
@@ -2255,11 +2533,7 @@ for line in sys.stdin:
                 ("/reading/bookapi/new_category/landing/v/", body.to_string())
             }).collect();
             let (origin, server) = server(responses);
-            let mut backend = LiveBackend {
-                config: Ok(runtime(temp.path(), origin)),
-                session: None,
-                registration_attempted: false,
-            };
+            let mut backend = LiveBackend::new(Ok(runtime(temp.path(), origin)));
             let result = backend.browse(
                 &BrowseQuery {
                     category_id: 6,
@@ -2306,11 +2580,7 @@ for line in sys.stdin:
                 "/reading/bookapi/new_category/cell/v/",
                 body.to_string(),
             )]);
-            let mut backend = LiveBackend {
-                config: Ok(runtime(temp.path(), origin)),
-                session: None,
-                registration_attempted: false,
-            };
+            let mut backend = LiveBackend::new(Ok(runtime(temp.path(), origin)));
             assert!(matches!(
                 backend.rank(0, RankKind::HighScore, &|_| {}),
                 Err((Stage::Browse, WorkerError::Api(ApiError::InvalidRequest)))
@@ -2362,11 +2632,7 @@ for line in sys.stdin:
         let mut response: serde_json::Value = serde_json::from_str(&chapter(42)).unwrap();
         response["data"]["text_type"] = 2.into();
         let (origin, server) = server(vec![("/reading/reader/full/v/", response.to_string())]);
-        let mut backend = LiveBackend {
-            config: Ok(runtime(temp.path(), origin)),
-            session: None,
-            registration_attempted: false,
-        };
+        let mut backend = LiveBackend::new(Ok(runtime(temp.path(), origin)));
         let result = backend.load_chapter("100", "10", &|_| {});
         drop(backend);
         server.join().unwrap();
@@ -2414,11 +2680,7 @@ for line in sys.stdin:
             ("/reading/crypt/registerkey", serde_json::json!({"code":0,"message":"ok","data":{"key":registered.legacy_key,"keyver":44}}).to_string()),
             ("/reading/reader/full/v/", chapter(43)),
         ]);
-        let mut backend = LiveBackend {
-            config: Ok(runtime(temp.path(), origin)),
-            session: None,
-            registration_attempted: false,
-        };
+        let mut backend = LiveBackend::new(Ok(runtime(temp.path(), origin)));
         assert_eq!(
             backend.load_chapter("100", "10", &|_| {}).unwrap(),
             "Readable 文字"
@@ -2565,11 +2827,7 @@ for line in sys.stdin:
         ]);
         let config = runtime(temp.path(), origin);
         let worker = WorkerHandle::spawn(
-            move || LiveBackend {
-                config: Ok(config),
-                session: None,
-                registration_attempted: false,
-            },
+            move || LiveBackend::new(Ok(config)),
             || {},
         );
         let mut app = crate::app::ReaderApp::new(worker);
@@ -2616,11 +2874,7 @@ for line in sys.stdin:
             ("/reading/bookapi/detail/v/", detail),
             ("/reading/bookapi/directory/all_items/v/", catalog("200")),
         ]);
-        let mut backend = LiveBackend {
-            config: Ok(runtime(temp.path(), origin)),
-            session: None,
-            registration_attempted: false,
-        };
+        let mut backend = LiveBackend::new(Ok(runtime(temp.path(), origin)));
         let (book, items) = backend.load_book("100", &|_| {}).unwrap();
         assert_eq!(book.book_id, "100");
         assert_eq!(
@@ -2649,11 +2903,7 @@ for line in sys.stdin:
             ),
             ("/reading/reader/full/v/", chapter(42)),
         ]);
-        let mut backend = LiveBackend {
-            config: Ok(runtime(temp.path(), origin)),
-            session: None,
-            registration_attempted: false,
-        };
+        let mut backend = LiveBackend::new(Ok(runtime(temp.path(), origin)));
         assert_eq!(
             backend.load_chapter("100", "10", &|_| {}).unwrap_err(),
             (
@@ -2741,11 +2991,7 @@ for line in sys.stdin:
             ("/reading/reader/full/v/", chapter(42)),
             ("/reading/reader/full/v/", challenge),
         ]);
-        let mut backend = LiveBackend {
-            config: Ok(runtime(temp.path(), origin)),
-            session: None,
-            registration_attempted: false,
-        };
+        let mut backend = LiveBackend::new(Ok(runtime(temp.path(), origin)));
         assert_eq!(
             backend.load_chapter("100", "10", &|_| {}).unwrap(),
             "Readable 文字"
@@ -2789,14 +3035,360 @@ for line in sys.stdin:
             ("/reading/crypt/registerkey",serde_json::json!({"code":0,"message":"ok","data":{"key":key,"keyver":42}}).to_string()),
             ("/reading/reader/full/v/",chapter(43)),
         ]);
-        let mut backend = LiveBackend {
-            config: Ok(runtime(temp.path(), origin)),
-            session: None,
-            registration_attempted: false,
-        };
+        let mut backend = LiveBackend::new(Ok(runtime(temp.path(), origin)));
         let result = backend.load_chapter("100", "10", &|_| {});
         drop(backend);
         server.join().unwrap();
         assert_eq!(result, Err((Stage::Key, WorkerError::KeyVersion)));
+    }
+
+    #[test]
+    fn live_backend_routes_all_production_operations_through_novel_protocol() {
+        use crate::novel_protocol::{
+            ProtocolError,
+            transport::{PreparedRequest, Transport, WireResponse},
+        };
+        use crate::rankings::RankKind;
+        use std::{collections::VecDeque, sync::Mutex};
+
+        struct ScriptedProtocolTransport {
+            calls: Mutex<Vec<PreparedRequest>>,
+            replies: Mutex<VecDeque<WireResponse>>,
+        }
+        impl Transport for ScriptedProtocolTransport {
+            fn execute(&self, request: PreparedRequest) -> Result<WireResponse, ProtocolError> {
+                request.validate()?;
+                let url = Url::parse(&request.url).unwrap();
+                let mut seen = std::collections::HashSet::new();
+                for (k, _) in url.query_pairs() {
+                    assert!(
+                        seen.insert(k.into_owned()),
+                        "duplicate query key in protocol request: {}",
+                        request.url
+                    );
+                }
+                self.calls.lock().unwrap().push(request);
+                Ok(self
+                    .replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("scripted protocol reply"))
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().canonicalize().unwrap().join("reader-data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let key_path = data_dir.join("wrapping.key");
+        std::fs::write(&key_path, [7u8; 16]).unwrap();
+        // Legacy HG_SIGNER_* keys in runtime.json must still parse cleanly and never spawn Java.
+        std::fs::write(
+            data_dir.join("runtime.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "HG_SIGNER_JAR": data_dir.join("missing-legacy-signer.jar"),
+                "HG_SIGNER_APK": data_dir.join("missing-legacy-reader.apk"),
+                "HG_WRAPPING_KEY_FILE": key_path,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let config = RuntimeConfig::from_sources(data_dir.clone(), |_| None).unwrap();
+        assert!(config.origin.is_none());
+
+        let wrapped_key = ciphertext(&[9; 16], [7; 16]);
+        let mut replies = VecDeque::from([
+            // 1. Guest device_register on first connect
+            WireResponse {
+                status: 200,
+                body: br#"{"device_id_str":"1234567890123456","install_id_str":"2234567890123456"}"#
+                    .to_vec(),
+                set_cookie: vec![
+                    "ttreq=SYNTHETIC_TICKET; Path=/".into(),
+                    "store-region=cn; Path=/".into(),
+                    "store-region-src=did; Path=/".into(),
+                ],
+            },
+            // 2. Rank cell GET
+            WireResponse {
+                status: 200,
+                body: serde_json::to_vec(&serde_json::json!({
+                    "code": 0,
+                    "data": {
+                        "rank_category_id": 7,
+                        "rank_algo_type": 115,
+                        "cell_data": {
+                            "algo_type": 115,
+                            "cell_name": "高分榜",
+                            "cell_abstract": "分类排名",
+                            "rank_list_book_num": 12,
+                            "atom_data": [
+                                {"book_data": {"book_id": "101", "book_name": "第一本", "author": "作者", "genre_type": "0"}}
+                            ]
+                        }
+                    }
+                }))
+                .unwrap(),
+                set_cookie: Vec::new(),
+            },
+            // 3. Trends GET (JSON array data!)
+            WireResponse {
+                status: 200,
+                body: r#"{"code":0,"data":[{"cell_name":"热搜榜","search_tag_data":[{"tag_title":"修仙传","tag_attached":"9.9万"}]}]}"#
+                    .as_bytes()
+                    .to_vec(),
+                set_cookie: Vec::new(),
+            },
+            // 4. Search GET
+            WireResponse {
+                status: 200,
+                body: r#"{"code":0,"data":{"search_result":[{"book_id":"100","book_name":"修仙传","author":"作者","genre_type":"0"}],"has_more":1,"search_id":"sid-1"}}"#
+                    .as_bytes()
+                    .to_vec(),
+                set_cookie: Vec::new(),
+            },
+            // 5. SearchMore GET
+            WireResponse {
+                status: 200,
+                body: r#"{"code":0,"data":{"search_result":[{"book_id":"101","book_name":"续集","author":"作者","genre_type":"0"}],"has_more":0,"search_id":"sid-2"}}"#
+                    .as_bytes()
+                    .to_vec(),
+                set_cookie: Vec::new(),
+            },
+            // 6-7. Single-category browse transient 101116 -> retry succeeds
+            WireResponse {
+                status: 200,
+                body: br#"{"code":101116,"message":"transient","data":null}"#.to_vec(),
+                set_cookie: Vec::new(),
+            },
+            WireResponse {
+                status: 200,
+                body: r#"{"code":0,"data":{"book_info":[{"book_id":"100","book_name":"书城书","author":"作者","genre_type":"0"}],"offset":16,"has_more":false}}"#
+                    .as_bytes()
+                    .to_vec(),
+                set_cookie: Vec::new(),
+            },
+        ]);
+        // 8.. AllBrowse (category_id == 0) page 1 + page 2 continuation (then replayed from cache)
+        let all_requests = crate::bookstore::AllBrowse::default()
+            .requests(&BrowseQuery::default())
+            .unwrap();
+        for (idx, req) in all_requests.iter().enumerate() {
+            replies.push_back(WireResponse {
+                status: 200,
+                body: serde_json::to_vec(&serde_json::json!({
+                    "code": 0,
+                    "data": {
+                        "book_info": [{"book_id": req.category_id.to_string(), "book_name": "全部分类书", "author": "作者", "genre_type": "0"}],
+                        "offset": 8,
+                        "has_more": idx == 0
+                    }
+                }))
+                .unwrap(),
+                set_cookie: Vec::new(),
+            });
+        }
+        // Page 2 continuation has only category 0's active category (all_requests[0])
+        replies.push_back(WireResponse {
+            status: 200,
+            body: serde_json::to_vec(&serde_json::json!({
+                "code": 0,
+                "data": {
+                    "book_info": [{"book_id": "999", "book_name": "续页书", "author": "作者", "genre_type": "0"}],
+                    "offset": 16,
+                    "has_more": false
+                }
+            }))
+            .unwrap(),
+            set_cookie: Vec::new(),
+        });
+        // Book detail + catalog (with word_number)
+        replies.extend([
+            WireResponse {
+                status: 200,
+                body: r#"{"code":0,"data":{"book_id":"100","book_name":"修仙传","author":"作者","word_number":"320000"}}"#
+                    .as_bytes()
+                    .to_vec(),
+                set_cookie: Vec::new(),
+            },
+            WireResponse {
+                status: 200,
+                body: r#"{"code":0,"data":{"book_info":{"book_id":"100","book_name":"修仙传","author":"作者"},"item_data_list":[{"item_id":"10","title":"第一章"},{"item_id":"11","title":"第二章"}]}}"#
+                    .as_bytes()
+                    .to_vec(),
+                set_cookie: Vec::new(),
+            },
+            // Chapter 10: challenge -> registerkey -> decrypted chapter
+            WireResponse {
+                status: 200,
+                body: br#"{"code":0,"data":{"crypt_status":2,"compress_status":0,"text_type":1,"content":"blocked"}}"#
+                    .to_vec(),
+                set_cookie: Vec::new(),
+            },
+            WireResponse {
+                status: 200,
+                body: serde_json::to_vec(&serde_json::json!({
+                    "code": 0,
+                    "data": {"key": wrapped_key, "keyver": 42}
+                }))
+                .unwrap(),
+                set_cookie: Vec::new(),
+            },
+            WireResponse {
+                status: 200,
+                body: chapter(42).into_bytes(),
+                set_cookie: Vec::new(),
+            },
+            // Chapter 11: reuses persistent session & registered key without re-registering!
+            WireResponse {
+                status: 200,
+                body: chapter(42).into_bytes(),
+                set_cookie: Vec::new(),
+            },
+            // Reconnect after PendingRegistration reset -> Trends GET
+            WireResponse {
+                status: 200,
+                body: r#"{"code":0,"data":[{"cell_name":"热搜榜","search_tag_data":[{"tag_title":"重连成功","tag_attached":"1.0万"}]}]}"#
+                    .as_bytes()
+                    .to_vec(),
+                set_cookie: Vec::new(),
+            },
+        ]);
+
+        let transport = Arc::new(ScriptedProtocolTransport {
+            calls: Mutex::new(Vec::new()),
+            replies: Mutex::new(replies),
+        });
+        let transport_dyn: Arc<dyn Transport> = transport.clone();
+        let mut backend = LiveBackend::with_protocol_transport(config, transport_dyn);
+
+        assert!(matches!(
+            backend.rank(0, RankKind::HighScore, &|_| {}),
+            Err((Stage::Browse, WorkerError::Api(ApiError::InvalidRequest)))
+        ));
+        let stages = Mutex::new(Vec::new());
+        let record_stage = |event: WorkerEvent| {
+            if let WorkerEvent::Progress { stage } = event {
+                stages.lock().unwrap().push(stage);
+            }
+        };
+        let rank = match backend.rank(7, RankKind::HighScore, &record_stage) {
+            Ok(cell) => cell,
+            Err((stage, err)) => panic!("pure-Rust rank failed at {stage:?}: {err:?}"),
+        };
+        assert_eq!(rank.title, "高分榜");
+        assert_eq!(rank.books[0].book.book_id, "101");
+        assert_eq!(
+            *stages.lock().unwrap(),
+            vec![Stage::Browse, Stage::Identity],
+            "first connect must emit Stage::Identity"
+        );
+
+        stages.lock().unwrap().clear();
+        let trends = backend.trends(&record_stage).expect("pure-Rust trends");
+        assert_eq!(trends[0].title, "热搜榜");
+        assert_eq!(
+            *stages.lock().unwrap(),
+            vec![Stage::Trends],
+            "subsequent requests reuse persistent protocol session without re-emitting Identity"
+        );
+
+        let search_page = backend.search("修仙", &|_| {}).expect("pure-Rust search");
+        assert_eq!(search_page.books[0].book.book_id, "100");
+        assert_eq!(search_page.search_id, "sid-1");
+        let more_page = backend
+            .search_more("修仙", 1, "sid-1", &|_| {})
+            .expect("pure-Rust search_more");
+        assert_eq!(more_page.books[0].book.book_id, "101");
+
+        let single_browse = backend
+            .browse(
+                &BrowseQuery {
+                    category_id: 6,
+                    offset: 8,
+                    ..Default::default()
+                },
+                &|_| {},
+            )
+            .expect("single-category browse after 101116 retry");
+        assert_eq!(single_browse.offset, 16);
+
+        let partials = Mutex::new(0usize);
+        let all_query = BrowseQuery::default();
+        let all_page = backend
+            .browse(&all_query, &|event| {
+                if matches!(event, WorkerEvent::BrowsePartial { .. }) {
+                    *partials.lock().unwrap() += 1;
+                }
+            })
+            .expect("AllBrowse progressive");
+        assert_eq!(*partials.lock().unwrap(), all_requests.len());
+        let next_all_query = BrowseQuery {
+            offset: all_page.offset,
+            ..all_query
+        };
+        let next_all_page = backend
+            .browse(&next_all_query, &|_| {})
+            .expect("AllBrowse continuation");
+        let calls_before_replay = transport.calls.lock().unwrap().len();
+        let replayed = backend
+            .browse(&next_all_query, &|_| {})
+            .expect("AllBrowse replay");
+        assert_eq!(replayed.books.len(), next_all_page.books.len());
+        assert_eq!(
+            transport.calls.lock().unwrap().len(),
+            calls_before_replay,
+            "AllBrowse replay must not issue network requests"
+        );
+
+        assert_eq!(
+            backend.load_book_with_metadata("0", &|_| {}).unwrap_err(),
+            (Stage::Detail, WorkerError::InvalidSelection)
+        );
+        let (book, chapters, word_number) = backend
+            .load_book_with_metadata("100", &|_| {})
+            .expect("pure-Rust detail + catalog + word_number");
+        assert_eq!(book.book_id, "100");
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(word_number.as_deref(), Some("320000"));
+
+        assert_eq!(
+            backend.load_chapter("100", "10", &|_| {}).expect("chapter 10"),
+            "Readable 文字"
+        );
+        assert_eq!(
+            backend.load_chapter("100", "11", &|_| {}).expect("chapter 11"),
+            "Readable 文字"
+        );
+        let register_count = transport
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|req| req.url.contains("/service/2/device_register/"))
+            .count();
+        assert_eq!(register_count, 1, "must reuse persistent NovelClient across chapters");
+
+        // Corrupting profile with a pending marker must reset self.protocol = None so recovery reconnects cleanly.
+        let protocol_dir = temp.path().canonicalize().unwrap().join("reader-data-novel-protocol");
+        assert!(protocol_dir.is_dir());
+        let profile_path = protocol_dir.join("novel-profile.json");
+        let saved_profile = std::fs::read(&profile_path).unwrap();
+        let mut pending_json: serde_json::Value = serde_json::from_slice(&saved_profile).unwrap();
+        pending_json["pending"] = serde_json::json!("ContentKey");
+        std::fs::write(&profile_path, serde_json::to_vec(&pending_json).unwrap()).unwrap();
+        assert!(matches!(
+            backend.trends(&|_| {}),
+            Err((Stage::Trends, WorkerError::Novel(ProtocolError::PendingRegistration)))
+        ));
+        std::fs::write(&profile_path, &saved_profile).unwrap();
+        stages.lock().unwrap().clear();
+        let recovered = match backend.trends(&record_stage) {
+            Ok(cells) => cells,
+            Err((stage, err)) => panic!("reconnects after protocol session reset failed at {stage:?}: {err:?}"),
+        };
+        assert_eq!(recovered[0].entries[0].keyword, "重连成功");
+        assert_eq!(*stages.lock().unwrap(), vec![Stage::Trends, Stage::Identity]);
+        assert!(transport.replies.lock().unwrap().is_empty());
     }
 }
