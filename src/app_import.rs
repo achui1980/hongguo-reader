@@ -66,7 +66,11 @@ impl ReaderApp {
                         let id = entry.book.book_id.clone();
                         let title = self.library.books.iter().find(|saved| saved.book.book_id == id)
                             .map_or_else(|| entry.book.title.clone(), |saved| saved.book.title.clone());
-                        self.library.register_local(entry.book, entry.format);
+                        self.library.register_local_with_words(
+                            entry.book,
+                            entry.format,
+                            Some(entry.word_count.to_string()),
+                        );
                         let error = if !self.library.books.iter().any(|saved| saved.book.book_id == id && saved.origin == (BookOrigin::Local { format: entry.format })) {
                             Some("无法登记本地书籍，请重试")
                         } else if self.library.save().is_err() {

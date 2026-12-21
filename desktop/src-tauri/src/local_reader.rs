@@ -431,6 +431,34 @@ mod tests {
         );
         assert!(err.contains("line") && err.contains("column"), "got: {err}");
     }
+
+    #[test]
+    fn shelf_exposes_saved_or_lazy_local_word_count_without_writing_library_json() {
+        let (directory, id) = fixture();
+        let path = directory.path().join("library.json");
+        let original = std::fs::read(&path).unwrap();
+
+        let reader = PreviewLibrary::open(Some(directory.path()), &[]).unwrap();
+        let shelf = reader.shelf().unwrap();
+        let entry = shelf.books.iter().find(|b| b.id == id).unwrap();
+        assert_eq!(entry.words.as_deref(), Some("7"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        let mut raw: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        raw["books"][0]["word_number"] = serde_json::json!("1234");
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert_eq!(
+            reader.shelf().unwrap().books[0].words.as_deref(),
+            Some("1234")
+        );
+
+        raw["books"][0]["word_number"] = serde_json::json!("invalid");
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert_eq!(
+            reader.shelf().unwrap().books[0].words.as_deref(),
+            Some("7")
+        );
+    }
 }
 use hongguo_reader_demo::{
     library::{BookOrigin, Library, ReadingPosition, Settings},
@@ -790,11 +818,31 @@ impl PreviewLibrary {
             .books
             .into_iter()
             .map(|saved| {
-                let words = if matches!(saved.origin, BookOrigin::Hongguo) {
-                    saved.word_number.as_deref().and_then(hongguo_reader_demo::library::valid_word_number)
-                        .or_else(|| saved.listing.as_ref().and_then(|item| hongguo_reader_demo::library::valid_word_number(&item.word_number)))
+                let words = match saved.origin {
+                    BookOrigin::Hongguo => saved
+                        .word_number
+                        .as_deref()
+                        .and_then(hongguo_reader_demo::library::valid_word_number)
+                        .or_else(|| {
+                            saved.listing.as_ref().and_then(|item| {
+                                hongguo_reader_demo::library::valid_word_number(&item.word_number)
+                            })
+                        })
+                        .map(str::to_owned),
+                    BookOrigin::Local { format } => saved
+                        .word_number
+                        .as_deref()
+                        .and_then(hongguo_reader_demo::library::valid_word_number)
                         .map(str::to_owned)
-                } else { None };
+                        .or_else(|| {
+                            self.root
+                                .as_deref()
+                                .and_then(|root| {
+                                    open_local_book(root, &saved.book.book_id, format).ok()
+                                })
+                                .map(|parsed| parsed.word_count().to_string())
+                        }),
+                };
                 let id = saved.book.book_id;
                 let group = book_groups.get(&id).cloned();
                 ShelfBook {

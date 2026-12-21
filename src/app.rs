@@ -622,7 +622,12 @@ mod local_reader_tests {
         let (tx, requests) = std::sync::mpsc::sync_channel(4);
         let (_events, rx) = std::sync::mpsc::channel();
         let mut app = ReaderApp::new(WorkerHandle::from_channels(tx, rx));
-        app.library.register_local(entry.book.clone(), entry.format);
+        app.library.register_local_with_words(
+            entry.book.clone(),
+            entry.format,
+            Some(entry.word_count.to_string()),
+        );
+        assert_eq!(app.library.books[0].word_number.as_deref(), Some("2"));
         app.library.books[0].position = Some(crate::library::ReadingPosition {
             item_id: parsed.chapters[0].item_id.clone(),
             chapter_title: "第一章 起".into(),
