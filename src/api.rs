@@ -670,18 +670,24 @@ impl EndpointBuilder {
         query.validate()?;
         let category_id = query.category_id.to_string();
         let offset = query.offset.to_string();
+        let book_status = query.effective_book_status().to_string();
+        let sort_by = query.effective_sort_by().to_string();
         let sub_category_id = query.sub_category_id.to_string();
+        let word_type = query.word_type.to_string();
         let mut params = vec![
-                ("category_id", category_id.as_str()),
-                ("genre_type", "0"),
-                ("query_gender", "1"),
-                ("limit", "8"),
-                ("offset", offset.as_str()),
-                ("book_status", if query.completed { "0" } else { "2" }),
-                ("sort_by", if query.hot { "24" } else { "0" }),
-            ];
+            ("category_id", category_id.as_str()),
+            ("genre_type", "0"),
+            ("query_gender", "1"),
+            ("limit", "8"),
+            ("offset", offset.as_str()),
+            ("book_status", book_status.as_str()),
+            ("sort_by", sort_by.as_str()),
+        ];
         if query.sub_category_id != 0 {
             params.push(("sub_category_id", sub_category_id.as_str()));
+        }
+        if query.word_type != 0 {
+            params.push(("word_type", word_type.as_str()));
         }
         self.url("/reading/bookapi/new_category/landing/v/", &params)
     }

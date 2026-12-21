@@ -67,6 +67,7 @@ fn bookstore_endpoint_uses_verified_parameters() {
         completed: true,
         hot: true,
         offset: 8,
+        ..Default::default()
     };
     let url = EndpointBuilder::new("123", "456", 100)
         .unwrap()
@@ -220,4 +221,101 @@ fn lost_aggregate_continuation_can_be_replayed_without_skipping_the_committed_pa
         all.replay(&first).is_none(),
         "a first-page request must refresh rather than replay"
     );
+}
+
+#[test]
+fn browse_query_validates_and_encodes_status_sort_and_word_count_filters_compatibly() {
+    let default_query = BrowseQuery {
+        category_id: 6,
+        ..Default::default()
+    };
+    assert_eq!(default_query.book_status, None);
+    assert_eq!(default_query.sort_by, None);
+    assert_eq!(default_query.word_type, 0);
+    assert_eq!(default_query.effective_book_status(), 2);
+    assert_eq!(default_query.effective_sort_by(), 24);
+
+    let endpoint = EndpointBuilder::new("123", "456", 100).unwrap();
+    let default_url = endpoint.browse_url(&default_query).unwrap();
+    let default_pairs: std::collections::BTreeMap<_, _> = default_url.query_pairs().collect();
+    assert_eq!(default_pairs.get("book_status").map(|v| v.as_ref()), Some("2"));
+    assert_eq!(default_pairs.get("sort_by").map(|v| v.as_ref()), Some("24"));
+    assert!(!default_pairs.contains_key("word_type"));
+
+    for status in [0u8, 1, 2, 3] {
+        assert!(BrowseQuery { category_id: 6, book_status: Some(status), ..Default::default() }.validate().is_ok());
+    }
+    for bad_status in [4u8, 9, 255] {
+        let bad = BrowseQuery { category_id: 6, book_status: Some(bad_status), ..Default::default() };
+        assert!(bad.validate().is_err());
+        assert!(endpoint.browse_url(&bad).is_err());
+    }
+
+    for sort in [0u8, 12, 24, 76] {
+        assert!(BrowseQuery { category_id: 6, sort_by: Some(sort), ..Default::default() }.validate().is_ok());
+    }
+    for bad_sort in [1u8, 2, 99, 255] {
+        let bad = BrowseQuery { category_id: 6, sort_by: Some(bad_sort), ..Default::default() };
+        assert!(bad.validate().is_err());
+        assert!(endpoint.browse_url(&bad).is_err());
+    }
+
+    for words in [0u8, 1, 2, 3] {
+        assert!(BrowseQuery { category_id: 6, word_type: words, ..Default::default() }.validate().is_ok());
+    }
+    for bad_words in [4u8, 10, 255] {
+        let bad = BrowseQuery { category_id: 6, word_type: bad_words, ..Default::default() };
+        assert!(bad.validate().is_err());
+        assert!(endpoint.browse_url(&bad).is_err());
+    }
+
+    let rich = BrowseQuery {
+        category_id: 10,
+        sub_category_id: 538,
+        completed: true,
+        hot: true,
+        book_status: Some(3),
+        sort_by: Some(76),
+        word_type: 2,
+        offset: 16,
+    };
+    assert_eq!(rich.effective_book_status(), 3);
+    assert_eq!(rich.effective_sort_by(), 76);
+    let url = endpoint.browse_url(&rich).unwrap();
+    let pairs: std::collections::BTreeMap<_, _> = url.query_pairs().collect();
+    assert_eq!(pairs.get("book_status").map(|v| v.as_ref()), Some("3"));
+    assert_eq!(pairs.get("sort_by").map(|v| v.as_ref()), Some("76"));
+    assert_eq!(pairs.get("word_type").map(|v| v.as_ref()), Some("2"));
+    assert_eq!(pairs.get("sub_category_id").map(|v| v.as_ref()), Some("538"));
+}
+
+#[test]
+fn aggregate_browse_isolates_continuations_across_status_sort_and_word_filters() {
+    let query = BrowseQuery {
+        category_id: 0,
+        completed: false,
+        hot: false,
+        book_status: Some(1),
+        sort_by: Some(76),
+        word_type: 2,
+        offset: 0,
+        ..Default::default()
+    };
+    let mut all = AllBrowse::default();
+    let requests = all.requests(&query).unwrap();
+    assert_eq!(requests.len(), 13);
+    assert!(requests.iter().all(|q| q.book_status == Some(1) && q.sort_by == Some(76) && q.word_type == 2));
+    let pages = requests.iter().map(|_| page(8, true, &["123"])).collect();
+    all.apply(&query, pages).unwrap();
+
+    let matching_next = BrowseQuery { offset: 1, ..query.clone() };
+    assert_eq!(all.requests(&matching_next).unwrap().len(), 13);
+
+    for mismatched in [
+        BrowseQuery { book_status: Some(3), ..matching_next.clone() },
+        BrowseQuery { sort_by: Some(12), ..matching_next.clone() },
+        BrowseQuery { word_type: 3, ..matching_next.clone() },
+    ] {
+        assert!(all.requests(&mismatched).is_err());
+    }
 }

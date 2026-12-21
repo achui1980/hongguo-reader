@@ -2,7 +2,7 @@ use super::*;
 use hongguo_reader_demo::bookstore::{BrowseQuery, CATEGORIES};
 use serde::Deserialize;
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DiscoveryQuery {
     category_id: u64,
@@ -11,6 +11,40 @@ pub struct DiscoveryQuery {
     completed: bool,
     hot: bool,
     offset: u64,
+    #[serde(default)]
+    book_status: Option<u8>,
+    #[serde(default)]
+    sort_by: Option<u8>,
+    #[serde(default)]
+    word_type: u8,
+}
+
+impl DiscoveryQuery {
+    pub fn into_browse(self) -> BrowseQuery {
+        BrowseQuery {
+            category_id: self.category_id,
+            sub_category_id: self.sub_category_id,
+            completed: self.completed,
+            hot: self.hot,
+            offset: self.offset,
+            book_status: self.book_status,
+            sort_by: self.sort_by,
+            word_type: self.word_type,
+        }
+    }
+
+    pub fn from_browse(query: &BrowseQuery) -> Self {
+        Self {
+            category_id: query.category_id,
+            sub_category_id: query.sub_category_id,
+            completed: query.effective_book_status() == 0,
+            hot: query.effective_sort_by() == 24,
+            offset: query.offset,
+            book_status: query.book_status,
+            sort_by: query.sort_by,
+            word_type: query.word_type,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -66,13 +100,7 @@ impl PreviewLibrary {
         input: DiscoveryQuery,
         progress: &dyn Fn(DiscoveryProgress) -> Result<(), String>,
     ) -> Result<DiscoveryPage, String> {
-        let query = BrowseQuery {
-            category_id: input.category_id,
-            sub_category_id: input.sub_category_id,
-            completed: input.completed,
-            hot: input.hot,
-            offset: input.offset,
-        };
+        let query = input.into_browse();
         query.validate().map_err(|_| "无效的书城分类")?;
         if query.offset >= 10_000 {
             return Err("已到达书城分页上限".into());
@@ -118,7 +146,7 @@ impl PreviewLibrary {
                         cards
                     };
                     progress(DiscoveryProgress {
-                        query: input.clone(),
+                        query: DiscoveryQuery::from_browse(&returned),
                         books: cards,
                         completed,
                         total,
@@ -151,7 +179,7 @@ impl PreviewLibrary {
             }
         }
         Ok(DiscoveryPage {
-            query: input,
+            query: DiscoveryQuery::from_browse(&returned),
             books,
             next_offset: page.offset,
             has_more: page.has_more && page.offset < 10_000,
@@ -246,6 +274,7 @@ mod tests {
                     completed: false,
                     hot: true,
                     offset: 0,
+                    ..Default::default()
                 },
                 &|snapshot| {
                     if first.get().is_none() && !snapshot.books.is_empty() {
@@ -438,6 +467,7 @@ mod tests {
                     completed: false,
                     hot: true,
                     offset: 0,
+                    ..Default::default()
                 },
                 &|progress| {
                     assert_eq!((progress.completed, progress.total), (1, 11));
@@ -475,6 +505,7 @@ mod tests {
             completed: true,
             hot: false,
             offset,
+            ..Default::default()
         }
     }
 
@@ -623,6 +654,85 @@ mod tests {
     }
 
     #[test]
+    fn discovery_query_roundtrips_and_validates_extended_filters_with_serde_defaults() {
+        let legacy: DiscoveryQuery = serde_json::from_value(json!({
+            "category_id": 10,
+            "completed": true,
+            "hot": false,
+            "offset": 0
+        }))
+        .unwrap();
+        assert_eq!(
+            (legacy.sub_category_id, legacy.book_status, legacy.sort_by, legacy.word_type),
+            (0, None, None, 0)
+        );
+        assert_eq!(DiscoveryQuery::from_browse(&legacy.clone().into_browse()), legacy);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (commands, requests) = mpsc::sync_channel::<WorkerRequest>(4);
+        let (results, events) = mpsc::sync_channel(4);
+        let server = thread::spawn(move || {
+            let request = requests.recv_timeout(Duration::from_secs(3)).unwrap();
+            let WorkerCommand::Browse { query } = request.command else {
+                panic!("expected browse")
+            };
+            assert_eq!(
+                (
+                    query.category_id,
+                    query.book_status,
+                    query.sort_by,
+                    query.word_type,
+                    query.effective_book_status(),
+                    query.effective_sort_by(),
+                ),
+                (10, Some(3), Some(12), 2, 3, 12)
+            );
+            results
+                .send(WorkerResult {
+                    generation: request.generation,
+                    event: WorkerEvent::BrowseLoaded {
+                        query,
+                        page: BrowsePage {
+                            books: vec![listing("100")],
+                            offset: 8,
+                            has_more: false,
+                            sub_categories: vec![],
+                        },
+                    },
+                })
+                .unwrap();
+        });
+        let library = PreviewLibrary::with_online_worker(
+            dir.path(),
+            WorkerHandle::from_channels(commands, events),
+        )
+        .unwrap();
+        for invalid in [
+            json!({ "category_id": 10, "completed": false, "hot": true, "offset": 0, "book_status": 9 }),
+            json!({ "category_id": 10, "completed": false, "hot": true, "offset": 0, "sort_by": 99 }),
+            json!({ "category_id": 10, "completed": false, "hot": true, "offset": 0, "word_type": 4 }),
+        ] {
+            let bad: DiscoveryQuery = serde_json::from_value(invalid).unwrap();
+            assert!(library.online_browse(bad).is_err());
+        }
+        let enriched: DiscoveryQuery = serde_json::from_value(json!({
+            "category_id": 10,
+            "sub_category_id": 538,
+            "completed": false,
+            "hot": false,
+            "offset": 0,
+            "book_status": 3,
+            "sort_by": 12,
+            "word_type": 2
+        }))
+        .unwrap();
+        let page = library.online_browse(enriched.clone()).unwrap();
+        assert_eq!(page.query, enriched);
+        drop(library);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn trends_preserve_group_and_keyword_order_heat_and_empty_response() {
         let dir = tempfile::tempdir().unwrap();
         let (commands, requests) = mpsc::sync_channel::<WorkerRequest>(4);
@@ -760,6 +870,7 @@ mod tests {
                 completed: false,
                 hot: true,
                 offset: 0,
+                ..Default::default()
             })
             .unwrap();
         assert!(!first.books.is_empty());
@@ -771,6 +882,7 @@ mod tests {
                     completed: false,
                     hot: true,
                     offset: first.next_offset,
+                    ..Default::default()
                 })
                 .unwrap();
             assert!(second.next_offset >= first.next_offset);

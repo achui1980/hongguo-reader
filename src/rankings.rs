@@ -7,15 +7,39 @@ use serde_json::Value;
 pub enum RankKind {
     HighScore,
     NewBook,
+    Completed,
+    Chase,
+    Read,
+    Popular,
+    Recommend,
+    DarkHorse,
+    HotComment,
 }
 
 impl RankKind {
-    pub const ALL: [Self; 2] = [Self::HighScore, Self::NewBook];
+    pub const ALL: [Self; 9] = [
+        Self::HighScore,
+        Self::NewBook,
+        Self::Completed,
+        Self::Chase,
+        Self::Read,
+        Self::Popular,
+        Self::Recommend,
+        Self::DarkHorse,
+        Self::HotComment,
+    ];
 
     pub const fn wire_value(self) -> u64 {
         match self {
             Self::HighScore => 115,
             Self::NewBook => 108,
+            Self::Completed => 100,
+            Self::Chase => 109,
+            Self::Read => 111,
+            Self::Popular => 146,
+            Self::Recommend => 101,
+            Self::DarkHorse => 102,
+            Self::HotComment => 110,
         }
     }
 
@@ -23,6 +47,13 @@ impl RankKind {
         match self {
             Self::HighScore => "高分榜",
             Self::NewBook => "新书榜",
+            Self::Completed => "完本榜",
+            Self::Chase => "追更榜",
+            Self::Read => "阅读榜",
+            Self::Popular => "人气榜",
+            Self::Recommend => "推荐榜",
+            Self::DarkHorse => "黑马榜",
+            Self::HotComment => "热评榜",
         }
     }
 }
@@ -37,7 +68,7 @@ pub struct RankCell {
 }
 
 impl RankCell {
-    /// Parse only the two observed novel ranking algorithms. Unknown media rows
+    /// Parse only the nine verified novel ranking algorithms. Unknown media rows
     /// are discarded individually so a mixed cell cannot erase valid novels.
     pub fn parse(category_id: u64, kind: RankKind, response: Value) -> Result<Self, ApiError> {
         if !CATEGORIES.iter().any(|(id, _)| *id == category_id) {

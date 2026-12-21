@@ -50,7 +50,46 @@ fn ranking_cell_parses_verified_metadata_and_filters_non_novels() {
 }
 
 #[test]
+fn all_nine_verified_novel_rank_kinds_map_to_expected_wire_values_and_labels() {
+    let expected = [
+        (RankKind::HighScore, 115, "高分榜"),
+        (RankKind::NewBook, 108, "新书榜"),
+        (RankKind::Completed, 100, "完本榜"),
+        (RankKind::Chase, 109, "追更榜"),
+        (RankKind::Read, 111, "阅读榜"),
+        (RankKind::Popular, 146, "人气榜"),
+        (RankKind::Recommend, 101, "推荐榜"),
+        (RankKind::DarkHorse, 102, "黑马榜"),
+        (RankKind::HotComment, 110, "热评榜"),
+    ];
+    assert_eq!(RankKind::ALL.len(), 9);
+    let endpoint = EndpointBuilder::new("1", "2", 100).unwrap();
+    for (actual, (expected_kind, wire, label)) in RankKind::ALL.into_iter().zip(expected) {
+        assert_eq!(actual, expected_kind);
+        assert_eq!(actual.wire_value(), wire);
+        assert_eq!(actual.label(), label);
+        assert!(![188, 200, 209].contains(&actual.wire_value()));
+
+        let url = endpoint.category_cell_url(7, actual).unwrap();
+        let query = url.query_pairs().collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(
+            query.get("rank_algo_type").map(|v| v.as_ref()),
+            Some(wire.to_string()).as_deref()
+        );
+        let parsed = RankCell::parse(7, actual, cell(wire, 7, vec![novel("101", "0"), novel("202", "160")])).unwrap();
+        assert_eq!(parsed.kind, actual);
+        assert_eq!(parsed.books.len(), 1);
+        assert_eq!(parsed.books[0].book.book_id, "101");
+    }
+
+    let empty = RankCell::parse(7, RankKind::HotComment, cell(110, 7, vec![novel("202", "160")])).unwrap();
+    assert!(empty.books.is_empty());
+    assert_eq!(empty.total, 30);
+}
+
+#[test]
 fn ranking_cell_rejects_mismatched_category_or_algorithm() {
     assert!(RankCell::parse(1, RankKind::HighScore, cell(115, 7, vec![novel("101", "0")])).is_err());
     assert!(RankCell::parse(7, RankKind::HighScore, cell(108, 7, vec![novel("101", "0")])).is_err());
+    assert!(RankCell::parse(7, RankKind::Completed, cell(188, 7, vec![novel("101", "0")])).is_err());
 }
