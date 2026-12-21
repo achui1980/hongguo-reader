@@ -1,10 +1,10 @@
 # Isolated implementation worktrees and per-plan SDD scratch
 .worktrees/
 .superpowers/
+.DS_Store
 
 # Rust build output
 /target/
-/sidecar/target/
 
 # Python probe bytecode
 __pycache__/

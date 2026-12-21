@@ -78,7 +78,7 @@ impl Voice {
 
 use std::time::{Duration, Instant};
 
-#[cfg(any(target_os = "macos", windows, all(test, unix)))]
+#[cfg(any(target_os = "macos", windows, test))]
 use std::{
     ffi::OsString,
     fs::File,
@@ -181,10 +181,10 @@ fn narration_chunks(text: &str, anchor: usize) -> Vec<NarrationChunk> {
         .collect()
 }
 
-#[cfg(any(target_os = "macos", windows, all(test, unix)))]
+#[cfg(any(target_os = "macos", windows, test))]
 const INSTALL_HINT: &str = "找不到朗读组件，请重新打开完整的栖读应用。开发版可设置 QIDU_EDGE_TTS 或运行 pipx install edge-tts。";
 
-#[cfg(any(target_os = "macos", windows, all(test, unix)))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn resolve_cli(
     override_path: Option<OsString>,
     executable: Option<&Path>,
@@ -221,7 +221,7 @@ fn resolve_cli(
     PathBuf::from(format!("edge-tts{suffix}"))
 }
 
-#[cfg(any(target_os = "macos", windows, all(test, unix)))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn synthesize(
     cli: &Path,
     text: &str,
@@ -236,7 +236,7 @@ fn synthesize(
 }
 
 /// A provider-reported NoAudioReceived can be retried with the original input.
-#[cfg(any(target_os = "macos", windows, all(test, unix)))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn synthesize_once(
     cli: &Path,
     text: &str,
@@ -1493,10 +1493,10 @@ fn play(_chunks: Vec<NarrationChunk>, _controls: &Arc<Controls>) -> PlaybackResu
     Err("此平台暂未接入朗读".into())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::{Controls, Voice, current_audio, synthesize};
-    use std::{io::Read, path::Path, thread};
+    use std::{path::Path, thread};
 
     #[test]
     fn narration_ranges_start_at_the_current_paragraph_and_keep_utf8_offsets() {
@@ -1545,38 +1545,48 @@ mod tests {
 
     #[test]
     fn macos_bundle_finds_its_resources_helper_without_an_installation() {
+        let suffix = std::env::consts::EXE_SUFFIX;
         let dir = tempfile::tempdir().unwrap();
         let contents = dir.path().join("栖读.app/Contents");
-        let helper = contents.join("Resources/read-aloud/qidu-edge-tts");
+        let helper = contents.join(format!("Resources/read-aloud/qidu-edge-tts{suffix}"));
         std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
         std::fs::File::create(&helper).unwrap();
-        let cli = super::resolve_cli(None, Some(&contents.join("MacOS/qidu")), None);
+        let cli = super::resolve_cli(
+            None,
+            Some(&contents.join(format!("MacOS/qidu{suffix}"))),
+            None,
+        );
         assert_eq!(cli, helper);
     }
 
     #[test]
     fn packaged_reader_finds_its_helper_without_an_installation() {
+        let suffix = std::env::consts::EXE_SUFFIX;
         let dir = tempfile::tempdir().unwrap();
-        let helper = dir.path().join("read-aloud/qidu-edge-tts");
+        let helper = dir.path().join(format!("read-aloud/qidu-edge-tts{suffix}"));
         std::fs::create_dir(helper.parent().unwrap()).unwrap();
         std::fs::write(&helper, "helper").unwrap();
-        let cli = super::resolve_cli(None, Some(&dir.path().join("qidu")), None);
+        let cli = super::resolve_cli(None, Some(&dir.path().join(format!("qidu{suffix}"))), None);
         assert_eq!(cli, helper);
     }
 
     #[test]
     fn tauri_resource_directory_finds_its_read_aloud_helper() {
+        let suffix = std::env::consts::EXE_SUFFIX;
         let dir = tempfile::tempdir().unwrap();
-        let helper = dir.path().join("resources/read-aloud/qidu-edge-tts");
+        let helper = dir
+            .path()
+            .join(format!("resources/read-aloud/qidu-edge-tts{suffix}"));
         std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
         std::fs::write(&helper, "helper").unwrap();
-        let cli = super::resolve_cli(None, Some(&dir.path().join("qidu")), None);
+        let cli = super::resolve_cli(None, Some(&dir.path().join(format!("qidu{suffix}"))), None);
         assert_eq!(cli, helper);
     }
 
+    #[cfg(unix)]
     #[test]
     fn provider_passes_utf8_text_through_stdin() {
-        use std::{fs, os::unix::fs::PermissionsExt};
+        use std::{fs, io::Read, os::unix::fs::PermissionsExt};
 
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("fake-edge-tts");
@@ -1592,9 +1602,10 @@ mod tests {
         assert_eq!(bytes, "你好，世界。".as_bytes());
     }
 
+    #[cfg(unix)]
     #[test]
     fn provider_retries_no_audio_with_the_same_text_and_voice() {
-        use std::{fs, os::unix::fs::PermissionsExt};
+        use std::{fs, io::Read, os::unix::fs::PermissionsExt};
 
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("fake-edge-tts");
@@ -1621,6 +1632,7 @@ cmp -s "$0.first" "$7"
         assert_eq!(bytes, text.as_bytes());
     }
 
+    #[cfg(unix)]
     #[test]
     fn provider_reports_persistent_no_audio_after_two_attempts() {
         use std::{fs, os::unix::fs::PermissionsExt};

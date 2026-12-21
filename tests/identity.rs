@@ -101,6 +101,7 @@ fn private_permissions_atomic_replacement_and_symlink_refusal() {
     assert!(IdentityStore::new(&path).is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn existing_public_directory_is_hardened_and_oversized_state_rejected() {
     use std::os::unix::fs::PermissionsExt;

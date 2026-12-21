@@ -11,9 +11,9 @@ npm --prefix desktop run tauri dev
 
 正常启动与旧版相同：自动读取 `HG_READER_DATA_DIR` 指定的目录，未指定时读取 `~/Library/Application Support/hongguo-reader-demo`，使用原有 `library.json`、`runtime.json`、身份、密钥及缓存。首次显示已有书架；打开「发现」即可使用旧版已配置好的红果书源。**不需要设置预览环境变量、复制书库或重新配置书源。** 请先关闭旧版或另一个新界面窗口，避免两个入口同时修改书库。
 
-发布包有两个版本：`bundled`（默认）内置精简 Java 21，用户无需安装 Java；`system` 不内置 Java，在线功能需要用户安装兼容的 Java（推荐 21，Windows 需配置 PATH）。两版均包含签名器 JAR，继续使用 Java/Unidbg 和原生签名库，并非纯 Rust 签名；本地阅读不需要 Java。应用与 `--legacy-egui` 回退入口共用包内的 `signer/` 资源；私有 APK、签名库、许可证及用户书库仍需单独配置，不进入公开安装包。显式签名器程序与 `HG_SIGNER_JAR` 配置继续保留。
+发布包为纯 Rust 在线协议与签名实现，无需 Java / JRE / Maven / Unidbg 侧车或外部 APK、原生签名库与许可证文件；应用与 `--legacy-egui` 回退入口均直接在 Rust 内完成设备注册、请求签名、书城/搜索/榜单/目录请求与正文解密。每次推送到 `main` 分支（或手动触发 Actions）都会自动构建 macOS、Windows、Linux 三个平台的独立归档包（`qidu-macos-arm64.zip`、`qidu-windows-x64.zip`、`qidu-linux-x86_64.tar.gz`），推送 `v*` 标签时自动发布到 GitHub Releases。
 
-开发模式或直接执行 `tauri build` 不会自动生成 Java 资源，仍需本机 Java。macOS 从 Finder 启动时不读取 shell 配置；没有包内运行时时，签名器依次检查 PATH 中实际 Java、`JAVA_HOME`、SDKMAN 当前 JDK，最后使用系统 Java 启动器。从仓库根目录分别使用 `python3 tools/package_macos.py --release --bundles app --java-runtime bundled` 和 `python3 tools/package_macos.py --release --bundles app --java-runtime system` 构建；两次使用相同的中间 `.app` 路径，构建另一版前须先复制或归档。两版构建机均需要 Java 21 JDK、Maven 及原有打包工具。
+本地打包仅需 Rust、Node.js、Python 3 及对应平台构建工具（macOS 与 Windows 打包内置朗读环境还需 `uv`），无需安装 JDK 或 Maven，也不再包含 `signer/` 目录或 `--java-runtime` 参数。可从仓库根目录执行 `python3 tools/package_macos.py --release --bundles app`、`python tools/package_windows.py --release` 或 `python3 tools/package_linux.py` 生成对应平台安装包。
 
 只有开发、自动化或并行验收需要独立测试目录时，才使用以下可选覆盖（目录必须已存在，不能指向在用目录）：
 
@@ -21,7 +21,7 @@ npm --prefix desktop run tauri dev
 QIDU_PREVIEW_LIBRARY_DIR="/绝对路径/预览书库副本" npm --prefix desktop run tauri dev
 ```
 
-测试副本需包含 `library.json`、`local-books/` 及所需的运行资源。如果副本的 `runtime.json` 含有签名脚本、证书、包装资源等绝对文件路径，需要将**所有引用的私有资源**复制到副本并相应调整路径，不能只复制 `keys/` 和 `signer/`。保持私有权限，不覆盖已有副本的进度，不把运行配置或密钥提交到 Git。这是开发隔离要求，不是正常用户的启动步骤。
+测试副本需包含 `library.json`、`local-books/` 及所需的本地身份/密钥状态。如果副本的 `runtime.json` 配置了自定义 CA 证书（`HG_CA_CERT`）等绝对文件路径，需要将引用的私有文件一并复制到副本并相应调整路径。保持私有权限，不覆盖已有副本的进度，不把运行配置或密钥提交到 Git。这是开发隔离要求，不是正常用户的启动步骤。
 
 打开「发现」可在「书城」「热搜」「排行榜」「小说搜索」之间切换：书城支持分类、完结筛选、热门/最新排序与分页；「全部」是旧版沿用的本地分类交错聚合，并非全站排行榜。热搜保留服务端分组、顺序及热度，支持刷新，点击关键词执行普通搜索。排行榜接入已有分类高分榜、新书榜接口，按返回的小说顺序展示，区分标称条目数与实际展示小说数，不提供未经验证的全站榜或翻页。分页失败保留列表并重试原页；返回详情来源页、切换入口或返回发现时保留列表上下文及滚动位置。全部分类需要逐类请求，较慢时可选择具体分类。
 

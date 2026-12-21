@@ -3,9 +3,11 @@
 The default desktop release is the Tauri 2 reader in `desktop/`; it reuses the
 existing library and runtime data. The previous Rust `eframe/egui` reader is
 packaged as a rollback helper and can be launched from the Tauri executable
-with `--legacy-egui`. Both interfaces use the persistent local Java/Unidbg
-MetaSec signer. HTTP, identity/key storage and decoding run on a background
-worker. Chapters are displayed as inert text, not an embedded browser.
+with `--legacy-egui`. Both interfaces run guest registration, online request
+signing, catalog/search/ranking queries, and chapter decryption natively in
+pure Rust without any Java, JRE, Maven, or Unidbg sidecar. HTTP, identity/key
+storage and decoding run on a background worker. Chapters are displayed as
+inert text, not an embedded browser.
 
 **Native 栖读:** 都市 / 悬疑 / 古风世情 / 古代言情 / 玄幻 / 奇幻 / 仙侠 / 武侠 / 传统玄幻 / 奇幻仙侠 / 东方玄幻 / 异世大陆 / 西方奇幻 categories, completed-only and
 popular-first filters, server-cursor “加载更多”, book descriptions/catalogs and
@@ -61,7 +63,7 @@ find, chapter progress, F11 focus mode and Escape to leave focus. The bookshelf'
 **备份与恢复** panel exports/imports library metadata, positions, bookmarks and settings
 using the entered file path. Imports require confirmation and validation. Each save
 keeps up to five previous library files under `backups/`; these files can also be
-restored through the panel. Backups contain neither chapter bodies nor signer assets.
+restored through the panel. Backups contain neither chapter bodies nor local device/key state.
 
 **Read aloud (macOS and Windows):** Open a chapter and click **听书**. The packaged
 app includes the [Edge TTS](https://github.com/rany2/edge-tts) runtime; no separate
@@ -120,100 +122,52 @@ tested books, not universal compatibility. See [acceptance](docs/evidence/task-8
 
 ## Prerequisites and build
 
-- macOS ARM64 and a working desktop session. Verified with Rust 1.99.1 and
-  Corretto JDK 21.0.8. Cargo uses edition 2024; Java source targets release 8.
-- Maven and a JDK (`java` on `PATH`; set `JAVA_HOME` and prepend
-  `$JAVA_HOME/bin` to select a runtime). No Android emulator or adb is needed.
-- Matching **Hongguo 7.4.3.32 ARM64** APK, `libmetasec_ml.so`, extracted
-  `s4-constant.bin`, `signing-prefix.bin`, and license in an external directory.
-  These private assets are not distributed by this repository.
-- An externally supplied 16-byte **raw** wrapping-key file matching the key
-  registration protocol. Hex text is not accepted.
-- HTTPS access to `reading.snssdk.com` and the device-registration host
-  `log.snssdk.com` for a genuinely new installation. Trust verification stays on;
-  an enterprise interception CA may require `HG_CA_CERT`. Build downloads need
-  access to Cargo/Maven repositories independently of runtime networking.
+- Rust (Cargo edition 2024) for the core reader crate and `--legacy-egui`
+  fallback binary.
+- Node.js 22.12+, Python 3.12+, and the platform dependencies documented in the
+  [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/) for the
+  default Tauri desktop app (`uv` on macOS and Windows when packaging the
+  bundled `edge-tts` read-aloud helper).
+- No Java, JRE, Maven, Unidbg sidecar, Android emulator, or external APK /
+  `libmetasec_ml.so` / license files are required.
+- HTTPS access to `reading.snssdk.com` and the guest device-registration host
+  `log.snssdk.com` for online browsing and chapter fetches. TLS verification
+  stays enabled; an enterprise interception CA may be configured via
+  `HG_CA_CERT`.
 
-Run from the repository root (commands use the local RTK wrapper):
+Build from the repository root (commands shown with the optional `rtk` wrapper):
 
 ```sh
-rtk mvn -f sidecar/pom.xml -B clean package
 rtk cargo build --locked --bin hongguo-reader-demo
+npm --prefix desktop ci
+npm --prefix desktop run build
 ```
-
-The runnable files are `target/debug/hongguo-reader-demo` and
-`sidecar/target/signer-sidecar-0.1.0.jar`. The Java jar includes Unidbg runtime
-dependencies, but no application APK, MetaSec library, license or user state.
-Normal Maven packaging initially failed here because Central's TLS handshake
-failed and cached artifacts had a different repository origin. The verified
-local-cache build was:
-
-```sh
-rtk mvn -o -s /var/folders/ty/lylqjp495yz68yv3l69vn5n00000gn/T/opencode/hongguo-task3-maven-settings.xml -f sidecar/pom.xml -B clean package
-```
-
-That external settings file is environment-specific; it enables the repository
-ID of this machine's already-cached dependencies. On other machines use normal
-Maven settings with working trust/network access. Do not disable TLS validation.
 
 ## Runtime configuration
 
-Export these variables in your shell or an external mode-0600 configuration file.
-All asset/data paths should be absolute. `HG_READER_DATA_DIR` is created privately
-by the application; its path must not traverse symlinks. Startup opens the local
-bookshelf; entering the bookstore requests its initial page. Stable local `runtime.json` configuration is
-also supported; see [runtime setup](docs/reader-runtime.md).
+All online signing and device/key state management run in pure Rust inside the
+application data directory. `HG_READER_DATA_DIR` is created privately by the
+application; its path must not traverse symlinks. Startup opens the local
+bookshelf without network traffic; entering **发现** initializes online requests
+lazily. Local `runtime.json` configuration in the data directory is also
+supported; see [runtime setup](docs/reader-runtime.md).
 
 | Variable | Value |
 | --- | --- |
-| `HG_SIGNER_APK` | Path to the local matching APK |
-| `HG_SIGNER_LIBRARY` | Path to matching ARM64 `libmetasec_ml.so` |
-| `HG_SIGNER_S4_CONSTANT` | Path to extracted `s4-constant.bin` |
-| `HG_SIGNER_PREFIX_CONSTANT` | Path to extracted `signing-prefix.bin` |
-| `HG_SIGNER_LICENSE` | Path to the UTF-8 MetaSec license file |
-| `HG_WRAPPING_KEY_FILE` | Path to exactly 16 raw wrapping-key bytes |
-| `HG_SIGNER_JAR` | Built jar; default `sidecar/target/signer-sidecar-0.1.0.jar` relative to the launch directory |
 | `HG_READER_DATA_DIR` | Private data root; default `$HOME/Library/Application Support/hongguo-reader-demo` |
-| `HG_CA_CERT` | Optional additional trusted PEM CA file, at most 1 MiB |
+| `HG_CA_CERT` | Optional additional trusted PEM CA file, at most 1 MiB (`HG_NOVEL_CA_CERT` is also accepted) |
+| `QIDU_EDGE_TTS` | Optional path to a compatible `edge-tts` executable for unpackaged development runs |
 
 ```sh
-# After exporting your external configuration, from the repository root:
+# Run the default Tauri desktop app in development:
+npm --prefix desktop run tauri dev
+# Or run the standalone legacy egui binary:
 rtk cargo run --locked --bin hongguo-reader-demo
-# Or run the already-built binary:
-rtk proxy ./target/debug/hongguo-reader-demo
 ```
-
-### Historical 2026-11-07 acceptance paths
-
-The temporary paths below are historical and are no longer the current local
-setup. This machine now uses private assets and `runtime.json` under
-`~/Library/Application Support/hongguo-reader-demo`; the rebuilt binary reads
-that configuration directly.
-
-The external asset root is
-`/var/folders/ty/lylqjp495yz68yv3l69vn5n00000gn/T/opencode/hongguo-novel`:
-library/constants live in its `m0/`, license is `metasec-license.txt`, additional
-CA is `temporary-zscaler-root.pem`. APK:
-`/Users/portz/Downloads/hongguo-7-4-3-32.apk`.
-
-Acceptance reused the existing data root
-`/var/folders/ty/lylqjp495yz68yv3l69vn5n00000gn/T/opencode/task7-window/private-data`.
-Do not point this run at a fresh default directory: that would create an
-unnecessary device registration. The external ready-to-run launcher is
-`/var/folders/ty/lylqjp495yz68yv3l69vn5n00000gn/T/opencode/task8-window/launch.py`.
-It supplies those paths and a protected external wrapping file, invokes the normal
-desktop binary, and suppresses diagnostic streams. Run it with:
-
-```sh
-rtk proxy python3 /var/folders/ty/lylqjp495yz68yv3l69vn5n00000gn/T/opencode/task8-window/launch.py
-```
-
-These `/var/folders` resources are temporary local assets, not a portable bundle;
-move/provision them privately and update configuration for long-term use.
 
 ## Read and recover
 
-1. Open **我的书架**, **搜索**, or one of the five verified bookstore categories;
+1. Open **我的书架**, **搜索**, or one of the verified bookstore categories;
    optionally select **只看完结 / 热门优先**, and
    open a book. Use the bookshelf's **继续阅读** to resume a saved position.
 2. Click a catalog chapter. In the reader, **目录** opens the sidebar at the
@@ -221,23 +175,22 @@ move/provision them privately and update configuration for long-term use.
    the first chapter; **Next** is disabled at the last.
 3. Fixed stage/error messages distinguish selection, signing, HTTP timeout,
    business code, corrupt storage and decoding failures. **Retry** repeats the
-   failed read with fresh signing; it restarts a failed signer when appropriate.
+   failed read with fresh pure-Rust signing.
 
-Identity and wrapped keys persist under the selected data directory. Book metadata,
+Device profile and registered key state persist under the selected data directory. Book metadata,
 favorites, chapter IDs, scroll position and reader settings persist in `library.json`;
-readable chapter text is never persisted. Use **继续阅读** after restarting.
+readable chapter text is never written into `library.json`. Use **继续阅读** after restarting.
 Left/right arrow keys switch chapters when no text field owns keyboard input;
 Escape closes an open catalog, exits focus mode, or returns to details.
 Optional next-chapter preload uses a
 single in-memory chapter cache and starts only when the worker is idle. An already
 started preload request cannot be interrupted and may delay a later foreground
-request until its configured deadline. The worker controls DID/IID and
-dedicated signer-state configuration; do not supply unrelated inherited identities.
+request until its configured deadline.
 
 Missing keys or the strictly validated registration challenge can cause **one**
 guarded key-registration attempt per worker lifetime. A successful registration
 is persisted before a refreshed GET; versions must match. No expiry interval is
-assumed. Durable `registration-pending.json` blocks replay after an uncertain
+assumed. A durable pending-registration marker blocks replay after an uncertain
 outcome. Stop the app and establish the remote outcome before operator recovery;
 Retry never deletes that marker. There is no destructive reset UI. Do not delete
 the identity directory to troubleshoot a network error.
@@ -245,38 +198,22 @@ the identity directory to troubleshoot a network error.
 ## Tauri release packages
 
 The platform scripts install the locked desktop dependencies, build the Tauri
-reader and bundle the legacy egui executable as a rollback helper. macOS and
-Windows also bundle the read-aloud runtime. Choose a Java package variant:
-
-| Variant | Java needed on the user's machine | Contents |
-| --- | --- | --- |
-| `bundled` (default) | No | Trimmed Java 21 runtime and signer JAR |
-| `system` | Yes, a compatible Java runtime (Java 21 recommended) | Signer JAR only |
-
-Both variants use Java/Unidbg and the original native signing library; neither is
-a pure-Rust signer. Local books do not require Java. For online reading, both
-variants require separately configured private APK, native library, license and
-other signing assets; these, runtime configuration and user data are not included.
-On Windows, put Java on `PATH` for the system variant. Building either variant
-requires a Java 21 JDK and Maven; `bundled` also uses `jdeps` and `jlink`.
-The macOS app is ad-hoc signed, not notarized.
+reader, and bundle the legacy egui executable (`qidu-legacy`) as a rollback
+helper. macOS and Windows also bundle the `edge-tts` read-aloud runtime.
+Online signing and requests run in pure Rust, so each OS produces a single
+self-contained package without any Java runtime or `signer/` sidecar. The macOS
+app is ad-hoc signed, not notarized.
 
 ```sh
-python3 tools/package_macos.py --release --java-runtime bundled
-python3 tools/package_macos.py --release --java-runtime system
-python tools/package_windows.py --release --java-runtime bundled
-python tools/package_windows.py --release --java-runtime system
-python3 tools/package_linux.py --java-runtime bundled
-python3 tools/package_linux.py --java-runtime system
+python3 tools/package_macos.py --release --bundles app
+python tools/package_windows.py --release
+python3 tools/package_linux.py
 ```
 
-The macOS script writes each build to the same intermediate `.app` path; copy or
-archive it before building the other variant.
-
-The macOS script requires [`uv`](https://docs.astral.sh/uv/) on `PATH`; Windows
-also requires `uv` and the Rust build tools. On Linux, launch the installed
-「栖读」 app from the desktop menu. To roll back, start the packaged executable
-with `--legacy-egui` (for example,
+The macOS and Windows scripts require [`uv`](https://docs.astral.sh/uv/) on
+`PATH` to stage the read-aloud helper, along with Rust, Node.js, and platform
+build tools. On Linux, launch the installed 「栖读」 app from the desktop menu.
+To roll back, start the packaged executable with `--legacy-egui` (for example,
 `"栖读.app/Contents/MacOS/qidu" --legacy-egui` on macOS, or `qidu.exe --legacy-egui`
 on Windows). The switch starts the bundled egui reader with the same data
 directory; omit it for the default Tauri interface.
@@ -286,20 +223,21 @@ When running an unpackaged development binary, install `edge-tts` with
 
 ## GitHub Actions packaging and releases
 
-After [Package Qidu](.github/workflows/package.yml) reaches the default branch,
-open **Actions → Package Qidu → Run workflow** to build test packages. The run
-page lists six downloadable artifacts, one per platform and variant. Each contains
-one archive (replace `{variant}` with `bundled` or `system`):
+[Package Qidu](.github/workflows/package.yml) runs automatically on every push
+to `main`, on `v*` version tags, and via manual **Actions → Package Qidu → Run
+workflow** dispatches. Each run builds, tests, and uploads one self-contained
+artifact per operating system (no Java or external sidecar needed):
 
 | Platform | Archive | How to start |
 | --- | --- | --- |
-| Windows x64 | `qidu-windows-x64-{variant}.zip` | Extract and run the included Tauri setup installer. |
-| macOS Apple Silicon | `qidu-macos-arm64-{variant}.zip` | Extract and open `栖读.app`. The app is ad-hoc signed, not notarized. |
-| Linux x86_64 | `qidu-linux-x86_64-{variant}.tar.gz` | Extract and install the included `.deb` package. Ubuntu 24.04 is the build baseline. |
+| Windows x64 | `qidu-windows-x64.zip` | Extract and run the included Tauri NSIS setup installer. |
+| macOS Apple Silicon | `qidu-macos-arm64.zip` | Extract and open `栖读.app`. The app is ad-hoc signed, not notarized. |
+| Linux x86_64 | `qidu-linux-x86_64.tar.gz` | Extract and install the included `.deb` package. Ubuntu 24.04 is the build baseline. |
 
 ### Opening the macOS app
 
-The macOS package is ad-hoc signed and has not been notarized by Apple. Depending
+After extracting `栖读.app` from `qidu-macos-arm64.zip`, note that the macOS
+package is ad-hoc signed and has not been notarized by Apple. Depending
 on how it was downloaded, macOS may block it on first launch. If you have
 verified that the app came from a trusted source, try opening it once, then use
 **System Settings → Privacy & Security → Open Anyway**. See [Apple's guidance on
@@ -319,11 +257,13 @@ Apple notarization avoid relying on this workaround.
 
 ### Publishing a release
 
-To publish a release, tag a commit containing the workflow and all of its build
-inputs, then push that tag (example: `git tag v0.3.0` and
-`git push origin v0.3.0`). GitHub Releases receives all six archives only after
-all six jobs pass. Manual runs only upload Actions artifacts. Private online
-reader assets and configuration are not included in any package.
+Pushes to `main` and manual workflow runs upload the three Actions build
+artifacts without creating a GitHub Release. To publish a GitHub Release, tag a
+commit and push the `v*` tag (for example, `git tag v0.3.0 && git push origin v0.3.0`).
+Once all three platform jobs succeed, the `release` job publishes
+`qidu-windows-x64.zip`, `qidu-macos-arm64.zip`, and `qidu-linux-x86_64.tar.gz`
+to GitHub Releases. User library state and local configuration are never
+bundled into release archives.
 
 For a local Linux release build on Ubuntu 24.04, install the Tauri WebKit,
 AppIndicator, GTK and build dependencies documented by the
@@ -333,28 +273,24 @@ AppIndicator, GTK and build dependencies documented by the
 ## Verification commands
 
 ```sh
-rtk cargo test --all-targets
+rtk python3 -m unittest discover -s tools -p 'test_package*.py'
+rtk cargo test --locked
+rtk cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked
 rtk cargo fmt --check
 rtk cargo clippy --all-targets -- -D warnings
-rtk mvn -f sidecar/pom.xml -B package
-rtk proxy python3 -m unittest discover -s tools -p 'test_*.py'
 ```
 
-Historical 2026-11-07 offline fix-wave verification: 97 Rust tests passed, two explicitly ignored private/native
-tests; seven Java tests and 18 Python tests passed. Maven on this machine needs
-the external cache settings shown above. The ignored tests are not included as
-passed acceptance. [Signer protocol](sidecar/README.md),
-[runtime](docs/reader-runtime.md), and
+See [runtime](docs/reader-runtime.md) and
 [verified detail/catalog contract](docs/evidence/detail-catalog-contract.md)
-describe the interfaces and their limits.
+for runtime configuration and protocol contract boundaries.
 
 ## Privacy and scope
 
-Keep APK/native/license assets, wrapping files, identity/key records, signed
-headers, raw service responses and readable chapters outside Git. The reader
-does not log or write plaintext. Do not enable raw request/protocol tracing or
-capture real chapter screenshots for repository evidence. Acceptance retains
-only safe metadata and no prose, credentials or security-header values.
+Keep local device/key state, custom CA files, raw service responses and
+readable chapters outside Git. The reader does not log or write plaintext
+outside your local application cache. Do not enable raw request/protocol
+tracing or capture real chapter screenshots for repository evidence. Acceptance
+retains only safe metadata and no prose, credentials or security-header values.
 
 Known limits: encrypted HTML text types 1 and 2 are verified; other formats fail
 closed. Catalog admission rejects duplicate exact string `item_id` values and
@@ -369,5 +305,5 @@ pagination requests are invented. See the [contract boundary](docs/evidence/deta
 CBC is unauthenticated; padding
 success does not prove authenticity. Native resize/scroll checks show continued
 rendering, not a frame-time SLA (first glyph/layout draws reached about 160 ms).
-Shutdown may wait for the configured 30-second request/signing deadline. Windows,
-offline chapter downloads, account login and pure-Rust MetaSec remain outside this app's scope.
+Shutdown may wait for an in-flight request deadline. Account login remains
+outside this app's scope.

@@ -3,6 +3,8 @@ name: Package Qidu
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
 
@@ -11,7 +13,7 @@ permissions:
 
 jobs:
   package:
-    name: ${{ matrix.target.platform }} (${{ matrix.java_runtime }})
+    name: ${{ matrix.target.platform }}
     runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 45
     env:
@@ -19,7 +21,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        java_runtime: [bundled, system]
         target:
           - platform: windows-x64
             runner: windows-2025
@@ -49,13 +50,6 @@ jobs:
         with:
           python-version: '3.12'
 
-      - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '21'
-          cache: maven
-          cache-dependency-path: sidecar/pom.xml
-
       - uses: astral-sh/setup-uv@v7
         if: runner.os != 'Linux'
 
@@ -77,35 +71,32 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          python tools/package_windows.py --release --java-runtime "${{ matrix.java_runtime }}"
+          python tools/package_windows.py --release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force dist | Out-Null
-          $archive = "dist/qidu-windows-x64-${{ matrix.java_runtime }}.zip"
-          Compress-Archive -LiteralPath "target/bundle/qidu-windows-${{ matrix.java_runtime }}" -DestinationPath $archive
+          $archive = 'dist/qidu-windows-x64.zip'
+          Compress-Archive -LiteralPath target/bundle/qidu-windows -DestinationPath $archive
           Expand-Archive -LiteralPath $archive -DestinationPath target/package-check
-          $bundle = 'target/package-check/qidu-windows-${{ matrix.java_runtime }}'
+          $bundle = 'target/package-check/qidu-windows'
           $installer = Get-ChildItem "$bundle/*-setup.exe"
           if ($installer.Count -ne 1) { throw 'Tauri installer missing from archive' }
-          $install = Join-Path $env:RUNNER_TEMP 'qidu-java-check'
+          $install = Join-Path $env:RUNNER_TEMP 'qidu-package-check'
           $process = Start-Process -FilePath $installer.FullName -ArgumentList @('/S', "/D=$install") -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "Installer failed: $($process.ExitCode)" }
-          if (!(Test-Path "$install\signer\signer-sidecar.jar")) { throw 'Bundled signer JAR missing' }
-          if ('${{ matrix.java_runtime }}' -eq 'bundled') {
-            $env:JAVA_HOME = $null
-            $env:SDKMAN_DIR = $null
-            $env:PATH = "$env:SystemRoot\System32"
-            & "$install\signer\java\bin\java.exe" -version
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } elseif (Test-Path "$install\signer\java") { throw 'System variant unexpectedly contains Java' }
+          if (!(Test-Path "$install\qidu.exe" -PathType Leaf) -and !(Test-Path "$install\栖读.exe" -PathType Leaf)) { throw 'Installed reader executable missing' }
+          if (!(Test-Path "$install\bin\qidu-legacy.exe" -PathType Leaf)) { throw 'Bundled legacy reader missing' }
+          & "$install\read-aloud\qidu-edge-tts.exe" --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path "$install\signer") { throw 'Unexpected signer directory in pure-Rust bundle' }
 
       - name: Package macOS
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          python tools/package_macos.py --release --bundles app --java-runtime '${{ matrix.java_runtime }}'
+          python tools/package_macos.py --release --bundles app
           mkdir -p dist target/package-check
           app='desktop/src-tauri/target/release/bundle/macos/栖读.app'
-          archive='dist/qidu-macos-arm64-${{ matrix.java_runtime }}.zip'
+          archive='dist/qidu-macos-arm64.zip'
           ditto -c -k --sequesterRsrc --keepParent "$app" "$archive"
           ditto -x -k "$archive" target/package-check
           app='target/package-check/栖读.app'
@@ -113,20 +104,15 @@ jobs:
           lipo "$app/Contents/MacOS/qidu" -verify_arch arm64
           lipo "$app/Contents/Resources/bin/qidu-legacy" -verify_arch arm64
           "$app/Contents/Resources/read-aloud/qidu-edge-tts" --help
-          test -f "$app/Contents/Resources/signer/signer-sidecar.jar"
-          if [ '${{ matrix.java_runtime }}' = bundled ]; then
-            env -i HOME="$RUNNER_TEMP" PATH=/usr/bin:/bin "$app/Contents/Resources/signer/java/bin/java" -version
-          else
-            test ! -e "$app/Contents/Resources/signer/java"
-          fi
+          test ! -e "$app/Contents/Resources/signer"
 
       - name: Package Linux
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          python tools/package_linux.py --java-runtime '${{ matrix.java_runtime }}'
+          python tools/package_linux.py
           mkdir -p dist target/package-check
-          archive='qidu-linux-x86_64-${{ matrix.java_runtime }}.tar.gz'
+          archive='qidu-linux-x86_64.tar.gz'
           cp "target/bundle/$archive" dist/
           tar -xzf "dist/$archive" -C target/package-check
           package=target/package-check/qidu-linux/qidu.deb
@@ -134,19 +120,12 @@ jobs:
           dpkg-deb --contents "$package" | tee target/package-check/linux-package-files.txt
           grep -Fq 'qidu-legacy' target/package-check/linux-package-files.txt
           grep -Fq '/qidu' target/package-check/linux-package-files.txt
-          dpkg-deb --extract "$package" target/package-check/deb
-          jar=$(find target/package-check/deb -path '*/signer/signer-sidecar.jar' -type f -print -quit)
-          test -n "$jar"
-          if [ '${{ matrix.java_runtime }}' = bundled ]; then
-            env -i HOME="$RUNNER_TEMP" PATH=/usr/bin:/bin "$(dirname "$jar")/java/bin/java" -version
-          else
-            test ! -e "$(dirname "$jar")/java"
-          fi
+          ! grep -Fq 'signer' target/package-check/linux-package-files.txt
 
       - uses: actions/upload-artifact@v4
         with:
-          name: qidu-${{ matrix.target.platform }}-${{ matrix.java_runtime }}
-          path: dist/qidu-${{ matrix.target.platform }}-${{ matrix.java_runtime }}.${{ matrix.target.extension }}
+          name: qidu-${{ matrix.target.platform }}
+          path: dist/qidu-${{ matrix.target.platform }}.${{ matrix.target.extension }}
           if-no-files-found: error
           compression-level: 0
 
@@ -164,12 +143,12 @@ jobs:
           merge-multiple: true
           path: dist
 
-      - name: Publish all six archives
+      - name: Publish all three archives
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
-            dist/qidu-windows-x64-bundled.zip dist/qidu-windows-x64-system.zip \
-            dist/qidu-macos-arm64-bundled.zip dist/qidu-macos-arm64-system.zip \
-            dist/qidu-linux-x86_64-bundled.tar.gz dist/qidu-linux-x86_64-system.tar.gz
+            dist/qidu-windows-x64.zip \
+            dist/qidu-macos-arm64.zip \
+            dist/qidu-linux-x86_64.tar.gz
