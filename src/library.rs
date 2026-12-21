@@ -29,6 +29,8 @@ pub struct SavedBook {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub word_number: Option<String>,
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     pub position: Option<ReadingPosition>,
     #[serde(default)]
     pub catalog_ids: Option<Vec<String>>,
@@ -115,6 +117,8 @@ impl Default for Settings {
 #[serde(default)]
 pub struct Library {
     pub books: Vec<SavedBook>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
     pub settings: Settings,
     pub search_history: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -126,13 +130,23 @@ pub struct Library {
     #[serde(skip)]
     path: Option<PathBuf>,
 }
-pub fn data_root() -> Option<PathBuf> {
-    std::env::var_os("HG_READER_DATA_DIR")
+pub fn data_root_from_env(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let non_empty = |key: &str| get(key).filter(|value| !value.is_empty());
+    non_empty("HG_READER_DATA_DIR")
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var_os("HOME")
+            non_empty("HOME")
                 .map(|h| PathBuf::from(h).join("Library/Application Support/hongguo-reader-demo"))
         })
+        .or_else(|| {
+            ["APPDATA", "LOCALAPPDATA", "USERPROFILE"]
+                .into_iter()
+                .find_map(non_empty)
+                .map(|base| PathBuf::from(base).join("hongguo-reader-demo"))
+        })
+}
+pub fn data_root() -> Option<PathBuf> {
+    data_root_from_env(|key| std::env::var_os(key))
 }
 impl Library {
     pub fn chapter_is_read(&self, book_id: &str, item_id: &str) -> bool {
@@ -200,6 +214,19 @@ impl Library {
     }
 
     pub fn register_local(&mut self, book: Book, format: LocalFormat) -> bool {
+        self.register_local_with_words(book, format, None)
+    }
+
+    pub fn register_local_with_words(
+        &mut self,
+        book: Book,
+        format: LocalFormat,
+        word_number: Option<String>,
+    ) -> bool {
+        let word_number = word_number
+            .as_deref()
+            .and_then(valid_word_number)
+            .map(str::to_owned);
         if let Some(saved) = self
             .books
             .iter_mut()
@@ -207,6 +234,15 @@ impl Library {
         {
             if matches!(saved.origin, BookOrigin::Local { .. }) {
                 saved.pinned = true;
+                if saved
+                    .word_number
+                    .as_deref()
+                    .and_then(valid_word_number)
+                    .is_none()
+                    && word_number.is_some()
+                {
+                    saved.word_number = word_number;
+                }
             }
             return false;
         }
@@ -214,8 +250,9 @@ impl Library {
             book,
             origin: BookOrigin::Local { format },
             listing: None,
-            word_number: None,
+            word_number,
             pinned: true,
+            group: None,
             position: None,
             catalog_ids: None,
             unread_updates: Vec::new(),
@@ -348,6 +385,7 @@ impl Library {
                 listing,
                 word_number: None,
                 pinned: false,
+                group: None,
                 position: None,
                 catalog_ids: None,
                 unread_updates: Vec::new(),

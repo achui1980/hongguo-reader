@@ -368,6 +368,7 @@ impl PreviewLibrary {
         let entry = commit_prepared_book(root, &draft, title).map_err(|e| e.to_string())?;
         let id = entry.book.book_id.clone();
         let format_str = format_label(entry.format);
+        let words = entry.word_count.to_string();
         let mut final_title = entry.book.title.clone();
         let save_result = store.update(|raw| {
             let books = ensure_array(raw, "books")?;
@@ -381,6 +382,14 @@ impl PreviewLibrary {
                     return Err("无法登记本地书籍，请重试".into());
                 }
                 existing["pinned"] = serde_json::json!(true);
+                if existing
+                    .get("word_number")
+                    .and_then(Value::as_str)
+                    .and_then(hongguo_reader_demo::library::valid_word_number)
+                    .is_none()
+                {
+                    existing["word_number"] = serde_json::json!(words);
+                }
                 if let Some(existing_title) = existing["book"]["book_name"].as_str() {
                     final_title = existing_title.to_owned();
                 }
@@ -389,6 +398,7 @@ impl PreviewLibrary {
                     "book": entry.book,
                     "origin": { "kind": "local", "format": format_str },
                     "listing": null,
+                    "word_number": words,
                     "pinned": true,
                     "position": null,
                     "catalog_ids": null,
@@ -1215,5 +1225,163 @@ mod tests {
             reader.shelf().unwrap().books.is_empty(),
             "stale in-flight online_book must not resurrect or insert books after removal/restore"
         );
+    }
+
+    #[test]
+    fn commit_local_import_persists_word_number_and_backfills_invalid_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let reader = PreviewLibrary::open(Some(root), &[]).unwrap();
+
+        let txt_path = root.join("words.txt");
+        std::fs::write(&txt_path, "第一章 晨雾\n\n甲 😀 AB\u{3000}乙\n").unwrap();
+        let PrepareImportReply::Ready(txt_prev) = reader
+            .prepare_local_import(PrepareImportRequest {
+                pick_file: false,
+                path: Some(txt_path.to_string_lossy().into_owned()),
+                url: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected txt preview");
+        };
+        let txt_done = reader
+            .commit_local_import(txt_prev.ticket, "字数样书")
+            .unwrap();
+
+        let epub_path = root.join("words.epub");
+        std::fs::write(&epub_path, epub_bytes()).unwrap();
+        let PrepareImportReply::Ready(epub_prev) = reader
+            .prepare_local_import(PrepareImportRequest {
+                pick_file: false,
+                path: Some(epub_path.to_string_lossy().into_owned()),
+                url: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected epub preview");
+        };
+        let epub_done = reader
+            .commit_local_import(epub_prev.ticket, &epub_prev.title)
+            .unwrap();
+
+        let raw: Value =
+            serde_json::from_slice(&std::fs::read(root.join("library.json")).unwrap()).unwrap();
+        assert_eq!(raw["books"][0]["word_number"], json!("5"));
+        assert_eq!(raw["books"][1]["word_number"], json!("11"));
+
+        let shelf = reader.shelf().unwrap();
+        assert_eq!(
+            shelf.books.iter().find(|b| b.id == txt_done.book_id).unwrap().words.as_deref(),
+            Some("5")
+        );
+        assert_eq!(
+            shelf.books.iter().find(|b| b.id == epub_done.book_id).unwrap().words.as_deref(),
+            Some("11")
+        );
+
+        // Remove word_number and set group/position/unpinned, then re-import duplicate:
+        // must backfill word_number while preserving group, position, and title.
+        reader.shelf_create_group("精读").unwrap();
+        reader
+            .shelf_move_book_group(&txt_done.book_id, Some("精读"))
+            .unwrap();
+        reader.shelf_pin_book(&txt_done.book_id, false).unwrap();
+        reader
+            .save_local_position_for_test(
+                &txt_done.book_id,
+                ReadingPosition {
+                    item_id: "local-chapter:0".into(),
+                    chapter_title: "第一章 晨雾".into(),
+                    scroll: 8.0,
+                    text_anchor: Some((0, 0.5)),
+                },
+            )
+            .unwrap();
+        let mut raw_missing: Value =
+            serde_json::from_slice(&std::fs::read(root.join("library.json")).unwrap()).unwrap();
+        raw_missing["books"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("word_number");
+        std::fs::write(
+            root.join("library.json"),
+            serde_json::to_vec(&raw_missing).unwrap(),
+        )
+        .unwrap();
+
+        let PrepareImportReply::Ready(dup1) = reader
+            .prepare_local_import(PrepareImportRequest {
+                pick_file: false,
+                path: Some(txt_path.to_string_lossy().into_owned()),
+                url: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected dup1 preview");
+        };
+        let merged1 = reader.commit_local_import(dup1.ticket, "另一个名字").unwrap();
+        assert_eq!(merged1.title, "字数样书");
+        let raw_after_dup1: Value =
+            serde_json::from_slice(&std::fs::read(root.join("library.json")).unwrap()).unwrap();
+        assert_eq!(raw_after_dup1["books"][0]["word_number"], json!("5"));
+        let shelf_entry = reader
+            .shelf()
+            .unwrap()
+            .books
+            .into_iter()
+            .find(|b| b.id == txt_done.book_id)
+            .unwrap();
+        assert!(shelf_entry.pinned);
+        assert_eq!(shelf_entry.group.as_deref(), Some("精读"));
+        assert!(shelf_entry.position.is_some());
+        assert_eq!(shelf_entry.words.as_deref(), Some("5"));
+
+        // Invalid non-numeric word_number is also repaired on duplicate re-import,
+        // whereas an already-valid word_number is preserved.
+        let mut raw_invalid: Value =
+            serde_json::from_slice(&std::fs::read(root.join("library.json")).unwrap()).unwrap();
+        raw_invalid["books"][0]["word_number"] = json!("not-digits");
+        std::fs::write(
+            root.join("library.json"),
+            serde_json::to_vec(&raw_invalid).unwrap(),
+        )
+        .unwrap();
+        let PrepareImportReply::Ready(dup2) = reader
+            .prepare_local_import(PrepareImportRequest {
+                pick_file: false,
+                path: Some(txt_path.to_string_lossy().into_owned()),
+                url: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected dup2 preview");
+        };
+        reader.commit_local_import(dup2.ticket, "字数样书").unwrap();
+        let raw_after_dup2: Value =
+            serde_json::from_slice(&std::fs::read(root.join("library.json")).unwrap()).unwrap();
+        assert_eq!(raw_after_dup2["books"][0]["word_number"], json!("5"));
+
+        let mut raw_custom_words = raw_after_dup2;
+        raw_custom_words["books"][0]["word_number"] = json!("777");
+        std::fs::write(
+            root.join("library.json"),
+            serde_json::to_vec(&raw_custom_words).unwrap(),
+        )
+        .unwrap();
+        let PrepareImportReply::Ready(dup3) = reader
+            .prepare_local_import(PrepareImportRequest {
+                pick_file: false,
+                path: Some(txt_path.to_string_lossy().into_owned()),
+                url: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected dup3 preview");
+        };
+        reader.commit_local_import(dup3.ticket, "字数样书").unwrap();
+        let raw_after_dup3: Value =
+            serde_json::from_slice(&std::fs::read(root.join("library.json")).unwrap()).unwrap();
+        assert_eq!(raw_after_dup3["books"][0]["word_number"], json!("777"));
     }
 }

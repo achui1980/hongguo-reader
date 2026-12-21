@@ -44,6 +44,15 @@ pub struct ParsedBook {
     pub chapters: Vec<LocalChapter>,
 }
 
+impl ParsedBook {
+    pub fn word_count(&self) -> u64 {
+        self.chapters
+            .iter()
+            .map(|c| c.text.chars().filter(|ch| !ch.is_whitespace()).count() as u64)
+            .sum()
+    }
+}
+
 pub struct LocalChapter {
     pub item_id: String,
     pub title: String,
@@ -64,6 +73,7 @@ pub struct PreparedBook {
 pub struct CommittedBook {
     pub book: Book,
     pub format: LocalFormat,
+    pub word_count: u64,
     pub new_original: Option<PathBuf>,
 }
 
@@ -170,6 +180,7 @@ pub fn commit_prepared_book(root: &Path, draft: &PreparedBook, title: &str) -> R
     Ok(CommittedBook {
         book: Book { book_id: draft.id.clone(), title: title.into(), author: draft.parsed.author.clone() },
         format,
+        word_count: draft.parsed.word_count(),
         new_original,
     })
 }
