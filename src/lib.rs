@@ -3,6 +3,7 @@ pub mod api;
 pub mod app;
 pub mod bookstore;
 pub mod chapter_heatmap;
+pub mod chapter_summary;
 pub mod covers;
 pub mod crypto;
 pub mod identity;
