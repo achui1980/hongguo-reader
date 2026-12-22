@@ -8,6 +8,7 @@ export type Position = {
 };
 
 export type BookSource = "local" | "hongguo";
+export type BookOrigin = BookSource;
 
 export type ShelfBook = {
   unread_updates?: string[];
@@ -78,6 +79,35 @@ export type HeatmapSnapshot = {
   failed: number;
   notice: string | null;
   chapters: HeatmapChapter[];
+};
+export type ChapterPacing = "climax" | "plot" | "setup" | "filler";
+export type CharacterBeat = {
+  name: string;
+  action: string;
+};
+export type ChapterSummaryData = {
+  pacing: ChapterPacing;
+  headline: string;
+  events: string[];
+  characters: CharacterBeat[];
+};
+export type ChapterSummaryStatus =
+  | "unconfigured"
+  | "ready"
+  | "running"
+  | "missing"
+  | "too_long"
+  | "failed";
+export type ChapterSummarySnapshot = {
+  book_id: string;
+  chapter_id: string;
+  chapter_title: string;
+  configured: boolean;
+  endpoint?: string | null;
+  running: boolean;
+  status: ChapterSummaryStatus;
+  notice?: string | null;
+  summary?: ChapterSummaryData | null;
 };
 
 export const defaultReadingSettings: ReadingSettings = {
@@ -161,6 +191,15 @@ export function cancelHeatmap() {
 }
 export function shutdownHeatmap() {
   return invoke<void>("heatmap_shutdown");
+}
+export function chapterSummaryState(bookId: string, chapterId: string, origin?: BookOrigin) {
+  return invoke<ChapterSummarySnapshot>("chapter_summary_state", { bookId, chapterId, origin });
+}
+export function chapterSummaryStart(bookId: string, chapterId: string, origin: BookOrigin | undefined, force = false) {
+  return invoke<ChapterSummarySnapshot>("chapter_summary_start", { bookId, chapterId, origin, force });
+}
+export function chapterSummaryCancel() {
+  return invoke<ChapterSummarySnapshot | null>("chapter_summary_cancel");
 }
 
 export function readBookmarks(bookId: string) {

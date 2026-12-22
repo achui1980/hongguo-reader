@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { Dialog, Popover } from "radix-ui";
 import { version } from "../src-tauri/tauri.conf.json";
@@ -26,6 +26,9 @@ type Props = {
   onToggleRead: () => Promise<void>;
   onJump: (chapterId: string) => void;
   onOverlayChange?: (open: boolean) => void;
+  openSettingsSignal?: number;
+  settingsReturnFocusRef?: RefObject<HTMLElement | null>;
+  onSettingsSaved?: () => void;
 };
 
 const EMPTY_CONFIG: AiConfigInput = { base_url: "", model: "", api_key: "" };
@@ -41,6 +44,9 @@ export function ReaderAuxDialogs({
   onToggleRead,
   onJump,
   onOverlayChange,
+  openSettingsSignal,
+  settingsReturnFocusRef,
+  onSettingsSaved,
 }: Props) {
   const [moreOpen, setMoreOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -57,11 +63,25 @@ export function ReaderAuxDialogs({
   const [heatmapError, setHeatmapError] = useState<string>();
   const [readBusy, setReadBusy] = useState(false);
   const [returnToHeatmap, setReturnToHeatmap] = useState(false);
+  const returnToExternal = useRef(false);
+  const handledSettingsSignal = useRef(openSettingsSignal ?? 0);
   const moreTrigger = useRef<HTMLButtonElement>(null);
 
   function restoreMoreFocus() {
     requestAnimationFrame(() => moreTrigger.current?.focus());
   }
+
+  useEffect(() => {
+    if (openSettingsSignal && openSettingsSignal !== handledSettingsSignal.current) {
+      handledSettingsSignal.current = openSettingsSignal;
+      setMoreOpen(false);
+      setHeatmapOpen(false);
+      setAboutOpen(false);
+      setReturnToHeatmap(false);
+      returnToExternal.current = true;
+      setSettingsOpen(true);
+    }
+  }, [openSettingsSignal]);
 
   const refreshHeatmap = useCallback(async () => {
     if (!isTauri()) {
@@ -137,12 +157,17 @@ export function ReaderAuxDialogs({
     setSettingsSaving(true);
     setSettingsError(undefined);
     try {
-      await saveAiSettings(config);
+      const payload = await saveAiSettings(config);
+      setConfig({ base_url: payload.base_url, model: payload.model, api_key: payload.api_key });
+      onSettingsSaved?.();
       setSettingsOpen(false);
       setProbeNotice(undefined);
       if (returnToHeatmap) {
         setReturnToHeatmap(false);
         setHeatmapOpen(true);
+      } else if (returnToExternal.current) {
+        returnToExternal.current = false;
+        requestAnimationFrame(() => (settingsReturnFocusRef?.current ?? moreTrigger.current)?.focus());
       } else restoreMoreFocus();
     } catch (error) {
       setSettingsError(String(error));
@@ -188,6 +213,7 @@ export function ReaderAuxDialogs({
 
   function openSettings(fromHeatmap = false) {
     setMoreOpen(false);
+    returnToExternal.current = false;
     setReturnToHeatmap(fromHeatmap);
     if (fromHeatmap) setHeatmapOpen(false);
     setSettingsOpen(true);
@@ -236,11 +262,18 @@ export function ReaderAuxDialogs({
         if (!open && returnToHeatmap) {
           setReturnToHeatmap(false);
           setHeatmapOpen(true);
+        } else if (!open && returnToExternal.current) {
+          returnToExternal.current = false;
+          requestAnimationFrame(() => (settingsReturnFocusRef?.current ?? moreTrigger.current)?.focus());
         } else if (!open) restoreMoreFocus();
       }}>
         <Dialog.Portal>
           <Dialog.Overlay className="catalog-overlay" />
-          <Dialog.Content className="modal-panel reader-aux-dialog" aria-describedby={undefined}>
+          <Dialog.Content
+            className="modal-panel reader-aux-dialog"
+            aria-describedby={undefined}
+            onCloseAutoFocus={(event) => event.preventDefault()}
+          >
             <header className="reader-aux-heading">
               <Dialog.Title>系统设置 · AI 模型</Dialog.Title>
               <Dialog.Close asChild><Button aria-label="关闭 AI 模型设置" size="icon" variant="ghost">×</Button></Dialog.Close>
