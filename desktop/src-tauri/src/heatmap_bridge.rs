@@ -103,7 +103,7 @@ fn settings_path(root: &Path) -> PathBuf {
     root.join("ai-settings.json")
 }
 
-fn read_config(root: &Path) -> Result<AiConfig, String> {
+pub(crate) fn read_config(root: &Path) -> Result<AiConfig, String> {
     AiConfig::load(&settings_path(root)).map_err(|_| "无法读取 AI 模型设置".into())
 }
 
@@ -217,7 +217,7 @@ enum Counter {
 }
 
 impl PreviewLibrary {
-    fn data_root(&self) -> Result<&Path, String> {
+    pub(crate) fn data_root(&self) -> Result<&Path, String> {
         self.root
             .as_deref()
             .ok_or_else(|| "尚未连接预览书库".into())
@@ -237,6 +237,7 @@ impl PreviewLibrary {
             .map_err(|_| "无法保存 AI 模型设置".to_string())?;
         if previous.as_ref() != Some(&config) {
             self.heatmap.reset();
+            self.summary.reset();
         }
         Ok(to_payload(config))
     }
@@ -304,7 +305,7 @@ impl PreviewLibrary {
         Ok(changed)
     }
 
-    fn heatmap_catalog(
+    pub(crate) fn heatmap_catalog(
         &self,
         book_id: &str,
         origin: Option<&str>,
@@ -358,7 +359,7 @@ impl PreviewLibrary {
             .ok_or_else(|| "请先打开这本红果书籍的目录".into())
     }
 
-    fn heatmap_origin(
+    pub(crate) fn heatmap_origin(
         &self,
         book_id: &str,
         requested: Option<&str>,
@@ -379,7 +380,7 @@ impl PreviewLibrary {
         Ok(origin)
     }
 
-    fn chapter_body(
+    pub(crate) fn chapter_body(
         &self,
         book_id: &str,
         chapter_id: &str,
@@ -721,7 +722,7 @@ impl PreviewLibrary {
         }
     }
 
-    fn ai_config_matches(&self, root: &Path, expected: &AiConfig) -> bool {
+    pub(crate) fn ai_config_matches(&self, root: &Path, expected: &AiConfig) -> bool {
         read_config(root).is_ok_and(|config| config == *expected)
     }
 
@@ -744,6 +745,7 @@ impl PreviewLibrary {
 
     pub fn heatmap_shutdown(&self) {
         self.heatmap.cancel(None, None);
+        self.cancel_all_summaries();
     }
 
     pub fn cancel_heatmap_for_book(&self, book_id: &str) {

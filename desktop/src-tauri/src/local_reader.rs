@@ -499,6 +499,7 @@ pub struct PreviewLibrary {
     pub(super) downloads: crate::downloads_bridge::DownloadSession,
     pub(super) reading_stats: crate::reading_stats_bridge::ReadingStatsSession,
     pub(super) heatmap: crate::heatmap_bridge::HeatmapSession,
+    pub(super) summary: crate::summary_bridge::SummarySession,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -765,6 +766,7 @@ impl PreviewLibrary {
             downloads: crate::downloads_bridge::DownloadSession::default(),
             reading_stats: crate::reading_stats_bridge::ReadingStatsSession::default(),
             heatmap: crate::heatmap_bridge::HeatmapSession::default(),
+            summary: crate::summary_bridge::SummarySession::default(),
         })
     }
 

@@ -17,6 +17,7 @@ mod read_aloud_bridge;
 mod reading_stats_bridge;
 mod shelf_tools;
 mod startup;
+mod summary_bridge;
 
 fn legacy_launch_args(
     args: impl IntoIterator<Item = std::ffi::OsString>,
@@ -83,6 +84,9 @@ fn main() {
             heatmap_bridge::heatmap_start,
             heatmap_bridge::heatmap_cancel,
             heatmap_bridge::heatmap_shutdown,
+            summary_bridge::chapter_summary_state,
+            summary_bridge::chapter_summary_start,
+            summary_bridge::chapter_summary_cancel,
             bookmarks::local_bookmarks,
             bookmarks::edit_local_bookmark,
             find::local_find,

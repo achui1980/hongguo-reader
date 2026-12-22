@@ -169,6 +169,7 @@ impl PreviewLibrary {
 
     pub fn shelf_remove_book(&self, book_id: &str) -> Result<(), String> {
         self.cancel_heatmap_for_book(book_id);
+        self.cancel_summary_for_book(book_id);
         self.stop_read_aloud_for_book(book_id);
         self.end_reading_stats_for_book(book_id);
         self.cancel_download_for_book(book_id);
@@ -185,6 +186,8 @@ impl PreviewLibrary {
         self.reset_online_book_memory(book_id);
         self.invalidate_local_cache(Some(book_id));
         self.cancel_heatmap_for_book(book_id);
+        self.cancel_summary_for_book(book_id);
+        self.delete_book_summaries(book_id);
         Ok(())
     }
 
@@ -192,11 +195,23 @@ impl PreviewLibrary {
         self.cancel_all_heatmaps();
         self.reset_all_online_state();
         let store = self.store.as_ref().ok_or("尚未连接预览书库")?;
+        let mut removed_ids = Vec::new();
         store.update(|raw| {
             let books = ensure_array(raw, "books")?;
-            books.retain(|item| item["pinned"].as_bool().unwrap_or(false));
+            books.retain(|item| {
+                let keep = item["pinned"].as_bool().unwrap_or(false);
+                if !keep && let Some(id) = item["book"]["book_id"].as_str() {
+                    removed_ids.push(id.to_owned());
+                }
+                keep
+            });
             Ok(())
         })?;
+        self.cancel_summary_if_book_missing();
+        for id in &removed_ids {
+            self.delete_book_summaries(id);
+        }
+        self.prune_orphaned_summaries();
         self.reset_all_online_state();
         self.invalidate_local_cache(None);
         self.stop_read_aloud_if_book_missing();
@@ -481,10 +496,13 @@ impl PreviewLibrary {
             return Err("请输入要恢复的备份文件路径".into());
         }
         self.cancel_all_heatmaps();
+        self.cancel_all_summaries();
         self.cancel_all_downloads();
         let _ = self.persist_pending_reading_stats();
         let store = self.store.as_ref().ok_or("尚未连接预览书库")?;
         store.import_backup(std::path::Path::new(trimmed))?;
+        self.cancel_all_summaries();
+        self.prune_orphaned_summaries();
         self.stop_read_aloud_all();
         self.cancel_all_downloads();
         self.reset_all_online_state();
