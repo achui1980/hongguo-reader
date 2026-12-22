@@ -344,6 +344,14 @@ async function fixture(writable = true) {
     window.heatmapRunning = false;
     window.heatmapSnapshotOverride = null;
     window.lastHeatmapBookId = "";
+    window.summaryRecords = {};
+    window.summaryRunning = false;
+    window.summaryNotice = {};
+    window.summaryFailed = {};
+    window.holdSummary = false;
+    window.failSummary = false;
+    window.emptySummaryCharacters = false;
+    window.lastSummaryTarget = null;
     window.readAloudSupported = true;
     window.powerActive = false;
     window.failReadAloud = "";
@@ -440,8 +448,20 @@ async function fixture(writable = true) {
           endpoint: window.fixture.ai_config?.base_url ? `${window.fixture.ai_config.base_url.replace(/\/+$/, "")}/chat/completions` : undefined,
         };
         if (command === "ai_settings_save") {
+          const prev = window.fixture.ai_config;
+          const changed =
+            (prev?.base_url ?? "") !== (args.config.base_url ?? "") ||
+            (prev?.model ?? "") !== (args.config.model ?? "") ||
+            (prev?.api_key ?? "") !== (args.config.api_key ?? "");
           window.fixture.ai_config = structuredClone(args.config);
           localStorage.setItem("fixture", JSON.stringify(window.fixture));
+          if (changed) {
+            window.heatmapRunning = false;
+            window.summaryRunning = false;
+            window.summaryNotice = {};
+            window.summaryFailed = {};
+            window.lastSummaryTarget = null;
+          }
           return {
             ...structuredClone(args.config),
             configured: Boolean(args.config.base_url && args.config.model),
@@ -505,6 +525,125 @@ async function fixture(writable = true) {
           };
         }
         if (command === "heatmap_shutdown") return;
+        if (command === "chapter_summary_state" || command === "chapter_summary_start") {
+          const config = window.fixture.ai_config;
+          const baseUrl = config?.base_url?.trim().replace(/\/+$/, "") ?? "";
+          const model = config?.model?.trim() ?? "";
+          const configured = Boolean(baseUrl && model);
+          const catalog = args.bookId === "100"
+            ? [
+                { id: "10", title: "第一章 雾起" },
+                { id: "11", title: "第二章 归舟" },
+              ]
+            : [
+                { id: "local-chapter:0", title: "第一章 起点" },
+                { id: "local-chapter:1", title: "第二章 渡口" },
+                ...(window.threeChapters ? [{ id: "local-chapter:2", title: "第三章 远行" }] : []),
+              ];
+          const found = catalog.find((item) => item.id === args.chapterId) ?? { id: args.chapterId, title: args.chapterId };
+          if (!configured) {
+            return {
+              book_id: args.bookId,
+              chapter_id: found.id,
+              chapter_title: found.title,
+              configured: false,
+              running: false,
+              status: "unconfigured",
+            };
+          }
+          const endpoint = `${baseUrl}/chat/completions`;
+          const cacheKey = `${args.bookId}/${found.id}/${baseUrl}/${model}`;
+          const targetKey = `${args.bookId}/${found.id}`;
+          if (command === "chapter_summary_start") {
+            window.lastSummaryTarget = { bookId: args.bookId, chapterId: found.id };
+            if (!args.force && window.summaryRecords[cacheKey]) {
+              window.summaryRunning = false;
+            } else if (window.holdSummary) {
+              window.summaryRunning = true;
+              delete window.summaryNotice[targetKey];
+              delete window.summaryFailed[targetKey];
+            } else if (window.failSummary) {
+              window.summaryRunning = false;
+              window.summaryFailed[targetKey] = true;
+              window.summaryNotice[targetKey] = "模型服务连接失败";
+            } else {
+              window.summaryRunning = false;
+              delete window.summaryFailed[targetKey];
+              delete window.summaryNotice[targetKey];
+              window.summaryRecords[cacheKey] = {
+                pacing: found.id === "local-chapter:0" ? "climax" : found.id === "local-chapter:1" ? "plot" : "setup",
+                headline: `${found.title}：沈砚夜探渡口暗桩`,
+                events: ["沈砚提空书箱走下石阶", "青竹伞客三声梆子试探"],
+                characters: window.emptySummaryCharacters
+                  ? []
+                  : [{ name: "沈砚", action: "以空书箱试探江面暗哨" }],
+              };
+            }
+          }
+          const summary = window.summaryRecords[cacheKey];
+          const isCurrentTarget =
+            window.lastSummaryTarget?.bookId === args.bookId &&
+            window.lastSummaryTarget?.chapterId === found.id;
+          const running = Boolean(isCurrentTarget && window.summaryRunning);
+          const status = running
+            ? "running"
+            : window.summaryFailed[targetKey]
+              ? "failed"
+              : "ready";
+          return {
+            book_id: args.bookId,
+            chapter_id: found.id,
+            chapter_title: found.title,
+            configured: true,
+            endpoint,
+            running,
+            status,
+            ...(window.summaryNotice[targetKey] ? { notice: window.summaryNotice[targetKey] } : {}),
+            ...(summary ? { summary: structuredClone(summary) } : {}),
+          };
+        }
+        if (command === "chapter_summary_cancel") {
+          const wasRunning = window.summaryRunning;
+          window.summaryRunning = false;
+          const target = window.lastSummaryTarget;
+          if (!target) return null;
+          const targetKey = `${target.bookId}/${target.chapterId}`;
+          delete window.summaryFailed[targetKey];
+          if (wasRunning) {
+            window.summaryNotice[targetKey] = "已取消；已发送的请求无法撤回";
+          } else {
+            delete window.summaryNotice[targetKey];
+          }
+          const config = window.fixture.ai_config;
+          const baseUrl = config?.base_url?.trim().replace(/\/+$/, "") ?? "";
+          const model = config?.model?.trim() ?? "";
+          const configured = Boolean(baseUrl && model);
+          const cacheKey = `${target.bookId}/${target.chapterId}/${baseUrl}/${model}`;
+          const catalog = target.bookId === "100"
+            ? [
+                { id: "10", title: "第一章 雾起" },
+                { id: "11", title: "第二章 归舟" },
+              ]
+            : [
+                { id: "local-chapter:0", title: "第一章 起点" },
+                { id: "local-chapter:1", title: "第二章 渡口" },
+                ...(window.threeChapters ? [{ id: "local-chapter:2", title: "第三章 远行" }] : []),
+              ];
+          const chapterTitle = catalog.find((item) => item.id === target.chapterId)?.title ?? target.chapterId;
+          return {
+            book_id: target.bookId,
+            chapter_id: target.chapterId,
+            chapter_title: chapterTitle,
+            configured,
+            endpoint: configured ? `${baseUrl}/chat/completions` : undefined,
+            running: false,
+            status: configured ? "ready" : "unconfigured",
+            ...(window.summaryNotice[targetKey] ? { notice: window.summaryNotice[targetKey] } : {}),
+            ...(configured && window.summaryRecords[cacheKey]
+              ? { summary: structuredClone(window.summaryRecords[cacheKey]) }
+              : {}),
+          };
+        }
         if (command === "cover_image") {
           if (window.pendingCovers) return { state: "pending" };
           const reply = args.bookId === "200" ? { state: "missing" } : { state: "ready", data_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==" };
@@ -3119,4 +3258,256 @@ test("weekly reading report dialog switches weeks, handles empty/subminute/error
     assert.equal(flushIdx >= 0 && flushIdx < destroyIdx, true, "window close must flush reading stats before destroy");
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
+});
+
+test("chapter summary panel stays non-modal, never auto-sends, supports settings flow, cancel, safe regenerate, empty characters, quick chapter nav, Escape priority, and narrow viewports", async () => {
+  const { page, context, errors } = await fixture();
+  try {
+    await page.evaluate(() => { window.threeChapters = true; });
+    await openBook(page);
+
+    const toggle = page.getByRole("button", { name: "本章总结", exact: true });
+    await toggle.click();
+    assert.equal(await toggle.getAttribute("aria-pressed"), "true");
+    const panel = page.getByRole("complementary", { name: "本章总结" });
+    await panel.waitFor();
+
+    // Never auto-sends on panel open
+    assert.equal(
+      await page.evaluate(() => calls.filter((c) => c.command === "chapter_summary_start").length),
+      0
+    );
+
+    // Unconfigured -> open AI settings -> Escape without saving closes modal first & restores focus to "前往系统设置"
+    await panel.getByRole("button", { name: "前往系统设置", exact: true }).click();
+    const settings = page.getByRole("dialog", { name: "系统设置 · AI 模型" });
+    await settings.waitFor();
+    await page.keyboard.press("Escape");
+    await settings.waitFor({ state: "hidden" });
+    await panel.waitFor();
+    await page.waitForFunction(() => document.activeElement?.textContent?.trim() === "前往系统设置");
+
+    // Reopen AI settings -> save -> dialog auto-closes, refreshes to ready & focuses "生成本章总结" without auto-sending
+    await panel.getByRole("button", { name: "前往系统设置", exact: true }).click();
+    await settings.waitFor();
+    await settings.getByLabel("API 基础地址").fill("http://127.0.0.1:11434/v1");
+    await settings.getByLabel("模型名称").fill("qwen2.5");
+    await settings.getByRole("button", { name: "保存", exact: true }).click();
+    await settings.waitFor({ state: "hidden" });
+
+    await panel.waitFor();
+    const generateBtn = panel.getByRole("button", { name: "生成本章总结", exact: true });
+    await generateBtn.waitFor();
+    await page.waitForFunction(() => document.activeElement?.textContent?.trim() === "生成本章总结");
+    await panel.getByText("模型端点：http://127.0.0.1:11434/v1/chat/completions", { exact: true }).waitFor();
+    assert.equal(
+      await page.evaluate(() => calls.filter((c) => c.command === "chapter_summary_start").length),
+      0
+    );
+
+    // Cancel in-flight summary
+    await page.evaluate(() => { window.holdSummary = true; });
+    await generateBtn.click();
+    await panel.getByText("正在提炼本章脉络…", { exact: true }).waitFor();
+    await panel.getByRole("button", { name: "取消", exact: true }).click();
+    await panel.getByText("已取消；已发送的请求无法撤回", { exact: true }).waitFor();
+
+    // Generate structured summary card via in-flight polling completion (climax -> "高潮冲突" with heatmap-score-5, non-empty characters renders "出场人物动向")
+    await panel.getByRole("button", { name: "生成本章总结", exact: true }).click();
+    await panel.getByText("正在提炼本章脉络…", { exact: true }).waitFor();
+    await page.evaluate(() => {
+      window.holdSummary = false;
+      window.summaryRunning = false;
+      window.summaryRecords["local:test/local-chapter:0/http://127.0.0.1:11434/v1/qwen2.5"] = {
+        pacing: "climax",
+        headline: "第一章 起点：沈砚夜探渡口暗桩",
+        events: ["沈砚提空书箱走下石阶", "青竹伞客三声梆子试探"],
+        characters: [{ name: "沈砚", action: "以空书箱试探江面暗哨" }],
+      };
+    });
+    const climaxBadge = panel.getByText("高潮冲突", { exact: true });
+    await climaxBadge.waitFor();
+    assert.equal(await climaxBadge.evaluate((el) => el.classList.contains("heatmap-score-5")), true);
+    assert.equal(
+      await page.evaluate(() => calls.findLast((c) => c.command === "chapter_summary_start")?.args?.force),
+      false
+    );
+    await panel.getByText("第一章 起点：沈砚夜探渡口暗桩", { exact: true }).waitFor();
+    await panel.getByText("沈砚提空书箱走下石阶", { exact: true }).waitFor();
+    await panel.getByText("青竹伞客三声梆子试探", { exact: true }).waitFor();
+    await panel.getByRole("region", { name: "出场人物动向", exact: true }).waitFor();
+    await panel.getByText("沈砚", { exact: true }).waitFor();
+    await panel.getByText("以空书箱试探江面暗哨", { exact: true }).waitFor();
+
+    // Failed force=true regenerate preserves existing summary card
+    await page.evaluate(() => { window.failSummary = true; });
+    await panel.getByRole("button", { name: "重新生成", exact: true }).click();
+    await panel.getByRole("alert").filter({ hasText: "模型服务连接失败" }).waitFor();
+    assert.equal(
+      await page.evaluate(() => calls.findLast((c) => c.command === "chapter_summary_start")?.args?.force),
+      true
+    );
+    await panel.getByText("高潮冲突", { exact: true }).waitFor();
+    await panel.getByText("第一章 起点：沈砚夜探渡口暗桩", { exact: true }).waitFor();
+    await panel.getByText("以空书箱试探江面暗哨", { exact: true }).waitFor();
+    await page.evaluate(() => { window.failSummary = false; });
+
+    // Settings cache-scope awareness: changing model switches cache scope without auto-sending; restoring model hits cache
+    const startCountBeforeScopeSwitch = await page.evaluate(
+      () => calls.filter((c) => c.command === "chapter_summary_start").length
+    );
+    await page.getByRole("button", { name: "更多", exact: true }).click();
+    await page.getByRole("button", { name: "系统设置", exact: true }).click();
+    await settings.waitFor();
+    await settings.getByLabel("模型名称").fill("qwen2.5-coder");
+    await settings.getByRole("button", { name: "保存", exact: true }).click();
+    await settings.waitFor({ state: "hidden" });
+    await panel.getByRole("button", { name: "生成本章总结", exact: true }).waitFor();
+    assert.equal(
+      await page.evaluate(() => calls.filter((c) => c.command === "chapter_summary_start").length),
+      startCountBeforeScopeSwitch
+    );
+
+    await page.getByRole("button", { name: "更多", exact: true }).click();
+    await page.getByRole("button", { name: "系统设置", exact: true }).click();
+    await settings.waitFor();
+    await settings.getByLabel("模型名称").fill("qwen2.5");
+    await settings.getByRole("button", { name: "保存", exact: true }).click();
+    await settings.waitFor({ state: "hidden" });
+    await panel.getByText("第一章 起点：沈砚夜探渡口暗桩", { exact: true }).waitFor();
+    assert.equal(
+      await page.evaluate(() => calls.filter((c) => c.command === "chapter_summary_start").length),
+      startCountBeforeScopeSwitch
+    );
+
+    // Quick chapter nav: next chapter does NOT auto-send; empty characters: [] hides "出场人物动向"
+    const startCountBeforeNav = await page.evaluate(
+      () => calls.filter((c) => c.command === "chapter_summary_start").length
+    );
+    await panel.getByRole("button", { name: "下一章", exact: true }).click();
+    await page.getByRole("heading", { name: "第二章 渡口", level: 1 }).waitFor();
+    await panel.getByRole("button", { name: "生成本章总结", exact: true }).waitFor();
+    assert.equal(
+      await page.evaluate(() => calls.filter((c) => c.command === "chapter_summary_start").length),
+      startCountBeforeNav
+    );
+
+    await page.evaluate(() => { window.emptySummaryCharacters = true; });
+    await panel.getByRole("button", { name: "生成本章总结", exact: true }).click();
+    const plotBadge = panel.getByText("主线推进", { exact: true });
+    await plotBadge.waitFor();
+    assert.equal(await plotBadge.evaluate((el) => el.classList.contains("heatmap-score-4")), true);
+    await panel.getByText("第二章 渡口：沈砚夜探渡口暗桩", { exact: true }).waitFor();
+    assert.equal(await panel.getByText("出场人物动向").count(), 0);
+    assert.equal(await panel.locator('[aria-label="出场人物动向"]').count(), 0);
+    await page.evaluate(() => { window.emptySummaryCharacters = false; });
+
+    // Navigating to uncached chapter 3 and back to cached chapter 1 never auto-sends
+    const startCountAfterCh2 = await page.evaluate(
+      () => calls.filter((c) => c.command === "chapter_summary_start").length
+    );
+    await panel.getByRole("button", { name: "下一章", exact: true }).click();
+    await page.getByRole("heading", { name: "第三章 远行", level: 1 }).waitFor();
+    await panel.getByRole("button", { name: "生成本章总结", exact: true }).waitFor();
+    assert.equal(
+      await page.evaluate(() => calls.filter((c) => c.command === "chapter_summary_start").length),
+      startCountAfterCh2
+    );
+
+    await panel.getByRole("button", { name: "上一章", exact: true }).click();
+    await page.getByRole("heading", { name: "第二章 渡口", level: 1 }).waitFor();
+    await panel.getByRole("button", { name: "上一章", exact: true }).click();
+    await page.getByRole("heading", { name: "第一章 起点", level: 1 }).waitFor();
+    await panel.getByText("第一章 起点：沈砚夜探渡口暗桩", { exact: true }).waitFor();
+    await panel.getByRole("region", { name: "出场人物动向", exact: true }).waitFor();
+    assert.equal(
+      await page.evaluate(() => calls.filter((c) => c.command === "chapter_summary_start").length),
+      startCountAfterCh2
+    );
+
+    // Non-modal verification: workspace not inert, workspace scrolls freely, ArrowRight & ArrowLeft flip chapters, Catalog Escape priority works
+    assert.equal(await page.evaluate(() => Boolean(document.body.inert)), false);
+    const workspace = page.locator(".workspace");
+    const wsBox = await workspace.boundingBox();
+    await page.mouse.move(wsBox.x + 120, wsBox.y + 200);
+    await page.mouse.wheel(0, 320);
+    await page.waitForFunction(() => document.querySelector(".workspace").scrollTop > 100);
+    await panel.waitFor();
+
+    await page.locator(".chapter h1").click();
+    await page.keyboard.press("ArrowRight");
+    await page.getByRole("heading", { name: "第二章 渡口", level: 1 }).waitFor();
+    await panel.getByText("第二章 渡口：沈砚夜探渡口暗桩", { exact: true }).waitFor();
+    await page.keyboard.press("ArrowLeft");
+    await page.getByRole("heading", { name: "第一章 起点", level: 1 }).waitFor();
+    await panel.getByText("第一章 起点：沈砚夜探渡口暗桩", { exact: true }).waitFor();
+
+    await panel.getByRole("button", { name: "目录", exact: true }).click();
+    const catalogDialog = page.getByRole("dialog", { name: "目录" });
+    await catalogDialog.waitFor();
+    await page.keyboard.press("Escape");
+    await catalogDialog.waitFor({ state: "hidden" });
+    await panel.waitFor();
+
+    await page.keyboard.press("ControlOrMeta+f");
+    const findInput = page.getByRole("textbox", { name: "查找正文" });
+    await findInput.waitFor();
+    await page.keyboard.press("Escape");
+    await findInput.waitFor({ state: "hidden" });
+    await panel.waitFor();
+
+    // Responsive zero-overflow across desktop docked and narrow overlay breakpoints (with populated summary card)
+    for (const width of [480, 520, 660, 661, 720, 1024]) {
+      await page.setViewportSize({ width, height: 720 });
+      const position = await panel.evaluate((el) => getComputedStyle(el).position);
+      if (width <= 760) {
+        assert.equal(position, "absolute", `expected overlay position at ${width}px`);
+      } else {
+        assert.notEqual(position, "absolute", `expected docked grid position at ${width}px`);
+      }
+      for (const theme of ["paper", "night"]) {
+        await page.evaluate((value) => { document.documentElement.dataset.theme = value; }, theme);
+        assert.ok(
+          await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth),
+          `document overflowed at ${width}px in ${theme}`
+        );
+        assert.ok(
+          await page.locator(".toolbar").evaluate((el) => el.scrollWidth <= el.clientWidth),
+          `toolbar overflowed at ${width}px in ${theme}`
+        );
+        assert.ok(
+          await panel.evaluate((el) => el.scrollWidth <= el.clientWidth),
+          `summary panel overflowed at ${width}px in ${theme}`
+        );
+      }
+    }
+
+    // Pathological unbroken Latin text in summary events still wraps without overflowing at 480px
+    await page.setViewportSize({ width: 480, height: 720 });
+    await panel.locator(".summary-events li").first().evaluate((el) => {
+      el.textContent = "UnbrokenSummaryToken".repeat(12);
+    });
+    assert.ok(
+      await panel.evaluate((el) => el.scrollWidth <= el.clientWidth),
+      "unbroken Latin event text overflowed summary panel at 480px"
+    );
+    await page.setViewportSize({ width: 1000, height: 720 });
+
+    // Escape closes summary panel and returns focus to toolbar Sparkles button
+    await page.keyboard.press("Escape");
+    await panel.waitFor({ state: "hidden" });
+    await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "本章总结");
+    assert.equal(await toggle.getAttribute("aria-pressed"), "false");
+
+    // F11 focus mode closes summary panel
+    await toggle.click();
+    await panel.waitFor();
+    await page.keyboard.press("F11");
+    await panel.waitFor({ state: "hidden" });
+    await page.getByRole("button", { name: "退出专注", exact: true }).waitFor();
+
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
 });
